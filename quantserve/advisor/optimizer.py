@@ -21,6 +21,76 @@ class DeploymentOptimizer:
         self.predictor = PerformancePredictor(self.surrogate)
         self.config_space = config_space or ConfigurationSpace()
 
+    @staticmethod
+    def _fallback_candidate(
+        hardware: HardwareProfile,
+        config_space: ConfigurationSpace,
+    ) -> DeploymentConfig:
+        """Selects a minimal-footprint fallback configuration supported by target hardware."""
+        preferred_quants = ["int4_awq", "int4_gptq", "fp8_e4m3", "int8_smoothquant", "fp16"]
+        supported = set(hardware.supported_precisions)
+        quant = next((q for q in preferred_quants if q in supported), None)
+        if quant is None:
+            quant = hardware.supported_precisions[0] if hardware.supported_precisions else "fp16"
+
+        kv_options = [
+            kv
+            for kv in config_space.kv_cache_precisions
+            if not (kv == "fp8" and not hardware.supports_fp8)
+        ]
+        if "int8" in kv_options:
+            kv_prec = "int8"
+        elif "fp8" in kv_options:
+            kv_prec = "fp8"
+        else:
+            kv_prec = kv_options[0] if kv_options else "fp16"
+
+        return DeploymentConfig(
+            quantization=quant,
+            kv_cache_precision=kv_prec,
+            max_num_seqs=min(config_space.max_num_seqs_list) if config_space.max_num_seqs_list else 4,
+            max_num_batched_tokens=(
+                min(config_space.max_batched_tokens_list)
+                if config_space.max_batched_tokens_list
+                else 512
+            ),
+            chunked_prefill=True,
+        )
+
+    @staticmethod
+    def _build_explanation(
+        best_cfg: DeploymentConfig,
+        peak_vram_gb: float,
+        hardware: HardwareProfile,
+        avg_concurrency: Any,
+    ) -> str:
+        """Builds a precision-accurate roofline explanation for the chosen configuration."""
+        bw_gbs = max(hardware.memory_bandwidth_gbs, 1e-6)
+        ridge_point = hardware.fp16_tflops / (bw_gbs / 1000.0)
+        q_lower = best_cfg.quantization.lower()
+        if "int4" in q_lower:
+            traffic_note = (
+                f"{best_cfg.quantization.upper()} reduces DRAM weight read traffic by up to 73.4% "
+                f"without inducing compute saturation."
+            )
+        elif "fp8" in q_lower or "int8" in q_lower or "8" in q_lower:
+            traffic_note = (
+                f"{best_cfg.quantization.upper()} reduces DRAM weight read traffic by ~50.0% "
+                f"while preserving near-FP16 accuracy."
+            )
+        else:
+            traffic_note = (
+                f"{best_cfg.quantization.upper()} preserves full 16-bit weight precision "
+                f"within latency and memory budgets."
+            )
+
+        return (
+            f"At average concurrency C={avg_concurrency}, execution operates in the memory-bandwidth "
+            f"constrained regime below the GPU ridge point ({ridge_point:.1f} FLOPs/B). "
+            f"{traffic_note} Paged KV cache with {best_cfg.kv_cache_precision.upper()} "
+            f"ensures sufficient context headroom within {peak_vram_gb:.2f} GB VRAM."
+        )
+
     def recommend(
         self,
         model_name: str,
@@ -52,22 +122,19 @@ class DeploymentOptimizer:
         pruned_count = total_candidates - len(valid_candidates)
 
         if not valid_candidates:
-            valid_candidates = [
-                DeploymentConfig(
-                    quantization="int4_awq",
-                    kv_cache_precision="int8",
-                    max_num_seqs=4,
-                    max_num_batched_tokens=512,
-                    chunked_prefill=True,
-                )
-            ]
+            valid_candidates = [self._fallback_candidate(hardware, self.config_space)]
 
-        # 3. Vectorized batch prediction across all valid candidates
+        # 3. Vectorized batch prediction across all valid candidates with synced SLO thresholds
+        eval_workload = {
+            **workload,
+            "slo_ttft_ms": float(p95_ttft_max_ms),
+            "slo_tpot_ms": float(p95_tpot_max_ms),
+        }
         cfg_dicts = [c.to_dict() for c in valid_candidates]
         predictions = self.predictor.predict_batch_with_uncertainty(
             configs=cfg_dicts,
             hardware=hardware.to_dict(),
-            workload=workload,
+            workload=eval_workload,
             model_meta=meta,
         )
 
@@ -102,15 +169,21 @@ class DeploymentOptimizer:
                 "config": cand,
                 "prediction": pred,
                 "quality_retention_pct": qual_ret,
+                "satisfies_vram": satisfies_vram,
+                "satisfies_qual": satisfies_qual,
                 "meets_all_constraints": meets_all_constraints,
                 "cost_per_1m": cost_per_1m,
                 "latency_score": pred.ttft.point + pred.tpot.point * 10.0,
             })
 
-        # 4. Filter to candidates meeting constraints
-        valid_scored = [c for c in scored_candidates if c["meets_all_constraints"]]
-        if not valid_scored:
-            valid_scored = scored_candidates
+        # 4. Filter to candidates meeting all constraints, preserving VRAM/quality if latency is infeasible
+        valid_scored = (
+            [c for c in scored_candidates if c["meets_all_constraints"]]
+            or [c for c in scored_candidates if c["satisfies_vram"] and c["satisfies_qual"]]
+            or [c for c in scored_candidates if c["satisfies_vram"]]
+            or [c for c in scored_candidates if c["satisfies_qual"]]
+            or scored_candidates
+        )
 
         # 5. Optimize for target objective
         if objective == "minimize_cost":
@@ -127,14 +200,11 @@ class DeploymentOptimizer:
         # 6. Roofline mechanistic explanation
         best_cfg = best["config"]
         avg_concurrency = workload.get("concurrency", 8)
-        ridge_point = hardware.fp16_tflops / (hardware.memory_bandwidth_gbs / 1000.0)
-
-        explanation = (
-            f"At average concurrency C={avg_concurrency}, execution operates in the memory-bandwidth "
-            f"constrained regime below the GPU ridge point ({ridge_point:.1f} FLOPs/B). "
-            f"{best_cfg.quantization.upper()} reduces DRAM weight read traffic by up to 73.4% without "
-            f"inducing compute saturation. Paged KV cache with {best_cfg.kv_cache_precision.upper()} "
-            f"ensures sufficient context headroom within {best['prediction'].peak_vram_gb:.2f} GB VRAM."
+        explanation = self._build_explanation(
+            best_cfg=best_cfg,
+            peak_vram_gb=best["prediction"].peak_vram_gb,
+            hardware=hardware,
+            avg_concurrency=avg_concurrency,
         )
 
         return RecommendationResult(

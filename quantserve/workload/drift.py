@@ -44,6 +44,29 @@ class WorkloadDriftDetector:
     """Monitors live request traces against baseline optimization traces to alert on distribution shift."""
 
     @staticmethod
+    def _build_bins(base_values: np.ndarray, curr_values: np.ndarray, num_bins: int = 5) -> np.ndarray:
+        """Constructs strictly increasing bin edges that separate baseline quantiles and out-of-range shifts."""
+        low = min(float(np.min(base_values)), float(np.min(curr_values)))
+        high = max(float(np.max(base_values)), float(np.max(curr_values)))
+
+        if high <= low:
+            return np.array([low - 0.5, low + 0.5], dtype=np.float64)
+
+        quantiles = np.linspace(0, 100, num_bins + 1)
+        q_edges = np.percentile(base_values, quantiles)
+
+        # If baseline has collapsed quantiles (e.g. constant/low-variance traces),
+        # quantile binning merges baseline modes with shifted current values; fall back
+        # to uniform bins spanning the combined support.
+        if len(np.unique(q_edges)) < num_bins + 1:
+            return np.linspace(low - 0.5, high + 0.5, num_bins + 1)
+
+        bins = q_edges.astype(np.float64)
+        bins[0] = min(bins[0], low) - 1.0
+        bins[-1] = max(bins[-1], high) + 1.0
+        return bins
+
+    @staticmethod
     def _compute_distribution(values: np.ndarray, bins: np.ndarray) -> np.ndarray:
         hist, _ = np.histogram(values, bins=bins)
         p = hist.astype(np.float64) + 1.0  # Laplace smoothing to avoid zero bins
@@ -73,16 +96,7 @@ class WorkloadDriftDetector:
         base_o = np.array([r.output_tokens for r in baseline_records], dtype=np.float64)
         curr_o = np.array([r.output_tokens for r in current_records], dtype=np.float64)
 
-        # 5 Quantile bins calibrated on baseline
-        quantiles = np.linspace(0, 100, 6)
-        bins_p = np.percentile(base_p, quantiles)
-        bins_p[0] = min(bins_p[0], float(np.min(curr_p))) - 1.0
-        bins_p[-1] = max(bins_p[-1], float(np.max(curr_p))) + 1.0
-        # Ensure strictly increasing bins
-        bins_p = np.unique(bins_p)
-        if len(bins_p) < 3:
-            bins_p = np.linspace(0, max(float(np.max(base_p)), float(np.max(curr_p))), 6)
-
+        bins_p = cls._build_bins(base_p, curr_p)
         p_base_dist = cls._compute_distribution(base_p, bins_p)
         p_curr_dist = cls._compute_distribution(curr_p, bins_p)
 
@@ -93,31 +107,37 @@ class WorkloadDriftDetector:
         psi = float(np.sum((p_curr_dist - p_base_dist) * np.log(p_curr_dist / p_base_dist)))
 
         # Output length divergence
-        bins_o = np.linspace(0, max(float(np.max(base_o)), float(np.max(curr_o))), 6)
+        bins_o = cls._build_bins(base_o, curr_o)
         o_base_dist = cls._compute_distribution(base_o, bins_o)
         o_curr_dist = cls._compute_distribution(curr_o, bins_o)
         js_output = float(jensenshannon(o_base_dist, o_curr_dist))
 
-        drift = (js_prompt > drift_threshold) or (psi > 0.25)
-        if js_prompt > 0.40 or psi > 0.50:
+        max_js = max(js_prompt, js_output)
+        drift = (max_js > drift_threshold) or (psi > 0.25)
+        if max_js > 0.40 or psi > 0.50:
             severity = "SEVERE"
         elif drift:
             severity = "MODERATE"
         else:
             severity = "LOW"
 
-        mean_base = float(np.mean(base_p))
-        mean_curr = float(np.mean(curr_p))
+        mean_base_p = float(np.mean(base_p))
+        mean_curr_p = float(np.mean(curr_p))
+        mean_base_o = float(np.mean(base_o))
+        mean_curr_o = float(np.mean(curr_o))
 
         if drift:
             details = (
-                f"Workload shifted significantly: Mean prompt length moved from {mean_base:.0f} to {mean_curr:.0f} "
-                f"tokens (JS={js_prompt:.3f}, PSI={psi:.3f}). Current serving batching or quantization settings may be suboptimal."
+                f"Workload shifted significantly: Mean prompt length moved from {mean_base_p:.0f} to {mean_curr_p:.0f} "
+                f"tokens and mean output length moved from {mean_base_o:.0f} to {mean_curr_o:.0f} tokens "
+                f"(Prompt JS={js_prompt:.3f}, Output JS={js_output:.3f}, PSI={psi:.3f}). "
+                f"Current serving batching or quantization settings may be suboptimal."
             )
         else:
             details = (
-                f"Traffic characteristics remain stable: Prompt lengths (mean {mean_curr:.0f} vs {mean_base:.0f}) "
-                f"are within normal statistical variance (JS={js_prompt:.3f}, PSI={psi:.3f})."
+                f"Traffic characteristics remain stable: Prompt lengths (mean {mean_curr_p:.0f} vs {mean_base_p:.0f}) "
+                f"and output lengths (mean {mean_curr_o:.0f} vs {mean_base_o:.0f}) "
+                f"are within normal statistical variance (Prompt JS={js_prompt:.3f}, Output JS={js_output:.3f}, PSI={psi:.3f})."
             )
 
         return DriftReport(

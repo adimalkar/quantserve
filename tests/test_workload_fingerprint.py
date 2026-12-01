@@ -3,6 +3,7 @@ import pytest
 from quantserve.workload.synthetic import SyntheticTraceGenerator
 from quantserve.workload.fingerprint import WorkloadFingerprinter
 from quantserve.workload.drift import WorkloadDriftDetector
+from quantserve.workload.trace_parser import TraceRecord
 
 
 def test_workload_fingerprinting_classification():
@@ -41,3 +42,40 @@ def test_workload_drift_detection():
     assert report_drifted.drift_detected is True
     assert report_drifted.js_divergence_prompt > 0.25
     assert report_drifted.re_optimization_recommended is True
+
+
+def test_workload_drift_detects_constant_baseline_prompt_shift():
+    baseline = [TraceRecord(timestamp_s=float(i), input_tokens=128, output_tokens=32) for i in range(50)]
+    shifted = [TraceRecord(timestamp_s=float(i), input_tokens=2048, output_tokens=32) for i in range(50)]
+
+    report = WorkloadDriftDetector.compare(baseline, shifted)
+    assert report.drift_detected is True
+    assert report.js_divergence_prompt > 0.25
+    assert report.psi_prompt > 0.25
+    assert report.severity == "SEVERE"
+    assert report.re_optimization_recommended is True
+
+
+def test_workload_drift_detects_output_length_shift():
+    baseline = [TraceRecord(timestamp_s=float(i), input_tokens=256, output_tokens=32) for i in range(50)]
+    output_shifted = [TraceRecord(timestamp_s=float(i), input_tokens=256, output_tokens=512) for i in range(50)]
+
+    report = WorkloadDriftDetector.compare(baseline, output_shifted)
+    assert report.drift_detected is True
+    assert report.js_divergence_output > 0.25
+    assert report.severity == "SEVERE"
+    assert report.re_optimization_recommended is True
+
+
+def test_workload_drift_identical_and_zero_traces():
+    zero_trace = [TraceRecord(timestamp_s=float(i), input_tokens=0, output_tokens=0) for i in range(20)]
+    report = WorkloadDriftDetector.compare(zero_trace, zero_trace)
+    assert report.drift_detected is False
+    assert report.js_divergence_prompt == 0.0
+    assert report.js_divergence_output == 0.0
+    assert report.psi_prompt == 0.0
+    assert report.severity == "LOW"
+
+    empty_report = WorkloadDriftDetector.compare([], zero_trace)
+    assert empty_report.drift_detected is False
+    assert empty_report.severity == "LOW"

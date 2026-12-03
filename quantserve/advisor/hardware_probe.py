@@ -1,6 +1,7 @@
 """Automated GPU hardware probing and specification detection."""
-from dataclasses import dataclass
-from typing import Dict, Any, List, Optional
+from dataclasses import dataclass, replace
+import re
+from typing import Dict, Any, List, Optional, Pattern, Tuple
 import torch
 
 
@@ -117,13 +118,34 @@ HARDWARE_PRESETS: Dict[str, HardwareProfile] = {
 }
 
 
+_PRESET_NAME_PATTERNS: Tuple[Tuple[Pattern[str], str], ...] = (
+    (re.compile(r"(?<!\d)4050(?!\d)"), "ada_4050"),
+    (re.compile(r"(?<!\d)4090(?!\d)"), "rtx_4090"),
+    (re.compile(r"\ba10g?\b"), "a10g"),
+    (re.compile(r"\bl4\b"), "l4"),
+    (re.compile(r"\bh100\b"), "h100"),
+)
+
+
+def _clone_profile(profile: HardwareProfile, **overrides: Any) -> HardwareProfile:
+    """Return a copy of a HardwareProfile so global presets are never mutated."""
+    cloned = replace(profile, **overrides)
+    cloned.supported_precisions = list(cloned.supported_precisions)
+    return cloned
+
+
 class HardwareProber:
     """Probes local GPU hardware capabilities or retrieves preset profiles."""
 
     @staticmethod
     def probe(override_preset: Optional[str] = None) -> HardwareProfile:
-        if override_preset and override_preset in HARDWARE_PRESETS:
-            return HARDWARE_PRESETS[override_preset]
+        if override_preset is not None and override_preset != "" and override_preset != "auto":
+            if override_preset not in HARDWARE_PRESETS:
+                valid_presets = ", ".join(sorted(HARDWARE_PRESETS))
+                raise ValueError(
+                    f"Unknown hardware preset '{override_preset}'. Valid presets: {valid_presets}"
+                )
+            return _clone_profile(HARDWARE_PRESETS[override_preset])
 
         if not torch.cuda.is_available():
             # CPU Fallback profile
@@ -149,33 +171,16 @@ class HardwareProber:
         compute_cap = f"{cap_major}.{cap_minor}"
         total_vram_gb = torch.cuda.get_device_properties(device_idx).total_memory / (1024.0 ** 3)
 
-        # Match known presets by name keywords
+        # Match known presets using token boundaries so e.g. A100/L40S do not match A10G/L4.
         name_lower = device_name.lower()
-        if "4050" in name_lower:
-            matched = HARDWARE_PRESETS["ada_4050"]
-            matched.name = device_name
-            matched.total_vram_gb = total_vram_gb
-            return matched
-        elif "4090" in name_lower:
-            matched = HARDWARE_PRESETS["rtx_4090"]
-            matched.name = device_name
-            matched.total_vram_gb = total_vram_gb
-            return matched
-        elif "a10" in name_lower:
-            matched = HARDWARE_PRESETS["a10g"]
-            matched.name = device_name
-            matched.total_vram_gb = total_vram_gb
-            return matched
-        elif "l4" in name_lower:
-            matched = HARDWARE_PRESETS["l4"]
-            matched.name = device_name
-            matched.total_vram_gb = total_vram_gb
-            return matched
-        elif "h100" in name_lower:
-            matched = HARDWARE_PRESETS["h100"]
-            matched.name = device_name
-            matched.total_vram_gb = total_vram_gb
-            return matched
+        for pattern, preset_key in _PRESET_NAME_PATTERNS:
+            if pattern.search(name_lower):
+                return _clone_profile(
+                    HARDWARE_PRESETS[preset_key],
+                    name=device_name,
+                    compute_capability=compute_cap,
+                    total_vram_gb=total_vram_gb,
+                )
 
         # Dynamic heuristic for other GPUs
         supports_fp8 = (cap_major >= 9) or (cap_major == 8 and cap_minor >= 9)

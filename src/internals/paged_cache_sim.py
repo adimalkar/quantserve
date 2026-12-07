@@ -1,5 +1,6 @@
 """PagedAttention memory simulator: Internal vs External fragmentation analysis."""
 from dataclasses import dataclass
+import math
 from typing import List, Dict, Optional
 import numpy as np
 
@@ -27,6 +28,13 @@ class PagedKVCacheSimulator:
         # Let's calculate exact bytes_per_token for Llama-3.2-1B:
         # layers=16, kv_heads=8, head_dim=64 -> 2 * 16 * 8 * 64 * 2 (fp16) = 32,768 bytes = 32 KB per token across all layers
     ):
+        if not math.isfinite(total_memory_mb) or total_memory_mb < 0:
+            raise ValueError("total_memory_mb must be a finite non-negative value")
+        if block_size_tokens <= 0:
+            raise ValueError("block_size_tokens must be positive")
+        if bytes_per_token <= 0:
+            raise ValueError("bytes_per_token must be positive")
+
         self.total_memory_mb = total_memory_mb
         self.block_size = block_size_tokens
         self.bytes_per_token = bytes_per_token
@@ -40,11 +48,17 @@ class PagedKVCacheSimulator:
 
     def allocate_sequence(self, seq_id: str, prompt_len: int) -> bool:
         """Allocates physical blocks for initial prompt."""
+        if prompt_len < 0:
+            raise ValueError("prompt_len must be non-negative")
+        if seq_id in self.sequence_block_tables:
+            raise ValueError(f"Sequence '{seq_id}' is already allocated")
+
         needed_blocks = (prompt_len + self.block_size - 1) // self.block_size
         if len(self.free_blocks) < needed_blocks:
             return False  # OOM / eviction required
 
-        blocks = [self.free_blocks.pop(0) for _ in range(needed_blocks)]
+        blocks = self.free_blocks[:needed_blocks]
+        del self.free_blocks[:needed_blocks]
         self.sequence_block_tables[seq_id] = blocks
         self.sequence_token_counts[seq_id] = prompt_len
         return True
@@ -57,8 +71,9 @@ class PagedKVCacheSimulator:
         curr_tokens = self.sequence_token_counts[seq_id]
         new_tokens = curr_tokens + 1
 
-        # Check if new block needed
-        if (new_tokens - 1) % self.block_size == 0 and new_tokens > 1:
+        # Allocate a physical block whenever active tokens exceed allocated slot capacity.
+        allocated_capacity = len(self.sequence_block_tables[seq_id]) * self.block_size
+        if new_tokens > allocated_capacity:
             if not self.free_blocks:
                 return False  # Cache full
             new_block = self.free_blocks.pop(0)

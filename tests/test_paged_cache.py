@@ -39,3 +39,80 @@ def test_paged_cache_allocation_and_fragmentation():
     assert stats.active_sequences == 0
     assert stats.active_tokens == 0
     assert stats.allocated_slots == 0
+
+
+def test_paged_cache_zero_prompt_append_allocates_block():
+    sim = PagedKVCacheSimulator(total_memory_mb=1.0, block_size_tokens=16, bytes_per_token=1024)
+    initial_free = len(sim.free_blocks)
+
+    assert sim.allocate_sequence("seq_zero", prompt_len=0) is True
+    stats = sim.get_fragmentation_stats()
+    assert stats.active_sequences == 1
+    assert stats.active_tokens == 0
+    assert stats.allocated_slots == 0
+    assert len(sim.free_blocks) == initial_free
+
+    # First decoded token must allocate the first physical block
+    assert sim.append_token("seq_zero") is True
+    stats = sim.get_fragmentation_stats()
+    assert stats.active_tokens == 1
+    assert stats.allocated_slots == 16
+    assert stats.internal_fragmentation_pct == pytest.approx(93.75)
+    assert len(sim.free_blocks) == initial_free - 1
+
+    # Fill remaining 15 slots in the first block, then spill into a second block
+    for _ in range(15):
+        assert sim.append_token("seq_zero") is True
+    stats = sim.get_fragmentation_stats()
+    assert stats.active_tokens == 16
+    assert stats.allocated_slots == 16
+    assert stats.internal_fragmentation_pct == 0.0
+
+    assert sim.append_token("seq_zero") is True
+    stats = sim.get_fragmentation_stats()
+    assert stats.active_tokens == 17
+    assert stats.allocated_slots == 32
+    assert stats.internal_fragmentation_pct > 0.0
+    assert len(sim.free_blocks) == initial_free - 2
+
+    # With zero blocks available, appending token 1 to a zero-prompt sequence fails cleanly
+    empty_sim = PagedKVCacheSimulator(total_memory_mb=0.0, block_size_tokens=16, bytes_per_token=1024)
+    assert empty_sim.allocate_sequence("seq_oom", prompt_len=0) is True
+    assert empty_sim.append_token("seq_oom") is False
+    assert empty_sim.get_fragmentation_stats().active_tokens == 0
+
+
+def test_paged_cache_duplicate_sequence_and_reallocation():
+    sim = PagedKVCacheSimulator(total_memory_mb=1.0, block_size_tokens=16, bytes_per_token=1024)
+    initial_free = len(sim.free_blocks)
+
+    assert sim.allocate_sequence("seq_dup", prompt_len=16) is True
+    assert len(sim.free_blocks) == initial_free - 1
+
+    with pytest.raises(ValueError, match="already allocated"):
+        sim.allocate_sequence("seq_dup", prompt_len=16)
+
+    # Rejecting duplicate allocation must not leak blocks
+    assert len(sim.free_blocks) == initial_free - 1
+
+    sim.free_sequence("seq_dup")
+    assert len(sim.free_blocks) == initial_free
+    assert sim.allocate_sequence("seq_dup", prompt_len=32) is True
+    assert len(sim.free_blocks) == initial_free - 2
+
+
+def test_paged_cache_input_validation():
+    with pytest.raises(ValueError):
+        PagedKVCacheSimulator(total_memory_mb=-1.0)
+    with pytest.raises(ValueError):
+        PagedKVCacheSimulator(total_memory_mb=float("nan"))
+    with pytest.raises(ValueError):
+        PagedKVCacheSimulator(block_size_tokens=0)
+    with pytest.raises(ValueError):
+        PagedKVCacheSimulator(bytes_per_token=0)
+
+    sim = PagedKVCacheSimulator(total_memory_mb=1.0, block_size_tokens=16, bytes_per_token=1024)
+    with pytest.raises(ValueError):
+        sim.allocate_sequence("seq_neg", prompt_len=-1)
+    assert sim.append_token("missing_seq") is False
+

@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Documentation & Quickstart
+    url: https://github.com/adimalkar/quantserve#readme
+    about: Read the 30-second quickstart, proxy setup, and CLI/MCP reference

@@ -1,96 +1,280 @@
-# QuantServe — Shadow-Test & Migrate to Cheaper / Self-Hosted LLMs Safely
+<div align="center">
 
-> **Stop guessing whether a cheaper or quantized LLM will break your app.**
-> Run one command (`quantserve`), mirror real production traffic with **zero added latency**, inspect side-by-side JSON & tool-call diffs in a local 3-pane Web UI, and see exact projected monthly \$ savings—before you switch.
+# QuantServe
 
-**Built for all three workflows from one tiny, zero-bloat Python + SQLite core (no Postgres, no Redis, no Docker, no PyTorch):**
-- 🌐 **Local Web Studio UI** (point-and-click for founders, PMs, and devs — includes 1-click Demo Mode, Side-by-Side Playground, and Drag-and-Drop JSONL/CSV log upload)
-- ⌨️ **1-Word CLI & 1-Line Python SDK** (`quantserve`, `quantserve init`, `quantserve replay`, `quantserve status`, or `client = shadow_client(OpenAI(), ...)`)
-- 🤖 **Zero-Waste Coding Agent Integration** (progressive-disclosure `SKILL.md`, ~150-token `--agent` digests, and an ultra-thin 3-tool `quantserve mcp` server — protects *both* your agent context quota and your LLM API bill)
+### Cut your LLM bill by 60–90% without silently breaking JSON schemas or tool calls.
+
+**Drop-in Shadow Proxy, Gradual Canary Router, Visual Diff Studio & Zero-Waste Agent Tool**
+for migrating across **cheaper cloud APIs** (OpenAI, Anthropic, DeepSeek, Groq, OpenRouter, Together, Fireworks) **or self-hosted models** (Ollama, vLLM, SGLang, llama.cpp).
+
+[![CI](https://github.com/adimalkar/quantserve/actions/workflows/ci.yml/badge.svg)](https://github.com/adimalkar/quantserve/actions/workflows/ci.yml)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-22C55E.svg)](LICENSE)
+[![Zero Infra](https://img.shields.io/badge/infra-SQLite%20only%20%7C%200%20PyTorch-0EA5E9)](#why-quantserve)
+[![Protocols](https://img.shields.io/badge/protocols-OpenAI%20%2B%20Anthropic%20%2B%20MCP-8B5CF6)](#plug-into-any-stack)
+
+[30s Quickstart](#quickstart-30-seconds) •
+[How It Works](#how-it-works) •
+[Plug In (3 Surfaces)](#plug-into-any-stack) •
+[Canary & AI Judge](#gradual-canary-rollout--opt-in-ai-judge) •
+[Why QuantServe](#why-quantserve) •
+[Docker & CI Gate](#docker--github-actions-gate)
+
+</div>
 
 ---
 
-## Quickstart (30 Seconds)
+## The Problem Every LLM App Hits
+
+You are paying for **GPT-4o** or **Claude Sonnet** in production. Cheaper models—**GPT-4o-mini, Claude Haiku, DeepSeek-V3, Gemini Flash, Llama 3.3 on Groq, or local Qwen/Ollama/vLLM**—cost **5× to 25× less**.
+
+So why haven't you switched?
+- Synthetic benchmarks don't tell you if a cheaper model will **drop a nested JSON key**, **mangle a tool-call argument type**, **leak raw `<tool_call>` markup**, or **spike P95 latency** on *your* real prompts.
+- Writing custom eval harnesses takes days, and LLM-as-a-judge scripts burn extra API credits on every run.
+
+**QuantServe solves this in 30 seconds.** Run one local command, point `OPENAI_BASE_URL` or `ANTHROPIC_BASE_URL` at `localhost:8080`, and watch real production traffic mirror asynchronously to candidate models with **zero added latency**—surfacing exact structural diffs, pass/fail parity, and projected monthly savings before you flip a single user over.
+
+---
+
+## How It Works
+
+```mermaid
+flowchart LR
+    App["Your App / Agent<br/>(OpenAI SDK, Anthropic SDK,<br/>Claude Code, Cursor, LangChain)"] --> Proxy["QuantServe Local Proxy (:8080)<br/>/v1/chat/completions & /v1/messages"]
+
+    Proxy -->|"0ms added wait (or 0-100% Canary<br/>with auto-fallback)"| Primary["Primary Model<br/>(GPT-4o / Claude Sonnet)"]
+    Proxy -.->|"Async shadow mirror"| Cand["Candidate Model(s)<br/>(DeepSeek, Groq, GPT-4o-mini,<br/>OpenRouter, Ollama, vLLM)"]
+
+    Proxy --> Store[("Local SQLite<br/>captures.db + SHA256 Cache<br/>+ Daily Spend Guard")]
+    Store --> Diff["$0 Deterministic Diff Engine<br/>(JSON schema, tool calls,<br/>refusals, latency)"]
+    Diff -.->|"Optional on ambiguous text"| Judge["Opt-In AI Judge<br/>(quantserve judge)"]
+
+    Diff --> UI["Web Studio UI (:8080)"]
+    Diff --> CLI["1-Word CLI & Python SDK"]
+    Diff --> Agent["Coding Agents<br/>(SKILL.md + 3-tool MCP)"]
+```
+
+---
+
+## Quickstart (30 Seconds — No API Keys Needed)
+
+Try the full 3-pane Web Studio UI immediately with preloaded real-world GPT-4o vs. Qwen2.5-32B captures:
 
 ```bash
-pip install -e .
+pip install git+https://github.com/adimalkar/quantserve.git
 
-# Launch Web Studio UI + Drop-In OpenAI Shadow Proxy at http://127.0.0.1:8080
+# Launch Local Web Studio UI + Shadow Proxy on http://127.0.0.1:8080
 quantserve --demo
 ```
 
-### Three Ways to Plug In Your Real App
+Or run with **Docker**:
 
-1. **Zero Code Change (OpenAI, Anthropic / Claude Code, Cursor, n8n, Open WebUI, LangChain):**
-   ```bash
-   # For OpenAI-compatible apps
-   OPENAI_BASE_URL=http://127.0.0.1:8080/v1
+```bash
+docker build -t quantserve .
+docker run -p 8080:8080 quantserve --demo
+```
 
-   # For Anthropic / Claude apps (automatically mirrors to any OpenAI, local vLLM/Ollama, or Claude candidate)
-   ANTHROPIC_BASE_URL=http://127.0.0.1:8080
-   ```
-   Primary responses stream straight back to your users with zero blocking delay; candidate models run asynchronously in the background.
-
-2. **1-Line Python SDK Wrapper (No Separate Proxy Process):**
-   ```python
-   from openai import OpenAI
-   from quantserve import shadow_client
-
-   client = shadow_client(OpenAI(), candidate="http://127.0.0.1:11434/v1", model="qwen2.5:14b")
-   ```
-
-3. **No-Code / Non-Developer (Browser Only):**
-   Run `quantserve`, click **Configure → Scan Now** (auto-detects local Ollama, vLLM, SGLang, llama.cpp), and use the **Playground** or **Drag & Drop JSONL/CSV Logs** right in your browser.
+**What you immediately see in the browser:**
+- **Safe-to-Switch Verdict** (`SAFE TO SWITCH`, `REVIEW NEEDED`, or `DO NOT SWITCH`) with exact parity %
+- **Projected Monthly Savings** slider (`1k → 10M req/mo`) & **P95 Latency Delta**
+- **Grouped Failure Filters** (`broken_json`, `missing_json_key`, `json_type_mismatch`, `tool_arg_mismatch`, `tool_markup_leak`, `refusal_mismatch`, `latency_spike`)
+- **Side-by-Side Diff & Playground** to edit prompts, replay only diverged cases, or drag-and-drop JSONL/CSV logs
 
 ---
 
-## Designed to Protect Your Token & Dollar Budgets
+## Plug Into Any Stack
 
-| Protection | How QuantServe Saves Your Usage |
+QuantServe ships all three interfaces from **one lightweight Python + SQLite package** (no Postgres, no Redis, no Node build step, no PyTorch):
+
+### 1. Zero Code Change — Drop-In OpenAI & Anthropic Proxy
+
+Keep your existing code, SDKs, or no-code tools untouched. Just swap the base URL:
+
+```bash
+# OpenAI-compatible apps (OpenAI SDK, LangChain, Vercel AI SDK, Open WebUI, Cursor, n8n)
+OPENAI_BASE_URL=http://127.0.0.1:8080/v1
+
+# Anthropic / Claude apps (Anthropic SDK, Claude Code)
+# Mirrors natively to any OpenAI-compatible, local Ollama/vLLM, OR Claude candidate!
+ANTHROPIC_BASE_URL=http://127.0.0.1:8080
+```
+
+- Streaming (`SSE`) and non-streaming responses return straight from Primary with zero blocking wait.
+- Bidirectional Anthropic ↔ OpenAI translation automatically preserves `system` prompts, `tool_use` / `tool_result` blocks, and `input_schema`.
+
+### 2. One-Line Python SDK (No Proxy Process Required)
+
+Shadow-test directly inside your Python service—against a cheaper cloud API *or* a local server:
+
+```python
+import os
+from openai import OpenAI
+from quantserve import shadow_client
+
+# Example A: Shadow GPT-4o against DeepSeek-V3 (cloud API)
+client = shadow_client(
+    OpenAI(),
+    candidate="https://api.deepseek.com/v1",
+    model="deepseek-chat",
+    api_key=os.environ["DEEPSEEK_API_KEY"],
+)
+
+# Example B: Shadow against local Ollama / vLLM at $0
+# client = shadow_client(OpenAI(), candidate="http://127.0.0.1:11434/v1", model="qwen2.5:14b")
+```
+
+All captures write to `.quantserve/captures.db` and show up live when you run `quantserve`.
+
+### 3. No-Code Local Web Studio UI
+
+Run `quantserve` and open `http://127.0.0.1:8080`:
+- Click **Configure** → pick any 1-click preset (**OpenAI, Anthropic, DeepSeek, Groq, OpenRouter, Together, Fireworks**) or click **Scan Now** to auto-detect local **Ollama, vLLM, SGLang, or llama.cpp** servers.
+- Click **Playground** to test prompts side-by-side, or **Upload Logs** to drop existing JSONL/CSV production logs without wiring a proxy.
+
+### 4. Zero-Waste Coding Agent Integration (Claude Code, Cursor, Gemini CLI, Codex)
+
+Designed so AI coding agents can debug and iterate on model migrations **without burning your context window or API budget**:
+
+```bash
+# Install progressive-disclosure SKILL.md (loads ~40 tokens until invoked)
+quantserve skill install --target claude   # or: cursor | gemini | codex | global-claude | global-gemini
+
+# Or run the ultra-thin 3-tool stdio MCP server (<350-token total tool schema)
+quantserve mcp
+```
+
+Agents call `quantserve status --agent` (or MCP tool `quantserve_summary`) and get a **~150-token JSON digest** instead of megabytes of raw logs:
+
+```json
+{
+  "candidate": "Qwen2.5-32B AWQ (4-bit)",
+  "verdict": "DO_NOT_SWITCH",
+  "compared": 16,
+  "parity_pct": 68.8,
+  "est_monthly_savings_usd": 117.19,
+  "savings_pct": 95.6,
+  "speedup_x": 2.74,
+  "today_spend_usd": 0.0,
+  "failure_clusters": [
+    {"type": "json_type_mismatch", "count": 1, "sample_ids": ["demo_009"]},
+    {"type": "broken_json", "count": 1, "sample_ids": ["demo_004"]},
+    {"type": "tool_arg_mismatch", "count": 1, "sample_ids": ["demo_003"]},
+    {"type": "tool_markup_leak", "count": 1, "sample_ids": ["demo_002"]},
+    {"type": "missing_json_key", "count": 1, "sample_ids": ["demo_001"]}
+  ]
+}
+```
+
+Then the agent inspects only the failing IDs (`quantserve inspect demo_001 --agent`, ~200 tokens), fixes the prompt/schema, and re-runs only the broken cases (`quantserve replay --only-diverged`).
+
+---
+
+## Gradual Canary Rollout & Opt-In AI Judge
+
+### Safe Cutover: `0%` Shadow → `10%` Canary → `100%` Migration
+Once parity hits your target, move the **Canary Traffic** slider in **Configure** (or set `canary_weight: 0.1` in `quantserve.yaml`):
+- **Deterministic Routing:** Serves the chosen % of live traffic directly from your candidate model while asynchronously capturing Primary comparisons.
+- **Automatic Zero-Downtime Fallback:** If the candidate returns HTTP `5xx`, times out, or disconnects, QuantServe transparently falls back to Primary so end users never see an error (`X-QuantServe-Route: canary | primary | canary-fallback`).
+
+### Strictly Opt-In AI Judge (Never Runs by Default)
+Deterministic JSON, tool-call, refusal, and latency checks run locally for **`$0`**. When you want semantic grading on ambiguous plain-text replies, trigger the judge explicitly:
+
+```bash
+quantserve judge --limit 10 --agent
+```
+
+Or click **AI Judge (Text Diffs)** in the Web UI. It only grades unreviewed plain-text pairs below your similarity threshold, never wastes tokens on deterministic structural checks, and respects `max_daily_spend_usd`.
+
+---
+
+## Built to Protect Your API & Token Budgets
+
+| Guardrail | How QuantServe Saves Money & Context |
 | :--- | :--- |
-| **\$0 Primary Re-billing** | Primary production responses are captured once in SQLite; `quantserve replay` tests 5 candidates without ever calling the expensive primary again. |
-| **SQLite Response Cache** | Content-addressed SHA256 cache (`response_cache`) returns repeated candidate prompts instantly at **\$0 / 0 tokens**. |
-| **\$0 Deterministic Diffs** | Catches broken JSON, dropped JSON keys, type mismatches, raw `<tool_call>` markup leaks, wrong tool names/args, refusal mismatches, and 2× latency spikes locally—zero LLM-as-a-judge fees. |
-| **Daily Spend Circuit-Breaker** | Configurable `max_daily_spend_usd` auto-pauses paid cloud shadow calls while keeping local `$0` Ollama/vLLM mirroring unlimited. |
-| **~150-Token Agent Digests** | `quantserve status --agent` returns grouped failure clusters + sample IDs instead of dumping raw logs; `quantserve mcp` exposes only **3 tiny tools** (<350-token schema). |
+| **`$0` Primary Re-billing** | Primary responses are captured once in SQLite; `quantserve replay` tests 5 candidate models without ever calling GPT-4o / Claude again. |
+| **SHA256 SQLite Cache** | Content-addressed `response_cache` serves repeated candidate prompts instantly at **`$0` / 0 tokens**. |
+| **`$0` Deterministic Diffs** | Catches broken JSON, missing keys, type mismatches, raw `<tool_call>` leaks, wrong tool names/args, refusal mismatches, and 2× latency spikes locally. |
+| **Daily Spend Circuit-Breaker** | `max_daily_spend_usd` auto-pauses paid cloud shadow/judge calls when hit, while keeping `$0` local Ollama/vLLM mirroring unlimited. |
+| **3-Tool Thin MCP (`<350` tok)** | Exposes only `quantserve_summary`, `quantserve_inspect`, and `quantserve_replay`—eliminating 10k-token MCP tool-schema bloat. |
 
 ---
 
-## CLI & Agent Reference
+## Why QuantServe?
 
-```bash
-quantserve                          # Launch 3-pane Web Studio UI + Shadow Proxy (:8080)
-quantserve --demo                   # Launch preloaded with GPT-4o vs Qwen2.5-32B FP8/AWQ demo
-quantserve init                     # Auto-detect local servers & write quantserve.yaml
-quantserve status --agent           # ~150-token digest (verdict, $ savings, failure clusters)
-quantserve inspect demo_001 --agent # ~200-token single-request Primary vs Candidate diff
-quantserve replay --only-diverged   # Re-test only failing prompts using SQLite cache
-quantserve skill install            # Install progressive-disclosure SKILL.md for Claude/Cursor/Gemini
-quantserve mcp                      # Run ultra-thin 3-tool stdio MCP server
+| Capability | QuantServe | LiteLLM Proxy | Promptfoo | DIY Scripts |
+| :--- | :---: | :---: | :---: | :---: |
+| Single `pip install`, SQLite-only (0 Postgres/Redis) | ✅ | ❌ | ✅ | ✅ |
+| Drop-in OpenAI **+** Anthropic live shadow proxy | ✅ | ⚠️ Routing | ❌ Offline eval | DIY |
+| Built-in 3-pane local Diff Studio & Monthly `$` Calculator | ✅ | ❌ | ⚠️ Table UI | ❌ |
+| `$0` deterministic JSON / tool-call / `<tool_call>` diff | ✅ | ❌ | ⚠️ Config YAML | DIY |
+| Gradual `0% → 100%` Canary split with auto-fallback | ✅ | ✅ | ❌ | ❌ |
+| Opt-in AI Judge + Daily Spend Circuit-Breaker | ✅ | ⚠️ Budget only | ✅ | DIY |
+| Token-budgeted `--agent` CLI, `SKILL.md` & 3-tool MCP | ✅ | ❌ | ❌ | ❌ |
+| GPU VRAM Sizing (`plan`) + Live SLO Benchmark (`bench`) | ✅ | ❌ | ❌ | ❌ |
+
+---
+
+## Docker & GitHub Actions Gate
+
+### Run QuantServe as a Regression Gate in CI
+
+Prevent model upgrades, quantization changes, or serving-flag tweaks from silently degrading latency or tool-calling quality in pull requests:
+
+```yaml
+- name: QuantServe Regression Gate
+  uses: adimalkar/quantserve@main
+  with:
+    baseline: benchmarks/baseline.json
+    candidate: benchmarks/candidate.json
+    policy: examples/policy.yaml
+    comment-pr: 'true'
 ```
 
-### Also Included: Sizing, Live Benchmarking & CI Gating
+Or gate directly on your SQLite shadow capture parity in 1 line:
+
 ```bash
-quantserve plan Qwen/Qwen2.5-32B-Instruct --gpu l40s --context 8192 --concurrency 16
-quantserve bench http://localhost:8000 --profile agentic --probes all -o baseline.json
-quantserve compare baseline.json candidate.json --html pareto.html
-quantserve gate --baseline baseline.json --candidate candidate.json --policy examples/policy.yaml
+quantserve status --min-parity 95.0
 ```
 
 ---
 
-## Security by Default
-- Binds strictly to `127.0.0.1` unless explicitly overridden with `--host`.
-- Never writes API keys or `Authorization` headers to SQLite or `quantserve.yaml`.
-- Optional 1-click PII redaction (emails, phones, SSNs, `sk-` keys, Bearer tokens) before saving captures.
+## Full CLI Reference
 
-## Development & Testing
+| Command | What It Does |
+| :--- | :--- |
+| `quantserve` | Launch Local Web Studio UI + Shadow/Canary Proxy (`:8080`) |
+| `quantserve --demo` | Launch preloaded with interactive GPT-4o vs. Qwen2.5-32B captures |
+| `quantserve init` | Auto-discover local LLM servers & write `quantserve.yaml` |
+| `quantserve status --agent` | ~150-token verdict, savings, and failure clusters (`--min-parity` for CI) |
+| `quantserve inspect <id> --agent` | ~200-token single-request Primary vs. Candidate diff |
+| `quantserve replay --only-diverged` | Re-test only failing prompts using `$0` SQLite cache |
+| `quantserve judge --limit 10` | Opt-in semantic AI Judge for ambiguous plain-text diffs |
+| `quantserve mcp` | Run ultra-thin 3-tool stdio MCP server |
+| `quantserve skill install` | Install progressive-disclosure `SKILL.md` for Claude/Cursor/Gemini/Codex |
+| `quantserve plan <hf-model> --gpu l40s` | Analytically size VRAM & export vLLM / SGLang / Docker / K8s configs |
+| `quantserve bench <url> --probes all` | Measure live P50/P95/P99 TTFT, TPOT, goodput & tool/JSON/needle probes |
+| `quantserve compare base.json cand.json --html out.html` | Generate interactive Pareto HTML & Markdown comparison reports |
+| `quantserve gate --baseline ... --candidate ...` | CI/CD pass/fail regression gate |
+
+---
+
+## Security & Privacy by Default
+
+- **Localhost-only by default:** Binds strictly to `127.0.0.1` unless explicitly overridden via `--host`.
+- **Zero key persistence:** Never writes API keys or `Authorization` headers to SQLite or `quantserve.yaml`.
+- **1-click PII redaction:** Automatically scrubs emails, phone numbers, SSNs, `sk-` API keys, and Bearer tokens before storing captures when enabled.
+
+## Development & Contributing
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
+git clone https://github.com/adimalkar/quantserve.git
+cd quantserve
+python3 -m venv .venv && source .venv/bin/activate
 pip install -e '.[dev]'
 make test PYTHON=python
 ```
 
-MIT License ([LICENSE](LICENSE)). See [CONTRIBUTING.md](CONTRIBUTING.md).
+Contributions, new provider presets, diff rules, and domain probes are welcome—see [CONTRIBUTING.md](CONTRIBUTING.md).
+If QuantServe saves you time or cuts your LLM bill, consider giving it a **★ Star** on GitHub!
+
+MIT License — see [LICENSE](LICENSE).

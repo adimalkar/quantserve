@@ -24,3 +24,4 @@ outputs/*.json
 outputs/*.log
 .cache/
 .venv/
+.quantserve/

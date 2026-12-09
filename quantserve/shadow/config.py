@@ -183,6 +183,8 @@ class ShadowConfig(BaseModel):
         ]
     )
     sample_rate: float = Field(default=1.0, ge=0.0, le=1.0)
+    canary_weight: float = Field(default=0.0, ge=0.0, le=1.0)
+    canary_fallback_to_primary: bool = True
     max_daily_spend_usd: float = Field(default=2.0, ge=0.0)
     use_cache: bool = True
     redact_pii: bool = False

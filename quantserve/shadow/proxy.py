@@ -161,6 +161,72 @@ def create_shadow_app(
         temperature = upstream_body.get("temperature")
         is_stream = bool(upstream_body.get("stream", False))
 
+        # Gradual Canary Traffic Split (0.0 = pure Shadow Mode, >0.0 = live canary with auto-fallback)
+        use_canary = bool(cfg.candidates) and cfg.canary_weight > 0.0 and (random.random() < cfg.canary_weight)
+        route_header = "primary"
+
+        if use_canary:
+            canary = cfg.candidates[0]
+            canary_v1 = normalize_v1_url(canary.base_url)
+            canary_headers: Dict[str, str] = {"Content-Type": "application/json"}
+            c_key = canary.resolved_api_key(fallback_header=request.headers.get("Authorization"))
+            if c_key:
+                canary_headers["Authorization"] = f"Bearer {c_key}"
+            canary_body = {**upstream_body, "model": canary.model}
+
+            if is_stream:
+                c_client = httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0))
+                try:
+                    c_ctx = c_client.stream("POST", f"{canary_v1}/chat/completions", headers=canary_headers, json=canary_body)
+                    c_resp = await c_ctx.__aenter__()
+                    if c_resp.status_code == 200:
+                        stream_out = web.StreamResponse(
+                            status=200,
+                            headers={
+                                "Content-Type": "text/event-stream",
+                                "Cache-Control": "no-cache",
+                                "X-QuantServe-Route": "canary",
+                            },
+                        )
+                        await stream_out.prepare(request)
+                        try:
+                            async for line in c_resp.aiter_lines():
+                                await stream_out.write((line + "\n").encode("utf-8"))
+                        finally:
+                            await c_ctx.__aexit__(None, None, None)
+                            await c_client.aclose()
+                            await stream_out.write_eof()
+                        return stream_out
+                    err_bytes = await c_resp.aread()
+                    await c_ctx.__aexit__(None, None, None)
+                    await c_client.aclose()
+                    if not cfg.canary_fallback_to_primary:
+                        return web.Response(status=c_resp.status_code, body=err_bytes, content_type="application/json", headers={"X-QuantServe-Route": "canary"})
+                    route_header = "canary-fallback-primary"
+                except Exception:
+                    await c_client.aclose()
+                    if not cfg.canary_fallback_to_primary:
+                        return web.json_response({"error": {"message": "Canary candidate unavailable"}}, status=502, headers={"X-QuantServe-Route": "canary"})
+                    route_header = "canary-fallback-primary"
+            else:
+                try:
+                    async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0)) as c_client:
+                        c_resp = await c_client.post(f"{canary_v1}/chat/completions", headers=canary_headers, json=canary_body)
+                    if c_resp.status_code == 200:
+                        return web.Response(
+                            status=200,
+                            body=c_resp.content,
+                            content_type="application/json",
+                            headers={"X-QuantServe-Route": "canary"},
+                        )
+                    if not cfg.canary_fallback_to_primary:
+                        return web.Response(status=c_resp.status_code, body=c_resp.content, content_type="application/json", headers={"X-QuantServe-Route": "canary"})
+                    route_header = "canary-fallback-primary"
+                except Exception:
+                    if not cfg.canary_fallback_to_primary:
+                        return web.json_response({"error": {"message": "Canary candidate unavailable"}}, status=502, headers={"X-QuantServe-Route": "canary"})
+                    route_header = "canary-fallback-primary"
+
         headers: Dict[str, str] = {"Content-Type": "application/json"}
         api_key = primary.resolved_api_key(fallback_header=request.headers.get("Authorization"))
         if api_key:
@@ -187,7 +253,7 @@ def create_shadow_app(
 
             stream_out = web.StreamResponse(
                 status=200,
-                headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"},
+                headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache", "X-QuantServe-Route": route_header},
             )
             await stream_out.prepare(request)
 
@@ -333,7 +399,7 @@ def create_shadow_app(
             status=200,
             body=upstream_resp.content,
             content_type="application/json",
-            headers={"X-QuantServe-Capture-Id": cid},
+            headers={"X-QuantServe-Capture-Id": cid, "X-QuantServe-Route": route_header},
         )
 
     async def handle_v1_messages(request: web.Request) -> web.StreamResponse:
@@ -371,6 +437,7 @@ def create_shadow_app(
         tools = normalized["tools"]
         temperature = normalized["temperature"]
         should_mirror = bool(cfg.candidates) and (random.random() <= cfg.sample_rate)
+        route_header = "primary"
         t_start = time.perf_counter()
 
         # --- Anthropic SSE Streaming pass-through ---
@@ -391,7 +458,7 @@ def create_shadow_app(
 
             stream_out = web.StreamResponse(
                 status=200,
-                headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"},
+                headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache", "X-QuantServe-Route": route_header},
             )
             await stream_out.prepare(request)
 
@@ -505,7 +572,7 @@ def create_shadow_app(
             status=200,
             body=upstream_resp.content,
             content_type="application/json",
-            headers={"X-QuantServe-Capture-Id": cid},
+            headers={"X-QuantServe-Capture-Id": cid, "X-QuantServe-Route": route_header},
         )
 
     # =========================================================================
@@ -524,6 +591,8 @@ def create_shadow_app(
         summary["proxy_url"] = f"http://{state.config.host}:{state.config.port}/v1"
         summary["max_daily_spend_usd"] = state.config.max_daily_spend_usd
         summary["sample_rate"] = state.config.sample_rate
+        summary["canary_weight"] = state.config.canary_weight
+        summary["canary_fallback_to_primary"] = state.config.canary_fallback_to_primary
         summary["redact_pii"] = state.config.redact_pii
         return web.json_response(summary)
 
@@ -576,7 +645,7 @@ def create_shadow_app(
     async def api_set_config(request: web.Request) -> web.Response:
         body = await request.json()
         merged = state.config.model_dump(mode="json")
-        for key in ("primary", "candidates", "sample_rate", "max_daily_spend_usd", "use_cache", "redact_pii", "monthly_request_volume"):
+        for key in ("primary", "candidates", "sample_rate", "canary_weight", "canary_fallback_to_primary", "max_daily_spend_usd", "use_cache", "redact_pii", "monthly_request_volume"):
             if key in body:
                 merged[key] = body[key]
         new_cfg = ShadowConfig.model_validate(merged)

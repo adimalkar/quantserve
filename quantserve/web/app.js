@@ -125,7 +125,9 @@
 
     const si = s.structural_issues || { json_failures: 0, tool_failures: 0 };
     $("kpi-structural").textContent = `JSON: ${si.json_failures === 0 ? "OK" : si.json_failures + " fail"} · Tools: ${si.tool_failures === 0 ? "OK" : si.tool_failures + " fail"}`;
-    $("kpi-spend-sub").textContent = `Today spend: $${Number(s.today_shadow_spend_usd || 0).toFixed(3)} / $${Number(s.max_daily_spend_usd || 0).toFixed(2)} · Cache hits: ${s.cache_hits || 0}`;
+    const canaryPct = Math.round(Number(s.canary_weight || 0) * 100);
+    const routeTxt = canaryPct > 0 ? `Canary ${canaryPct}% live` : "Shadow mode";
+    $("kpi-spend-sub").textContent = `${routeTxt} · Spend: $${Number(s.today_shadow_spend_usd || 0).toFixed(3)}/$${Number(s.max_daily_spend_usd || 0).toFixed(2)} · Cache: ${s.cache_hits || 0}`;
 
     // Failure cluster pills
     const cp = $("cluster-pills");
@@ -346,7 +348,9 @@
       $("cfg-c-model").value = c0.model || "";
       $("cfg-c-env").value = c0.api_key_env || "";
       $("cfg-sample").value = config.sample_rate;
+      $("cfg-canary").value = config.canary_weight ?? 0;
       $("cfg-spend").value = config.max_daily_spend_usd;
+      $("cfg-fallback").checked = config.canary_fallback_to_primary !== false;
       $("cfg-cache").checked = !!config.use_cache;
       $("cfg-pii").checked = !!config.redact_pii;
     } catch (e) {
@@ -482,6 +486,8 @@
             },
           ],
           sample_rate: Number($("cfg-sample").value),
+          canary_weight: Number($("cfg-canary").value),
+          canary_fallback_to_primary: $("cfg-fallback").checked,
           max_daily_spend_usd: Number($("cfg-spend").value),
           use_cache: $("cfg-cache").checked,
           redact_pii: $("cfg-pii").checked,

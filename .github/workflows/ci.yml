@@ -56,10 +56,15 @@ jobs:
           names = set(ZipFile(wheel).namelist())
           required = {
               "quantserve/cli/main.py",
-              "quantserve/bench/runner.py",
-              "quantserve/probes/registry.py",
-              "quantserve/planner/sizing.py",
-              "quantserve/gate/policy.py",
+              "quantserve/shadow/proxy.py",
+              "quantserve/shadow/store.py",
+              "quantserve/shadow/diff_engine.py",
+              "quantserve/shadow/sdk.py",
+              "quantserve/web/index.html",
+              "quantserve/web/app.js",
+              "quantserve/web/styles.css",
+              "quantserve/agent/mcp_server.py",
+              "quantserve/agent/SKILL.md",
           }
           assert required <= names, f"Missing from wheel: {required - names}"
           '

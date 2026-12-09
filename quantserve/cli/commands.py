@@ -1,16 +1,26 @@
-"""CLI command handlers with clean Rich terminal rendering and JSON output."""
+"""CLI command handlers for QuantServe v2 (Web UI + Shadow Proxy, CLI, Agent, and v1 tools)."""
 from __future__ import annotations
 
 import asyncio
 import json
 import os
 from pathlib import Path
+import threading
+import time
 from typing import Any, List
+import webbrowser
 
+from aiohttp import web
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
+from quantserve.agent.mcp_server import (
+    format_compact_inspect,
+    format_compact_summary,
+    run_stdio_mcp_server,
+)
+from quantserve.agent.skill import install_skill
 from quantserve.bench.runner import run_benchmark
 from quantserve.gate.policy import evaluate_gate, load_gate_policy
 from quantserve.hardware.catalog import list_gpu_keys
@@ -26,12 +36,313 @@ from quantserve.planner.sizing import build_plan
 from quantserve.reporting.compare import compare_reports, load_bench_report
 from quantserve.reporting.html_report import render_html_report
 from quantserve.reporting.markdown import render_compare_markdown, render_gate_markdown
+from quantserve.shadow.config import (
+    DEFAULT_CONFIG_PATH,
+    EndpointTarget,
+    ShadowConfig,
+    discover_local_servers,
+    load_shadow_config,
+    save_shadow_config,
+)
+from quantserve.shadow.demo_data import load_demo_dataset
+from quantserve.shadow.proxy import create_shadow_app
+from quantserve.shadow.replay import parse_uploaded_logs, replay_captures
+from quantserve.shadow.store import CaptureStore
 from quantserve.workload.drift import WorkloadDriftDetector
 from quantserve.workload.fingerprint import WorkloadFingerprinter
 from quantserve.workload.trace_parser import TraceParser
 
 console = Console()
 
+
+# =============================================================================
+# v2 Tri-Surface Commands: UI + Shadow Proxy, Init, Status, Inspect, Replay, MCP, Skill
+# =============================================================================
+
+def cmd_ui(args: Any) -> int:
+    """Launch the unified Local Web UI + Drop-In OpenAI Shadow Proxy."""
+    cfg_path = Path(args.config) if getattr(args, "config", None) else DEFAULT_CONFIG_PATH
+    cfg = load_shadow_config(cfg_path)
+    if getattr(args, "host", None):
+        cfg.host = args.host
+    if getattr(args, "port", None):
+        cfg.port = args.port
+    if getattr(args, "db", None):
+        cfg.db_path = args.db
+
+    store = CaptureStore(cfg.db_path)
+    if getattr(args, "demo", False):
+        load_demo_dataset(store)
+
+    app = create_shadow_app(config=cfg, store=store, config_path=cfg_path)
+    ui_url = f"http://{cfg.host}:{cfg.port}"
+    proxy_url = f"{ui_url}/v1"
+
+    info = Table(show_header=False, box=None)
+    info.add_column("k", style="bold cyan")
+    info.add_column("v")
+    info.add_row("Web Studio UI", f"[bold green]{ui_url}[/bold green]")
+    info.add_row("Shadow Proxy", f"[bold]{proxy_url}[/bold]  (set OPENAI_BASE_URL={proxy_url})")
+    info.add_row("Primary", f"{cfg.primary.label} → {cfg.primary.model}")
+    if cfg.candidates:
+        info.add_row("Candidate", f"{cfg.candidates[0].label} → {cfg.candidates[0].model}")
+    info.add_row("SQLite Store", str(Path(cfg.db_path).resolve()))
+    info.add_row("Spend Guard", f"${cfg.max_daily_spend_usd:.2f}/day · sample={int(cfg.sample_rate * 100)}% · cache={'on' if cfg.use_cache else 'off'}")
+    console.print(Panel(info, title="QuantServe Studio & Shadow Proxy", border_style="cyan"))
+
+    if not getattr(args, "no_open", False):
+        def _open_browser() -> None:
+            time.sleep(0.6)
+            try:
+                webbrowser.open(ui_url)
+            except Exception:
+                pass
+        threading.Thread(target=_open_browser, daemon=True).start()
+
+    try:
+        web.run_app(app, host=cfg.host, port=cfg.port, print=None)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        store.close()
+    return 0
+
+
+def cmd_init(args: Any) -> int:
+    """Quick setup wizard: auto-discovers local LLM servers and writes quantserve.yaml."""
+    cfg_path = Path(args.config) if getattr(args, "config", None) else DEFAULT_CONFIG_PATH
+    cfg = load_shadow_config(cfg_path)
+    found = asyncio.run(discover_local_servers())
+
+    if found:
+        first = found[0]
+        model = first["models"][0] if first["models"] else "local-model"
+        cfg.candidates = [
+            EndpointTarget(
+                label=f"{first['name']} ({model})",
+                base_url=first["base_url"],
+                model=model,
+                api_key_env="",
+            )
+        ]
+
+    if getattr(args, "primary_url", None):
+        cfg.primary.base_url = args.primary_url
+    if getattr(args, "primary_model", None):
+        cfg.primary.model = args.primary_model
+        cfg.primary.label = f"Primary ({args.primary_model})"
+    if getattr(args, "candidate_url", None):
+        c_model = getattr(args, "candidate_model", None) or (cfg.candidates[0].model if cfg.candidates else "local-model")
+        cfg.candidates = [
+            EndpointTarget(
+                label=f"Candidate ({c_model})",
+                base_url=args.candidate_url,
+                model=c_model,
+                api_key_env="",
+            )
+        ]
+    elif getattr(args, "candidate_model", None) and cfg.candidates:
+        cfg.candidates[0].model = args.candidate_model
+        cfg.candidates[0].label = f"Candidate ({args.candidate_model})"
+
+    saved = save_shadow_config(cfg, cfg_path)
+    if getattr(args, "json", False):
+        print(json.dumps({"saved": str(saved), "discovered_local": found, "config": cfg.model_dump(mode="json")}, indent=2))
+        return 0
+
+    console.print(f"[bold green]Wrote {saved}[/bold green]")
+    if found:
+        names = ", ".join(f"{s['name']} ({s['base_url']})" for s in found)
+        console.print(f"Auto-detected local servers: [cyan]{names}[/cyan]")
+    else:
+        console.print("[dim]No local Ollama/vLLM/SGLang/llama.cpp servers detected right now (you can configure them anytime in the Web UI).[/dim]")
+    console.print("Next step: run [bold]quantserve[/bold] (or [bold]quantserve --demo[/bold] to explore immediately).")
+    return 0
+
+
+def cmd_status(args: Any) -> int:
+    """Show shadow migration status — compact ~150-token digest in `--agent` mode."""
+    cfg = load_shadow_config(getattr(args, "config", None))
+    db_path = getattr(args, "db", None) or cfg.db_path
+    store = CaptureStore(db_path)
+    try:
+        if getattr(args, "demo", False) and store.get_summary()["total_captures"] == 0:
+            load_demo_dataset(store)
+        vol = getattr(args, "monthly_volume", None) or cfg.monthly_request_volume
+        summary = store.get_summary(candidate_label=getattr(args, "candidate", None), monthly_volume=vol)
+    finally:
+        store.close()
+
+    min_parity = getattr(args, "min_parity", None)
+    exit_code = 0
+    if min_parity is not None:
+        if summary["compared"] == 0 or summary["parity_pct"] < min_parity or summary["errors"] > 0:
+            exit_code = 1
+
+    if getattr(args, "agent", False):
+        print(json.dumps(format_compact_summary(summary), separators=(",", ":")))
+        return exit_code
+
+    if getattr(args, "json", False):
+        print(json.dumps(summary, indent=2))
+        return exit_code
+
+    table = Table(title=f"QuantServe Shadow Status ({summary['active_candidate'] or 'No candidate'})", show_header=False, box=None)
+    table.add_column("Metric", style="bold cyan")
+    table.add_column("Value")
+    table.add_row("Verdict", f"[bold]{summary['verdict']}[/bold] ({summary['parity_pct']}% parity across {summary['compared']} reqs)")
+    table.add_row("Breakdown", f"matched={summary['matched']} · diverged={summary['diverged']} · errors={summary['errors']} · cache_hits={summary['cache_hits']}")
+    table.add_row(
+        "Est. Monthly Savings",
+        f"${summary['est_monthly_savings_usd']:,.2f}/mo ({summary['savings_pct']}% at {summary['monthly_request_volume']:,} req/mo)",
+    )
+    if summary.get("speedup_x"):
+        table.add_row("P95 Latency", f"{summary['primary_p95_ms']} ms → {summary['candidate_p95_ms']} ms ({summary['speedup_x']}x)")
+    table.add_row("Today Shadow Spend", f"${summary['today_shadow_spend_usd']:.4f}")
+    console.print(Panel(table, border_style="green" if summary["verdict"] == "READY_TO_SWITCH" else "yellow"))
+
+    if summary["failure_clusters"]:
+        ft = Table(title="Failure Clusters (inspect with `quantserve inspect <id>`)")
+        ft.add_column("Failure Type", style="bold red")
+        ft.add_column("Count", justify="right")
+        ft.add_column("Sample IDs")
+        for c in summary["failure_clusters"]:
+            ft.add_row(c["type"], str(c["count"]), ", ".join(c["sample_ids"]))
+        console.print(ft)
+    return exit_code
+
+
+def cmd_inspect(args: Any) -> int:
+    """Inspect one captured request ID (compact ~200-token output in `--agent` mode)."""
+    cfg = load_shadow_config(getattr(args, "config", None))
+    store = CaptureStore(getattr(args, "db", None) or cfg.db_path)
+    try:
+        detail = store.get_capture_detail(args.capture_id)
+    finally:
+        store.close()
+
+    if not detail:
+        print(f"Error: Capture '{args.capture_id}' not found. Run `quantserve status` to list sample IDs.", file=os.sys.stderr)
+        return 1
+
+    compact = format_compact_inspect(detail, candidate_label=getattr(args, "candidate", None))
+    if getattr(args, "agent", False):
+        print(json.dumps(compact, separators=(",", ":")))
+        return 0
+    if getattr(args, "json", False):
+        print(json.dumps(detail, indent=2))
+        return 0
+
+    table = Table(title=f"Capture {detail['id']} — {compact['failure_type']}", show_header=False, box=None)
+    table.add_column("Field", style="bold cyan")
+    table.add_column("Value")
+    table.add_row("Prompt", compact["prompt"])
+    table.add_row("Primary", f"[{compact['primary_model']}] {compact['primary_output']}")
+    table.add_row("Candidate", f"[{compact['candidate']}] {compact['candidate_output']}")
+    table.add_row("Diff Details", "; ".join(compact["diff_details"]) or "—")
+    table.add_row("Cost Delta", f"${compact['cost_delta_usd']:.6f}/req")
+    console.print(Panel(table, border_style="cyan"))
+    return 0
+
+
+def cmd_replay(args: Any) -> int:
+    """Replay captured SQLite requests or an uploaded JSONL/CSV log against a candidate model."""
+    cfg = load_shadow_config(getattr(args, "config", None))
+    if getattr(args, "db", None):
+        cfg.db_path = args.db
+    if getattr(args, "no_cache", False):
+        cfg.use_cache = False
+
+    store = CaptureStore(cfg.db_path)
+    try:
+        # Optional JSONL/CSV import first
+        if getattr(args, "file", None):
+            fpath = Path(args.file)
+            if not fpath.is_file():
+                raise FileNotFoundError(f"Log file not found: {args.file}")
+            rows = parse_uploaded_logs(fpath.read_text(encoding="utf-8"), filename=fpath.name)
+            for row in rows:
+                store.insert_capture(
+                    capture_id=row.get("id"),
+                    session_tag="replay-import",
+                    primary_label=row["primary_model"],
+                    primary_url="uploaded://logs",
+                    primary_model=row["primary_model"],
+                    messages=row["messages"],
+                    tools=row.get("tools"),
+                    primary_content=row["expected_content"],
+                    primary_tool_calls=row.get("expected_tool_calls"),
+                )
+
+        if getattr(args, "candidate_url", None) and getattr(args, "candidate_model", None):
+            cand = EndpointTarget(
+                label=getattr(args, "label", None) or args.candidate_model,
+                base_url=args.candidate_url,
+                model=args.candidate_model,
+                api_key=getattr(args, "api_key", None),
+            )
+        elif cfg.candidates:
+            cand = cfg.candidates[0]
+            if getattr(args, "candidate_model", None):
+                cand = cand.model_copy(update={"model": args.candidate_model, "label": getattr(args, "label", None) or args.candidate_model})
+        else:
+            raise ValueError("No candidate configured. Pass --candidate-url & --candidate-model or run `quantserve init`.")
+
+        result = asyncio.run(
+            replay_captures(
+                store=store,
+                config=cfg,
+                candidate=cand,
+                only_diverged=bool(getattr(args, "only_diverged", False)),
+                limit=getattr(args, "limit", None),
+                concurrency=getattr(args, "concurrency", 4),
+            )
+        )
+    finally:
+        store.close()
+
+    if getattr(args, "agent", False):
+        compact = {
+            "replayed": result["replayed"],
+            "cache_hits": result.get("cache_hits", 0),
+            "summary": format_compact_summary(result["summary"]),
+        }
+        print(json.dumps(compact, separators=(",", ":")))
+        return 0
+    if getattr(args, "json", False):
+        print(json.dumps(result, indent=2))
+        return 0
+
+    s = result["summary"]
+    console.print(
+        f"[bold green]Replayed {result['replayed']} request(s)[/bold green] "
+        f"(cache hits: {result.get('cache_hits', 0)}) → "
+        f"[bold]{s['verdict']}[/bold] ({s['parity_pct']}% parity, est. savings ${s['est_monthly_savings_usd']:,.2f}/mo)"
+    )
+    return 0
+
+
+def cmd_mcp(args: Any) -> int:
+    """Run the ultra-thin 3-tool stdio MCP server."""
+    cfg = load_shadow_config(getattr(args, "config", None))
+    if getattr(args, "db", None):
+        cfg.db_path = args.db
+    return run_stdio_mcp_server(config=cfg)
+
+
+def cmd_skill(args: Any) -> int:
+    """Install QuantServe's progressive-disclosure SKILL.md for Claude Code / Cursor / Gemini / Codex."""
+    dest = install_skill(target=args.target)
+    if getattr(args, "json", False):
+        print(json.dumps({"installed": str(dest), "target": args.target}))
+        return 0
+    console.print(f"[bold green]Installed QuantServe SKILL.md[/bold green] → {dest}")
+    return 0
+
+
+# =============================================================================
+# v1 Foundation Commands (Hardware, Plan, Bench, Compare, Gate, Analyze)
+# =============================================================================
 
 def cmd_hardware(args: Any) -> int:
     if args.list:
@@ -114,7 +425,7 @@ def cmd_plan(args: Any) -> int:
         f"Weights {rec.weight_vram_gb:.2f} GB + KV {rec.kv_cache_vram_gb:.2f} GB + Overhead {rec.activation_overhead_gb:.2f} GB = "
         f"[bold]{rec.total_estimated_vram_gb:.2f} GB[/bold] (headroom: {rec.vram_headroom_gb:+.2f} GB)",
     )
-    console.print(Panel(info, title="QuantServe Analytical Plan (Estimate — Verify Live with `quantserve bench`)", border_style="cyan"))
+    console.print(Panel(info, title="QuantServe Analytical Plan (Estimate — Verify Live)", border_style="cyan"))
     console.print(f"[bold]vLLM command:[/bold]\n  {plan.vllm_command}\n")
     console.print(f"[bold]SGLang command:[/bold]\n  {plan.sglang_command}\n")
     if args.export_output:
@@ -172,15 +483,13 @@ def cmd_bench(args: Any) -> int:
     table.add_row("TTFT (P50 / P95 / P99)", f"{srv.ttft_p50_ms} / {srv.ttft_p95_ms} / {srv.ttft_p99_ms} ms")
     table.add_row("TPOT (P50 / P95 / P99)", f"{srv.tpot_p50_ms} / {srv.tpot_p95_ms} / {srv.tpot_p99_ms} ms")
     table.add_row("Throughput", f"{srv.output_tokens_per_s:.1f} out tok/s · {srv.request_throughput_rps:.2f} req/s")
-    table.add_row("SLO Goodput", f"{srv.slo_goodput_rps:.2f} req/s ({srv.slo_compliance_pct:.1f}% within TTFT<={srv.slo_ttft_ms}ms, TPOT<={srv.slo_tpot_ms}ms)")
+    table.add_row("SLO Goodput", f"{srv.slo_goodput_rps:.2f} req/s ({srv.slo_compliance_pct:.1f}%)")
     if srv.cost_per_1m_output_tokens_usd is not None:
         table.add_row("Cost / 1M Output Tok", f"${srv.cost_per_1m_output_tokens_usd:.4f}")
     if tel.peak_vram_gb is not None:
-        table.add_row("Peak GPU VRAM", f"{tel.peak_vram_gb:.2f} GB (avg {tel.avg_vram_gb:.2f} GB, samples={tel.gpu_samples_collected})")
+        table.add_row("Peak GPU VRAM", f"{tel.peak_vram_gb:.2f} GB")
     if tel.kv_cache_usage_peak_pct is not None:
         table.add_row("Server KV Cache Peak", f"{tel.kv_cache_usage_peak_pct:.1f}%")
-    if tel.prefix_cache_hit_rate_pct is not None:
-        table.add_row("Prefix Cache Hit Rate", f"{tel.prefix_cache_hit_rate_pct:.1f}%")
     console.print(Panel(table, border_style="green" if srv.failed_requests == 0 else "yellow"))
 
     if report.quality is not None:
@@ -220,10 +529,6 @@ def cmd_compare(args: Any) -> int:
         return 0
 
     console.print(md)
-    if args.html:
-        console.print(f"[green]Saved interactive HTML Pareto report to {args.html}[/green]")
-    if args.markdown:
-        console.print(f"[green]Saved Markdown report to {args.markdown}[/green]")
     return 0
 
 

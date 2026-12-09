@@ -1,121 +1,84 @@
-# QuantServe — The Quantization & Serving Truth Engine
+# QuantServe — Shadow-Test & Migrate to Cheaper / Self-Hosted LLMs Safely
 
-> **Did switching from BF16 to FP8/AWQ/GGUF—or upgrading vLLM/SGLang—just make your model faster, or did it silently break tool calling, JSON schemas, and long-context recall under load?**
+> **Stop guessing whether a cheaper or quantized LLM will break your app.**
+> Run one command (`quantserve`), mirror real production traffic with **zero added latency**, inspect side-by-side JSON & tool-call diffs in a local 3-pane Web UI, and see exact projected monthly \$ savings—before you switch.
 
-**QuantServe** is a lightweight, zero-PyTorch CLI and GitHub Action that benchmarks **any OpenAI-compatible LLM server** (`vLLM`, `SGLang`, `Ollama`, `llama.cpp`, `TensorRT-LLM`, cloud APIs) for **both**:
-1. **Real Serving SLOs & Hardware Telemetry** — concurrent streaming `TTFT`, `TPOT/ITL`, token throughput, SLO goodput, \$/1M output tokens, live vLLM/SGLang Prometheus `/metrics` (KV-cache saturation, prefix cache hit rate, queue depth), and `nvidia-smi` peak VRAM/power.
-2. **Fast Deterministic Quantization-Canary Quality Probes** — catches silent quantization & parser collapse in ~30–60s without an LLM-as-a-judge:
-   - `tool_calling` — strict OpenAI tool-call schema, argument types, multi-tool calls, abstention, and raw markup leakage detection (`<tool_call>`, `[TOOL_CALLS]`).
-   - `json_schema` — nested typed JSON, enums, quote escaping, and zero markdown fence leakage.
-   - `long_context` — needle-in-a-haystack across depths and context lengths (catches FP8/INT8 KV-cache drift).
-   - `coding_canary` — subprocess-sandboxed Python unit tests targeting edge cases where 4-bit quantization degrades first.
-   - `custom` — bring your own `--dataset my_prod_prompts.jsonl` with deterministic assertions.
-3. **Analytical Sizing & Export (`quantserve plan`)** — fetches real Hugging Face `config.json` geometry + a 35+ GPU catalog to calculate exact weight + GQA/MLA KV-cache VRAM and generate valid `vLLM`, `SGLang`, `Docker Compose`, and `Kubernetes` manifests.
+**Built for all three workflows from one tiny, zero-bloat Python + SQLite core (no Postgres, no Redis, no Docker, no PyTorch):**
+- 🌐 **Local Web Studio UI** (point-and-click for founders, PMs, and devs — includes 1-click Demo Mode, Side-by-Side Playground, and Drag-and-Drop JSONL/CSV log upload)
+- ⌨️ **1-Word CLI & 1-Line Python SDK** (`quantserve`, `quantserve init`, `quantserve replay`, `quantserve status`, or `client = shadow_client(OpenAI(), ...)`)
+- 🤖 **Zero-Waste Coding Agent Integration** (progressive-disclosure `SKILL.md`, ~150-token `--agent` digests, and an ultra-thin 3-tool `quantserve mcp` server — protects *both* your agent context quota and your LLM API bill)
 
 ---
 
-## Why QuantServe?
-
-| Tool | Speed / SLOs | Tool-Calling & JSON Quality | Long-Context KV Drift | VRAM & Cost Pareto | CI PR Gate | Zero-PyTorch Install |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| GuideLLM / AIPerf | ✅ | ❌ | ❌ | Partial | ❌ | Partial |
-| `lm-evaluation-harness` | ❌ | Partial | Partial | ❌ | ❌ | ❌ |
-| `llmfit` | Offline est. | ❌ | ❌ | Offline est. | ❌ | ✅ |
-| **QuantServe v1** | **✅ Live SSE** | **✅ Deterministic** | **✅ Needle** | **✅ Live + HTML** | **✅ Action** | **✅ 4 tiny deps** |
-
----
-
-## Install (2 seconds, zero PyTorch)
+## Quickstart (30 Seconds)
 
 ```bash
 pip install -e .
+
+# Launch Web Studio UI + Drop-In OpenAI Shadow Proxy at http://127.0.0.1:8080
+quantserve --demo
 ```
 
-Core dependencies are just `httpx`, `pydantic`, `pyyaml`, and `rich`. Runs cleanly on Linux, macOS, Windows, and standard GitHub Actions CPU runners.
+### Three Ways to Plug In Your Real App
+
+1. **Zero Code Change (`.env` / Cursor / n8n / Open WebUI / LangChain):**
+   ```bash
+   OPENAI_BASE_URL=http://127.0.0.1:8080/v1
+   ```
+   Primary responses stream straight back to your users with zero blocking delay; candidate models run asynchronously in the background.
+
+2. **1-Line Python SDK Wrapper (No Separate Proxy Process):**
+   ```python
+   from openai import OpenAI
+   from quantserve import shadow_client
+
+   client = shadow_client(OpenAI(), candidate="http://127.0.0.1:11434/v1", model="qwen2.5:14b")
+   ```
+
+3. **No-Code / Non-Developer (Browser Only):**
+   Run `quantserve`, click **Configure → Scan Now** (auto-detects local Ollama, vLLM, SGLang, llama.cpp), and use the **Playground** or **Drag & Drop JSONL/CSV Logs** right in your browser.
 
 ---
 
-## 60-Second Quickstart
+## Designed to Protect Your Token & Dollar Budgets
 
-### 1. Plan a deployment before spinning up GPUs (`quantserve plan`)
-Pulls real Hugging Face `config.json` dimensions (or `--offline` catalog) and sizes weights + KV cache + Tensor Parallelism:
+| Protection | How QuantServe Saves Your Usage |
+| :--- | :--- |
+| **\$0 Primary Re-billing** | Primary production responses are captured once in SQLite; `quantserve replay` tests 5 candidates without ever calling the expensive primary again. |
+| **SQLite Response Cache** | Content-addressed SHA256 cache (`response_cache`) returns repeated candidate prompts instantly at **\$0 / 0 tokens**. |
+| **\$0 Deterministic Diffs** | Catches broken JSON, dropped JSON keys, type mismatches, raw `<tool_call>` markup leaks, wrong tool names/args, refusal mismatches, and 2× latency spikes locally—zero LLM-as-a-judge fees. |
+| **Daily Spend Circuit-Breaker** | Configurable `max_daily_spend_usd` auto-pauses paid cloud shadow calls while keeping local `$0` Ollama/vLLM mirroring unlimited. |
+| **~150-Token Agent Digests** | `quantserve status --agent` returns grouped failure clusters + sample IDs instead of dumping raw logs; `quantserve mcp` exposes only **3 tiny tools** (<350-token schema). |
 
+---
+
+## CLI & Agent Reference
+
+```bash
+quantserve                          # Launch 3-pane Web Studio UI + Shadow Proxy (:8080)
+quantserve --demo                   # Launch preloaded with GPT-4o vs Qwen2.5-32B FP8/AWQ demo
+quantserve init                     # Auto-detect local servers & write quantserve.yaml
+quantserve status --agent           # ~150-token digest (verdict, $ savings, failure clusters)
+quantserve inspect demo_001 --agent # ~200-token single-request Primary vs Candidate diff
+quantserve replay --only-diverged   # Re-test only failing prompts using SQLite cache
+quantserve skill install            # Install progressive-disclosure SKILL.md for Claude/Cursor/Gemini
+quantserve mcp                      # Run ultra-thin 3-tool stdio MCP server
+```
+
+### Also Included: Sizing, Live Benchmarking & CI Gating
 ```bash
 quantserve plan Qwen/Qwen2.5-32B-Instruct --gpu l40s --context 8192 --concurrency 16
-quantserve plan meta-llama/Llama-3.1-70B-Instruct --gpu h100 --gpu-count 2 --export-format docker --export-output docker-compose.yml
-```
-
-> **Transparency note:** `quantserve plan` outputs **analytical VRAM estimates** (`measurement_type: analytical_estimate`). Always verify live performance and quality with `quantserve bench`.
-
-### 2. Benchmark a live endpoint for SLOs + Quantization Canaries (`quantserve bench`)
-Works with any running `vLLM`, `SGLang`, `Ollama`, or `llama.cpp` server:
-
-```bash
-# Baseline (e.g. BF16 or FP8)
-quantserve bench http://localhost:8000 \
-  --label "Qwen2.5-32B FP8" \
-  --quant fp8 --kv-cache auto \
-  --profile agentic --concurrency 8 --requests 32 \
-  --hourly-rate 1.15 \
-  --probes all \
-  --output reports/fp8.json
-
-# Candidate (e.g. INT4 AWQ + FP8 KV cache)
-quantserve bench http://localhost:8001 \
-  --label "Qwen2.5-32B AWQ + FP8-KV" \
-  --quant awq --kv-cache fp8 \
-  --profile agentic --concurrency 8 --requests 32 \
-  --hourly-rate 1.15 \
-  --probes all \
-  --output reports/awq_fp8kv.json
-```
-
-Replay real production traces or run your own domain assertions:
-```bash
-quantserve bench http://localhost:8000 --trace traces/rag_assistant.jsonl --dataset examples/custom_probes.jsonl -o reports/custom.json
-```
-
-### 3. Compare runs & generate an interactive HTML Pareto report (`quantserve compare`)
-
-```bash
-quantserve compare reports/fp8.json reports/awq_fp8kv.json \
-  --html reports/pareto.html \
-  --markdown reports/summary.md
-```
-
-Produces:
-- A copy-paste **GitHub / Reddit / HN Markdown table** with deltas and `★` Pareto-optimal markers.
-- A **self-contained HTML dashboard** (inline SVG Throughput-vs-Quality Pareto frontier + per-probe pass/fail drilldown, zero external CDN dependencies).
-
-### 4. Gate model/quant/engine upgrades in CI/CD (`quantserve gate` + GitHub Action)
-
-```bash
-quantserve gate \
-  --baseline reports/fp8.json \
-  --candidate reports/awq_fp8kv.json \
-  --policy examples/policy.yaml
-```
-
-Or drop directly into `.github/workflows/llm-gate.yml`:
-
-```yaml
-- uses: adimalkar/quantserve@v1
-  with:
-    baseline: reports/baseline.json
-    candidate: reports/candidate.json
-    policy: examples/policy.yaml
-    comment-pr: 'true'
-```
-
-### 5. Inspect hardware & detect workload trace drift
-
-```bash
-quantserve hardware                     # Live nvidia-smi / Apple Silicon probe (no PyTorch)
-quantserve hardware --list              # List 35+ datacenter, consumer & Apple Silicon GPUs
-quantserve analyze traces/rag_assistant.jsonl --compare-baseline traces/coding_assistant.jsonl
+quantserve bench http://localhost:8000 --profile agentic --probes all -o baseline.json
+quantserve compare baseline.json candidate.json --html pareto.html
+quantserve gate --baseline baseline.json --candidate candidate.json --policy examples/policy.yaml
 ```
 
 ---
+
+## Security by Default
+- Binds strictly to `127.0.0.1` unless explicitly overridden with `--host`.
+- Never writes API keys or `Authorization` headers to SQLite or `quantserve.yaml`.
+- Optional 1-click PII redaction (emails, phones, SSNs, `sk-` keys, Bearer tokens) before saving captures.
 
 ## Development & Testing
 
@@ -126,16 +89,4 @@ pip install -e '.[dev]'
 make test PYTHON=python
 ```
 
-The test suite exercises every layer—including real local HTTP/SSE OpenAI-compatible server integration tests, Prometheus `/metrics` scraping, sandboxed coding-canary execution, Pareto comparison, HTML/Markdown generation, policy gating, and CLI end-to-end flows.
-
-## Current Status & Limitations (v1.0 Foundation)
-
-QuantServe v1.0 replaces the earlier synthetic/simulated prototype with a zero-PyTorch, real-measurement architecture. Be aware of the current scope before adopting it in production:
-
-- **Built-in canary probes are a fast starter set (9–13 cases across 4 probes):** Useful for smoke-testing parser/schema/KV-cache breakage, but not yet a statistically large evaluation suite. Use `--dataset` with your own production prompts for domain-critical gating.
-- **No empirical benchmark table published yet:** Real GPU measurements across quantized checkpoints (`BF16` vs `FP8` vs `AWQ` vs `GGUF`) are planned next.
-- **Upcoming focus:** Expanding statistical depth (logprob KL-divergence / silent quantization detection, shadow traffic replay on real production requests, live `doctor` diagnostics, and larger non-memorized probe suites).
-
-## Contributing & License
-
-MIT License ([LICENSE](LICENSE)). Pull requests to `main` require passing CI checks (`Tests / Python 3.10`, `Tests / Python 3.12`, `Build package`). See [CONTRIBUTING.md](CONTRIBUTING.md).
+MIT License ([LICENSE](LICENSE)). See [CONTRIBUTING.md](CONTRIBUTING.md).

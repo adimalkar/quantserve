@@ -139,3 +139,29 @@ def test_predict_batch_with_uncertainty_wide_and_skewed_trees():
     assert pred.tpot.lower_90 <= pred.tpot.point <= pred.tpot.upper_90
     assert pred.throughput.lower_90 == pytest.approx(70.0)
     assert pred.throughput.upper_90 == pytest.approx(130.0)
+
+
+def test_surrogate_extracts_w4a16_and_sparse_bit_widths():
+    surrogate = PerformanceSurrogate()
+    hw = {"memory_bandwidth_gbs": 192.0, "fp16_tflops": 36.0, "total_vram_gb": 6.0}
+    wl = {"avg_prompt_tokens": 128.0, "avg_output_tokens": 32.0, "concurrency": 4, "request_rate": 2.0}
+    meta = {"params_billion": 1.23, "num_layers": 16, "hidden_size": 2048, "num_kv_heads": 8, "num_heads": 32}
+
+    vec_w4a16 = surrogate._extract_feature_vector(
+        {"quantization": "w4a16", "kv_cache_precision": "fp8_e4m3", "max_num_seqs": 8, "max_num_batched_tokens": 1024, "chunked_prefill": True},
+        hw,
+        wl,
+        meta,
+    )
+    # Index 5 is w_bits, index 6 is kv_bits
+    assert vec_w4a16[5] == pytest.approx(4.0)
+    assert vec_w4a16[6] == pytest.approx(8.0)
+
+    vec_sparse = surrogate._extract_feature_vector(
+        {"quantization": "sparse_2_4", "kv_cache_precision": "int8", "max_num_seqs": 8, "max_num_batched_tokens": 1024, "chunked_prefill": True},
+        hw,
+        wl,
+        meta,
+    )
+    assert vec_sparse[5] == pytest.approx(8.0)
+    assert vec_sparse[6] == pytest.approx(8.0)

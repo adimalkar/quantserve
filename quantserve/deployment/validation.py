@@ -1,6 +1,7 @@
 """Validation utilities for deployment configurations against GPU hardware limits."""
-from typing import Tuple
-from quantserve.advisor.config_space import DeploymentConfig
+import math
+from typing import Any, Dict, Optional, Tuple
+from quantserve.advisor.config_space import DeploymentConfig, estimate_vram_gb
 from quantserve.advisor.hardware_probe import HardwareProfile
 
 
@@ -13,22 +14,41 @@ class DeploymentValidator:
         hardware: HardwareProfile,
         param_count: float,
         context_len: int = 2048,
+        model_metadata: Optional[Dict[str, Any]] = None,
     ) -> Tuple[bool, str]:
-        # 1. Precision checks
-        if config.quantization not in hardware.supported_precisions:
+        # 1. Structural and numerical bounds checks
+        if not math.isfinite(param_count) or param_count <= 0:
+            return False, "Parameter count must be a finite positive value."
+        if context_len <= 0:
+            return False, "Context length must be positive."
+        if config.max_num_seqs <= 0:
+            return False, "max_num_seqs must be positive."
+        if config.max_num_batched_tokens <= 0:
+            return False, "max_num_batched_tokens must be positive."
+        if not math.isfinite(config.gpu_memory_utilization) or not (0.0 < config.gpu_memory_utilization <= 1.0):
+            return False, "gpu_memory_utilization must be in (0.0, 1.0]."
+        if not math.isfinite(hardware.total_vram_gb) or hardware.total_vram_gb <= 0:
+            return False, "Hardware total_vram_gb must be a finite positive value."
+
+        # 2. Precision checks
+        supported = {p.lower() for p in hardware.supported_precisions}
+        if config.quantization.lower() not in supported:
             return False, f"Quantization '{config.quantization}' not supported on {hardware.name}"
 
-        if config.kv_cache_precision == "fp8" and not hardware.supports_fp8:
+        if "fp8" in config.kv_cache_precision.lower() and not hardware.supports_fp8:
             return False, f"FP8 KV-cache not supported on {hardware.arch} (requires Ada/Hopper+)"
 
-        # 2. Memory limit check
-        b_per_param = 0.5 if "int4" in config.quantization else (1.0 if "8" in config.quantization else 2.0)
-        weight_gb = (param_count * b_per_param) / (1024.0 ** 3)
+        # 3. Model-aware memory limit check
+        try:
+            est_vram = estimate_vram_gb(
+                config,
+                param_count=param_count,
+                context_len=context_len,
+                model_metadata=model_metadata,
+            )
+        except ValueError as exc:
+            return False, str(exc)
 
-        kv_bytes_per_tok = 1.0 if config.kv_cache_precision in ("int8", "fp8") else 2.0
-        kv_gb = (config.max_num_seqs * context_len * 32 * 1024 * (kv_bytes_per_tok / 2.0)) / (1024.0 ** 3)
-
-        est_vram = weight_gb + kv_gb + 0.4
         max_vram = hardware.total_vram_gb * config.gpu_memory_utilization
 
         if est_vram > max_vram:

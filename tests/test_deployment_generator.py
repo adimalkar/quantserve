@@ -58,3 +58,65 @@ def test_deployment_validator(sample_config):
     a10 = HARDWARE_PRESETS["a10g"]  # No native FP8
     valid_a10, msg_a10 = DeploymentValidator.validate(invalid_cfg, a10, param_count=1.23e9)
     assert valid_a10 is False
+
+
+def test_deployment_validator_model_geometry_and_bounds():
+    ada = HARDWARE_PRESETS["ada_4050"]
+    meta_3b = {
+        "num_layers": 28,
+        "hidden_size": 3072,
+        "num_heads": 24,
+        "num_kv_heads": 8,
+    }
+    high_seq_cfg = DeploymentConfig(
+        quantization="int4_awq",
+        kv_cache_precision="int8",
+        max_num_seqs=64,
+        max_num_batched_tokens=2048,
+        chunked_prefill=True,
+    )
+    # With true 3B KV geometry, max_num_seqs=64 requires ~9.0 GB and must fail validation on 6 GB GPU
+    valid_3b, msg_3b = DeploymentValidator.validate(
+        high_seq_cfg, ada, param_count=3.21e9, context_len=2048, model_metadata=meta_3b
+    )
+    assert valid_3b is False
+    assert "exceeds usable VRAM limit" in msg_3b
+
+    # Lower concurrency fits comfortably
+    low_seq_cfg = DeploymentConfig(
+        quantization="int4_awq",
+        kv_cache_precision="int8",
+        max_num_seqs=8,
+        max_num_batched_tokens=2048,
+        chunked_prefill=True,
+    )
+    valid_low, _ = DeploymentValidator.validate(
+        low_seq_cfg, ada, param_count=3.21e9, context_len=2048, model_metadata=meta_3b
+    )
+    assert valid_low is True
+
+    # sparse_2_4 uses 1.0 B/param (packed 50% weights), so 3.21B fits in 6 GB at seq=4
+    sparse_cfg = DeploymentConfig(
+        quantization="sparse_2_4",
+        kv_cache_precision="int8",
+        max_num_seqs=4,
+        max_num_batched_tokens=1024,
+        chunked_prefill=True,
+    )
+    valid_sparse, _ = DeploymentValidator.validate(
+        sparse_cfg, ada, param_count=3.21e9, context_len=2048, model_metadata=meta_3b
+    )
+    assert valid_sparse is True
+
+    # Structural and numerical bounds checks
+    assert DeploymentValidator.validate(low_seq_cfg, ada, param_count=0.0)[0] is False
+    assert DeploymentValidator.validate(low_seq_cfg, ada, param_count=1.23e9, context_len=0)[0] is False
+
+    bad_util = DeploymentConfig("int4_awq", "int8", 8, 2048, True, gpu_memory_utilization=1.2)
+    assert DeploymentValidator.validate(bad_util, ada, param_count=1.23e9)[0] is False
+
+    bad_seqs = DeploymentConfig("int4_awq", "int8", 0, 2048, True)
+    assert DeploymentValidator.validate(bad_seqs, ada, param_count=1.23e9)[0] is False
+
+    fp8_kv = DeploymentConfig("int4_awq", "fp8_e4m3", 8, 2048, True)
+    assert DeploymentValidator.validate(fp8_kv, HARDWARE_PRESETS["a10g"], param_count=1.23e9)[0] is False

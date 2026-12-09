@@ -5,6 +5,8 @@ import numpy as np
 from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor
 from sklearn.preprocessing import StandardScaler
 
+from quantserve.advisor.config_space import bytes_per_param, kv_bytes_per_element
+
 
 @dataclass
 class SurrogatePrediction:
@@ -44,9 +46,9 @@ class PerformanceSurrogate:
 
         # 2. Compression specs
         q_str = str(config.get("quantization", "fp16")).lower()
-        w_bits = 4.0 if "int4" in q_str else (8.0 if ("int8" in q_str or "fp8" in q_str) else 16.0)
+        w_bits = bytes_per_param(q_str) * 8.0
         kv_str = str(config.get("kv_cache_precision", "fp16")).lower()
-        kv_bits = 8.0 if ("int8" in kv_str or "fp8" in kv_str) else 16.0
+        kv_bits = kv_bytes_per_element(kv_str) * 8.0
         is_awq = 1.0 if "awq" in q_str else 0.0
         is_smoothquant = 1.0 if "smooth" in q_str else 0.0
 

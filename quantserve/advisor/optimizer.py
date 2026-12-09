@@ -1,4 +1,5 @@
 """Intelligent constrained deployment optimizer for LLM inference."""
+import math
 from typing import Dict, Any, List, Optional
 import numpy as np
 
@@ -68,12 +69,12 @@ class DeploymentOptimizer:
         bw_gbs = max(hardware.memory_bandwidth_gbs, 1e-6)
         ridge_point = hardware.fp16_tflops / (bw_gbs / 1000.0)
         q_lower = best_cfg.quantization.lower()
-        if "int4" in q_lower:
+        if any(tok in q_lower for tok in ("int4", "w4a16", "awq", "gptq")):
             traffic_note = (
                 f"{best_cfg.quantization.upper()} reduces DRAM weight read traffic by up to 73.4% "
                 f"without inducing compute saturation."
             )
-        elif "fp8" in q_lower or "int8" in q_lower or "8" in q_lower:
+        elif any(tok in q_lower for tok in ("fp8", "int8", "w8a8", "sparse")):
             traffic_note = (
                 f"{best_cfg.quantization.upper()} reduces DRAM weight read traffic by ~50.0% "
                 f"while preserving near-FP16 accuracy."
@@ -114,10 +115,22 @@ class DeploymentOptimizer:
         all_candidates = self.config_space.generate_all_candidates()
         total_candidates = len(all_candidates)
 
-        # 2. Prune physical impossibilities
+        # 2. Prune physical impossibilities using actual model geometry and workload context
         param_count = float(meta["params_billion"]) * 1e9
+        workload_ctx = int(
+            math.ceil(
+                float(workload.get("avg_prompt_tokens", 0.0))
+                + float(workload.get("avg_output_tokens", 0.0))
+            )
+        )
+        explicit_ctx = int(workload.get("context_len", 0) or 0)
+        context_len = max(2048, explicit_ctx, workload_ctx)
         valid_candidates = self.config_space.prune_for_hardware(
-            all_candidates, hardware, param_count=param_count
+            all_candidates,
+            hardware,
+            param_count=param_count,
+            context_len=context_len,
+            model_metadata=meta,
         )
         pruned_count = total_candidates - len(valid_candidates)
 
@@ -142,13 +155,13 @@ class DeploymentOptimizer:
 
         for cand, pred in zip(valid_candidates, predictions):
             q_str = cand.quantization.lower()
-            if q_str == "fp16":
+            if q_str in ("fp16", "bf16"):
                 qual_ret = 100.0
             elif "fp8" in q_str:
                 qual_ret = 99.4
-            elif "smooth" in q_str:
+            elif "smooth" in q_str or "w8a8" in q_str or "int8" in q_str:
                 qual_ret = 99.0
-            elif "awq" in q_str:
+            elif "awq" in q_str or "w4a16" in q_str:
                 qual_ret = 98.7
             elif "gptq" in q_str:
                 qual_ret = 97.2

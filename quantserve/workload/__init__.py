@@ -1,17 +1,13 @@
-"""Workload ingestion, trace parsing, fingerprinting, and drift detection."""
-from quantserve.workload.trace_parser import TraceRecord, TraceParser
+"""Workload trace parsing, fingerprinting, and distribution drift detection."""
+from quantserve.workload.trace_parser import TraceParser, TraceRecord
 from quantserve.workload.fingerprint import WorkloadFingerprint, WorkloadFingerprinter
 from quantserve.workload.drift import DriftReport, WorkloadDriftDetector
-from quantserve.workload.collector import RequestTraceCollector
-from quantserve.workload.synthetic import SyntheticTraceGenerator
 
 __all__ = [
-    "TraceRecord",
     "TraceParser",
+    "TraceRecord",
     "WorkloadFingerprint",
     "WorkloadFingerprinter",
     "DriftReport",
     "WorkloadDriftDetector",
-    "RequestTraceCollector",
-    "SyntheticTraceGenerator",
 ]

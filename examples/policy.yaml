@@ -1,0 +1,19 @@
+# Example QuantServe CI/CD Regression Gate Policy
+require_measured: true
+max_ttft_p95_increase_pct: 15.0
+max_tpot_p95_increase_pct: 15.0
+max_throughput_drop_pct: 15.0
+max_vram_increase_gb: 1.0
+max_error_rate_pct: 1.0
+max_overall_quality_drop_pp: 2.0
+min_overall_quality_pct: 90.0
+
+max_probe_drop_pp:
+  tool_calling: 3.0
+  json_schema: 3.0
+  long_context: 5.0
+  coding_canary: 5.0
+
+min_probe_score_pct:
+  tool_calling: 90.0
+  json_schema: 95.0

@@ -1,4 +1,4 @@
-"""QuantServe: Hardware-Aware LLM Deployment Optimizer."""
+"""QuantServe: The Quantization & Serving Truth Engine for LLM inference."""
 
-__version__ = "0.2.0"
-__author__ = "QuantServe Systems Team"
+__version__ = "1.0.0"
+__all__ = ["__version__"]

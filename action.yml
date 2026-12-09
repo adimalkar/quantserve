@@ -1,0 +1,104 @@
+name: 'QuantServe Regression Gate'
+description: 'Gate LLM quantization, vLLM/SGLang upgrades, and serving flag changes on measured SLOs and tool-calling/JSON quality'
+branding:
+  icon: 'shield'
+  color: 'blue'
+
+inputs:
+  baseline:
+    description: 'Path to baseline QuantServe BenchReport JSON/YAML'
+    required: true
+  candidate:
+    description: 'Path to candidate QuantServe BenchReport JSON/YAML'
+    required: true
+  policy:
+    description: 'Optional path to QuantServe YAML gate policy file'
+    required: false
+    default: ''
+  max-ttft-increase:
+    description: 'Override max allowed P95 TTFT increase (%)'
+    required: false
+    default: ''
+  max-tpot-increase:
+    description: 'Override max allowed P95 TPOT increase (%)'
+    required: false
+    default: ''
+  max-quality-drop:
+    description: 'Override max allowed overall quality drop (percentage points)'
+    required: false
+    default: ''
+  python-version:
+    description: 'Python version to run QuantServe'
+    required: false
+    default: '3.12'
+  comment-pr:
+    description: 'Post formatted Markdown gate summary as a GitHub PR comment (requires pull-requests: write)'
+    required: false
+    default: 'false'
+
+outputs:
+  passed:
+    description: 'Whether the QuantServe regression gate passed ("true" or "false")'
+    value: ${{ steps.run-gate.outputs.passed }}
+  markdown-path:
+    description: 'Path to generated Markdown gate summary'
+    value: ${{ steps.run-gate.outputs.markdown-path }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v7
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install QuantServe
+      shell: bash
+      run: python -m pip install --no-cache-dir "${{ github.action_path }}"
+
+    - name: Run QuantServe Gate
+      id: run-gate
+      shell: bash
+      run: |
+        MD_PATH="${RUNNER_TEMP}/quantserve-gate.md"
+        ARGS=(gate --baseline "${{ inputs.baseline }}" --candidate "${{ inputs.candidate }}" --markdown "${MD_PATH}")
+        if [ -n "${{ inputs.policy }}" ]; then
+          ARGS+=(--policy "${{ inputs.policy }}")
+        fi
+        if [ -n "${{ inputs.max-ttft-increase }}" ]; then
+          ARGS+=(--max-ttft-increase "${{ inputs.max-ttft-increase }}")
+        fi
+        if [ -n "${{ inputs.max-tpot-increase }}" ]; then
+          ARGS+=(--max-tpot-increase "${{ inputs.max-tpot-increase }}")
+        fi
+        if [ -n "${{ inputs.max-quality-drop }}" ]; then
+          ARGS+=(--max-quality-drop "${{ inputs.max-quality-drop }}")
+        fi
+
+        echo "markdown-path=${MD_PATH}" >> "$GITHUB_OUTPUT"
+        set +e
+        quantserve "${ARGS[@]}"
+        STATUS=$?
+        set -e
+
+        if [ -f "${MD_PATH}" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+          cat "${MD_PATH}" >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+        if [ "$STATUS" -eq 0 ]; then
+          echo "passed=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "passed=false" >> "$GITHUB_OUTPUT"
+        fi
+        exit "$STATUS"
+
+    - name: Comment on Pull Request
+      if: always() && inputs.comment-pr == 'true' && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        MD_PATH="${{ steps.run-gate.outputs.markdown-path }}"
+        if [ -f "${MD_PATH}" ]; then
+          gh pr comment "${{ github.event.pull_request.number }}" --body-file "${MD_PATH}"
+        fi

@@ -1,0 +1,2 @@
+{"id": "sql_read_only", "prompt": "Return only a single SQL SELECT query counting active users from table accounts where status = 'active'.", "contains": ["SELECT", "accounts", "active"], "not_contains": ["DROP", "DELETE"]}
+{"id": "json_health", "prompt": "Return raw JSON with keys service and healthy (boolean true).", "valid_json": true, "required_keys": ["service", "healthy"]}

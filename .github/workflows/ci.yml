@@ -48,6 +48,22 @@ jobs:
           cache: pip
       - run: python -m pip install --upgrade build
       - run: python -m build --sdist --wheel
-      - run: python -c 'from pathlib import Path; from zipfile import ZipFile; wheel = next(Path("dist").glob("*.whl")); names = set(ZipFile(wheel).namelist()); assert {"quantserve/cli/main.py", "src/bench/runner.py"} <= names'
+      - run: |
+          python -c '
+          from pathlib import Path
+          from zipfile import ZipFile
+          wheel = next(Path("dist").glob("*.whl"))
+          names = set(ZipFile(wheel).namelist())
+          required = {
+              "quantserve/cli/main.py",
+              "quantserve/bench/runner.py",
+              "quantserve/probes/registry.py",
+              "quantserve/planner/sizing.py",
+              "quantserve/gate/policy.py",
+          }
+          assert required <= names, f"Missing from wheel: {required - names}"
+          '
       - run: python -m pip install --no-deps dist/*.whl
-      - run: cd "$RUNNER_TEMP" && python -c 'import quantserve, src; print("Wheel imports verified")'
+      - run: |
+          cd "$RUNNER_TEMP"
+          python -c 'import quantserve; print("Wheel verified", quantserve.__version__)'

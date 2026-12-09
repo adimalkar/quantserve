@@ -1,0 +1,685 @@
+"""Zero-config SQLite capture store, content-addressed cache, and spend ledger."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+import threading
+from typing import Any, Dict, List, Optional
+import uuid
+
+from quantserve.workload.fingerprint import percentile
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _utc_today() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def make_cache_key(
+    base_url: str,
+    model: str,
+    messages: List[Dict[str, Any]],
+    tools: Optional[List[Dict[str, Any]]] = None,
+    temperature: Optional[float] = None,
+) -> str:
+    """Content-addressed SHA256 key for Promptfoo-style zero-cost replay caching."""
+    blob = json.dumps(
+        {
+            "u": base_url.strip().rstrip("/"),
+            "m": model.strip(),
+            "msg": messages,
+            "t": tools or [],
+            "temp": temperature,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+class CaptureStore:
+    """Thread-safe local SQLite store for shadow captures, diffs, response cache, and spend limits."""
+
+    def __init__(self, db_path: str | Path = ".quantserve/captures.db"):
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._init_schema()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            self._conn.executescript(
+                """
+                PRAGMA journal_mode=WAL;
+                PRAGMA foreign_keys=ON;
+
+                CREATE TABLE IF NOT EXISTS captures (
+                    id TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    session_tag TEXT NOT NULL DEFAULT 'live',
+                    primary_label TEXT NOT NULL,
+                    primary_url TEXT NOT NULL,
+                    primary_model TEXT NOT NULL,
+                    request_hash TEXT NOT NULL,
+                    messages_json TEXT NOT NULL,
+                    tools_json TEXT,
+                    temperature REAL,
+                    primary_content TEXT NOT NULL DEFAULT '',
+                    primary_tool_calls_json TEXT,
+                    primary_ttft_ms REAL,
+                    primary_e2e_ms REAL,
+                    primary_prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                    primary_completion_tokens INTEGER NOT NULL DEFAULT 0,
+                    primary_cost_usd REAL NOT NULL DEFAULT 0.0,
+                    primary_status INTEGER NOT NULL DEFAULT 200,
+                    streamed INTEGER NOT NULL DEFAULT 0
+                );
+
+                CREATE TABLE IF NOT EXISTS shadow_results (
+                    id TEXT PRIMARY KEY,
+                    capture_id TEXT NOT NULL REFERENCES captures(id) ON DELETE CASCADE,
+                    created_at TEXT NOT NULL,
+                    candidate_label TEXT NOT NULL,
+                    candidate_url TEXT NOT NULL,
+                    candidate_model TEXT NOT NULL,
+                    content TEXT NOT NULL DEFAULT '',
+                    tool_calls_json TEXT,
+                    ttft_ms REAL,
+                    e2e_ms REAL,
+                    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                    completion_tokens INTEGER NOT NULL DEFAULT 0,
+                    cost_usd REAL NOT NULL DEFAULT 0.0,
+                    status INTEGER NOT NULL DEFAULT 200,
+                    error TEXT,
+                    from_cache INTEGER NOT NULL DEFAULT 0,
+                    diff_status TEXT NOT NULL DEFAULT 'match',
+                    failure_type TEXT NOT NULL DEFAULT 'match',
+                    similarity_score REAL NOT NULL DEFAULT 1.0,
+                    diff_details_json TEXT NOT NULL DEFAULT '{}',
+                    human_verdict TEXT,
+                    human_note TEXT
+                );
+
+                CREATE TABLE IF NOT EXISTS response_cache (
+                    cache_key TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    response_json TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS spend_ledger (
+                    day TEXT PRIMARY KEY,
+                    spend_usd REAL NOT NULL DEFAULT 0.0
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_captures_created ON captures(created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_shadow_capture ON shadow_results(capture_id);
+                CREATE INDEX IF NOT EXISTS idx_shadow_status ON shadow_results(diff_status, failure_type);
+                """
+            )
+            self._conn.commit()
+
+    # --- Content-Addressed Cache ---
+    def get_cached_response(self, cache_key: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT response_json FROM response_cache WHERE cache_key = ?",
+                (cache_key,),
+            ).fetchone()
+            if not row:
+                return None
+            return json.loads(row["response_json"])
+
+    def put_cached_response(self, cache_key: str, response: Dict[str, Any]) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO response_cache (cache_key, created_at, response_json) VALUES (?, ?, ?)",
+                (cache_key, _utc_now_iso(), json.dumps(response)),
+            )
+            self._conn.commit()
+
+    def clear_cache(self) -> int:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM response_cache")
+            self._conn.commit()
+            return cur.rowcount
+
+    # --- Spend Guard ---
+    def get_today_spend_usd(self) -> float:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT spend_usd FROM spend_ledger WHERE day = ?",
+                (_utc_today(),),
+            ).fetchone()
+            return float(row["spend_usd"]) if row else 0.0
+
+    def record_spend_usd(self, delta_usd: float) -> float:
+        if delta_usd <= 0:
+            return self.get_today_spend_usd()
+        day = _utc_today()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO spend_ledger (day, spend_usd) VALUES (?, ?)
+                ON CONFLICT(day) DO UPDATE SET spend_usd = spend_usd + excluded.spend_usd
+                """,
+                (day, float(delta_usd)),
+            )
+            self._conn.commit()
+            return self.get_today_spend_usd()
+
+    # --- Captures & Shadow Results ---
+    def insert_capture(
+        self,
+        primary_label: str,
+        primary_url: str,
+        primary_model: str,
+        messages: List[Dict[str, Any]],
+        primary_content: str,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        temperature: Optional[float] = None,
+        primary_tool_calls: Optional[List[Dict[str, Any]]] = None,
+        primary_ttft_ms: Optional[float] = None,
+        primary_e2e_ms: Optional[float] = None,
+        primary_prompt_tokens: int = 0,
+        primary_completion_tokens: int = 0,
+        primary_cost_usd: float = 0.0,
+        primary_status: int = 200,
+        streamed: bool = False,
+        session_tag: str = "live",
+        capture_id: Optional[str] = None,
+    ) -> str:
+        cid = capture_id or f"req_{uuid.uuid4().hex[:8]}"
+        req_hash = make_cache_key("req", "", messages, tools, temperature)[:16]
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO captures (
+                    id, created_at, session_tag, primary_label, primary_url, primary_model,
+                    request_hash, messages_json, tools_json, temperature,
+                    primary_content, primary_tool_calls_json, primary_ttft_ms, primary_e2e_ms,
+                    primary_prompt_tokens, primary_completion_tokens, primary_cost_usd,
+                    primary_status, streamed
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    cid,
+                    _utc_now_iso(),
+                    session_tag,
+                    primary_label,
+                    primary_url,
+                    primary_model,
+                    req_hash,
+                    json.dumps(messages),
+                    json.dumps(tools) if tools else None,
+                    temperature,
+                    primary_content,
+                    json.dumps(primary_tool_calls) if primary_tool_calls else None,
+                    primary_ttft_ms,
+                    primary_e2e_ms,
+                    primary_prompt_tokens,
+                    primary_completion_tokens,
+                    primary_cost_usd,
+                    primary_status,
+                    1 if streamed else 0,
+                ),
+            )
+            self._conn.commit()
+        return cid
+
+    def upsert_shadow_result(
+        self,
+        capture_id: str,
+        candidate_label: str,
+        candidate_url: str,
+        candidate_model: str,
+        content: str,
+        diff_status: str,
+        failure_type: str,
+        similarity_score: float,
+        diff_details: Dict[str, Any],
+        tool_calls: Optional[List[Dict[str, Any]]] = None,
+        ttft_ms: Optional[float] = None,
+        e2e_ms: Optional[float] = None,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+        cost_usd: float = 0.0,
+        status: int = 200,
+        error: Optional[str] = None,
+        from_cache: bool = False,
+    ) -> str:
+        with self._lock:
+            existing = self._conn.execute(
+                "SELECT id, human_verdict, human_note FROM shadow_results WHERE capture_id = ? AND candidate_label = ?",
+                (capture_id, candidate_label),
+            ).fetchone()
+            rid = existing["id"] if existing else f"sh_{uuid.uuid4().hex[:8]}"
+            human_verdict = existing["human_verdict"] if existing else None
+            human_note = existing["human_note"] if existing else None
+            if existing:
+                self._conn.execute("DELETE FROM shadow_results WHERE id = ?", (rid,))
+
+            self._conn.execute(
+                """
+                INSERT INTO shadow_results (
+                    id, capture_id, created_at, candidate_label, candidate_url, candidate_model,
+                    content, tool_calls_json, ttft_ms, e2e_ms, prompt_tokens, completion_tokens,
+                    cost_usd, status, error, from_cache, diff_status, failure_type,
+                    similarity_score, diff_details_json, human_verdict, human_note
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rid,
+                    capture_id,
+                    _utc_now_iso(),
+                    candidate_label,
+                    candidate_url,
+                    candidate_model,
+                    content,
+                    json.dumps(tool_calls) if tool_calls else None,
+                    ttft_ms,
+                    e2e_ms,
+                    prompt_tokens,
+                    completion_tokens,
+                    cost_usd,
+                    status,
+                    error,
+                    1 if from_cache else 0,
+                    diff_status,
+                    failure_type,
+                    similarity_score,
+                    json.dumps(diff_details),
+                    human_verdict,
+                    human_note,
+                ),
+            )
+            self._conn.commit()
+        return rid
+
+    def set_human_verdict(
+        self,
+        capture_id: str,
+        candidate_label: Optional[str],
+        verdict: Optional[str],
+        note: Optional[str] = None,
+    ) -> bool:
+        if verdict not in {None, "acceptable", "regression"}:
+            raise ValueError("verdict must be 'acceptable', 'regression', or None")
+        with self._lock:
+            if candidate_label:
+                cur = self._conn.execute(
+                    "UPDATE shadow_results SET human_verdict = ?, human_note = ? WHERE capture_id = ? AND candidate_label = ?",
+                    (verdict, note, capture_id, candidate_label),
+                )
+            else:
+                cur = self._conn.execute(
+                    "UPDATE shadow_results SET human_verdict = ?, human_note = ? WHERE capture_id = ?",
+                    (verdict, note, capture_id),
+                )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def clear_captures(self, session_tag: Optional[str] = None) -> int:
+        with self._lock:
+            if session_tag:
+                cur = self._conn.execute("DELETE FROM captures WHERE session_tag = ?", (session_tag,))
+            else:
+                cur = self._conn.execute("DELETE FROM captures")
+            self._conn.commit()
+            return cur.rowcount
+
+    # --- Paginated List, Single Detail, and Token-Efficient Digest ---
+    def list_captures(
+        self,
+        candidate_label: Optional[str] = None,
+        status_filter: Optional[str] = None,  # "all" | "diverged" | "match" | "error"
+        failure_type: Optional[str] = None,
+        query: Optional[str] = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Dict[str, Any]:
+        """Return lightweight paginated rows (safe for large DBs; full bodies loaded on demand)."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT
+                    c.id, c.created_at, c.session_tag, c.primary_model, c.messages_json,
+                    c.tools_json, c.primary_e2e_ms, c.primary_cost_usd,
+                    s.candidate_label, s.candidate_model, s.e2e_ms AS cand_e2e_ms,
+                    s.cost_usd AS cand_cost_usd, s.diff_status, s.failure_type,
+                    s.similarity_score, s.human_verdict, s.from_cache
+                FROM captures c
+                LEFT JOIN shadow_results s ON s.capture_id = c.id
+                    AND (? IS NULL OR s.candidate_label = ?)
+                ORDER BY c.created_at DESC
+                """,
+                (candidate_label, candidate_label),
+            ).fetchall()
+
+        # Group to 1 representative row per capture (preferring selected candidate or first candidate)
+        seen: Dict[str, Dict[str, Any]] = {}
+        for r in rows:
+            cid = r["id"]
+            if cid in seen:
+                continue
+            msgs = json.loads(r["messages_json"])
+            user_preview = ""
+            for m in reversed(msgs):
+                if m.get("role") == "user":
+                    user_preview = str(m.get("content", "")).replace("\n", " ").strip()
+                    break
+            if not user_preview and msgs:
+                user_preview = str(msgs[-1].get("content", "")).replace("\n", " ").strip()
+
+            eff_status = r["diff_status"] or "pending"
+            if r["human_verdict"] == "acceptable":
+                eff_status = "match"
+            elif r["human_verdict"] == "regression":
+                eff_status = "diverged"
+
+            item = {
+                "id": cid,
+                "created_at": r["created_at"],
+                "session_tag": r["session_tag"],
+                "primary_model": r["primary_model"],
+                "prompt_preview": user_preview[:140],
+                "has_tools": bool(r["tools_json"]),
+                "primary_e2e_ms": r["primary_e2e_ms"],
+                "primary_cost_usd": r["primary_cost_usd"],
+                "candidate_label": r["candidate_label"],
+                "candidate_model": r["candidate_model"],
+                "candidate_e2e_ms": r["cand_e2e_ms"],
+                "candidate_cost_usd": r["cand_cost_usd"],
+                "diff_status": eff_status,
+                "raw_diff_status": r["diff_status"] or "pending",
+                "failure_type": r["failure_type"] or "pending",
+                "similarity_score": r["similarity_score"],
+                "human_verdict": r["human_verdict"],
+                "from_cache": bool(r["from_cache"]),
+            }
+
+            if status_filter and status_filter != "all":
+                if status_filter == "diverged" and eff_status not in {"diverged", "error"}:
+                    continue
+                elif status_filter != "diverged" and eff_status != status_filter:
+                    continue
+            if failure_type and item["failure_type"] != failure_type:
+                continue
+            if query:
+                q_low = query.lower()
+                hay = f"{cid} {user_preview} {item['failure_type']} {item['candidate_model'] or ''}".lower()
+                if q_low not in hay:
+                    continue
+
+            seen[cid] = item
+
+        all_items = list(seen.values())
+        return {
+            "total": len(all_items),
+            "limit": limit,
+            "offset": offset,
+            "items": all_items[offset : offset + limit],
+        }
+
+    def get_capture_detail(self, capture_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            cap = self._conn.execute("SELECT * FROM captures WHERE id = ?", (capture_id,)).fetchone()
+            if not cap:
+                return None
+            shadows = self._conn.execute(
+                "SELECT * FROM shadow_results WHERE capture_id = ? ORDER BY created_at ASC",
+                (capture_id,),
+            ).fetchall()
+
+        return {
+            "id": cap["id"],
+            "created_at": cap["created_at"],
+            "session_tag": cap["session_tag"],
+            "primary": {
+                "label": cap["primary_label"],
+                "url": cap["primary_url"],
+                "model": cap["primary_model"],
+                "content": cap["primary_content"],
+                "tool_calls": json.loads(cap["primary_tool_calls_json"]) if cap["primary_tool_calls_json"] else [],
+                "ttft_ms": cap["primary_ttft_ms"],
+                "e2e_ms": cap["primary_e2e_ms"],
+                "prompt_tokens": cap["primary_prompt_tokens"],
+                "completion_tokens": cap["primary_completion_tokens"],
+                "cost_usd": cap["primary_cost_usd"],
+                "status": cap["primary_status"],
+                "streamed": bool(cap["streamed"]),
+            },
+            "request": {
+                "messages": json.loads(cap["messages_json"]),
+                "tools": json.loads(cap["tools_json"]) if cap["tools_json"] else [],
+                "temperature": cap["temperature"],
+            },
+            "candidates": [
+                {
+                    "id": s["id"],
+                    "label": s["candidate_label"],
+                    "url": s["candidate_url"],
+                    "model": s["candidate_model"],
+                    "content": s["content"],
+                    "tool_calls": json.loads(s["tool_calls_json"]) if s["tool_calls_json"] else [],
+                    "ttft_ms": s["ttft_ms"],
+                    "e2e_ms": s["e2e_ms"],
+                    "prompt_tokens": s["prompt_tokens"],
+                    "completion_tokens": s["completion_tokens"],
+                    "cost_usd": s["cost_usd"],
+                    "status": s["status"],
+                    "error": s["error"],
+                    "from_cache": bool(s["from_cache"]),
+                    "diff_status": s["diff_status"],
+                    "failure_type": s["failure_type"],
+                    "similarity_score": s["similarity_score"],
+                    "diff_details": json.loads(s["diff_details_json"] or "{}"),
+                    "human_verdict": s["human_verdict"],
+                    "human_note": s["human_note"],
+                }
+                for s in shadows
+            ],
+        }
+
+    def list_candidate_labels(self) -> List[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT candidate_label FROM shadow_results ORDER BY candidate_label ASC"
+            ).fetchall()
+            return [str(r["candidate_label"]) for r in rows]
+
+    def get_summary(
+        self,
+        candidate_label: Optional[str] = None,
+        monthly_volume: int = 100_000,
+    ) -> Dict[str, Any]:
+        """Compute KPI verdict, parity %, projected monthly savings, and failure clusters."""
+        labels = self.list_candidate_labels()
+        active_label = candidate_label if (candidate_label in labels) else (labels[0] if labels else None)
+
+        with self._lock:
+            total_captures = int(self._conn.execute("SELECT COUNT(*) FROM captures").fetchone()[0])
+            if active_label:
+                rows = self._conn.execute(
+                    """
+                    SELECT
+                        c.id AS capture_id, c.primary_model, c.primary_e2e_ms, c.primary_cost_usd,
+                        s.candidate_label, s.candidate_model, s.e2e_ms AS cand_e2e_ms,
+                        s.cost_usd AS cand_cost_usd, s.diff_status, s.failure_type,
+                        s.human_verdict, s.from_cache
+                    FROM shadow_results s
+                    JOIN captures c ON c.id = s.capture_id
+                    WHERE s.candidate_label = ?
+                    ORDER BY c.created_at DESC
+                    """,
+                    (active_label,),
+                ).fetchall()
+            else:
+                rows = []
+
+        compared = len(rows)
+        matched = 0
+        diverged = 0
+        errors = 0
+        cache_hits = 0
+        clusters: Dict[str, Dict[str, Any]] = {}
+        p_e2es: List[float] = []
+        c_e2es: List[float] = []
+        p_costs: List[float] = []
+        c_costs: List[float] = []
+
+        json_total, json_ok = 0, 0
+        tool_total, tool_ok = 0, 0
+
+        for r in rows:
+            if r["from_cache"]:
+                cache_hits += 1
+            if r["primary_e2e_ms"] is not None:
+                p_e2es.append(float(r["primary_e2e_ms"]))
+            if r["cand_e2e_ms"] is not None:
+                c_e2es.append(float(r["cand_e2e_ms"]))
+            p_costs.append(float(r["primary_cost_usd"] or 0.0))
+            c_costs.append(float(r["cand_cost_usd"] or 0.0))
+
+            ft = str(r["failure_type"])
+            eff = str(r["diff_status"])
+            if r["human_verdict"] == "acceptable":
+                eff = "match"
+            elif r["human_verdict"] == "regression":
+                eff = "diverged"
+
+            if ft in {"broken_json", "missing_json_key", "json_type_mismatch"}:
+                json_total += 1
+            if ft in {"wrong_tool_name", "tool_markup_leak", "tool_arg_mismatch"}:
+                tool_total += 1
+
+            if eff == "match":
+                matched += 1
+            elif eff == "error":
+                errors += 1
+            else:
+                diverged += 1
+
+            if eff != "match":
+                bucket = clusters.setdefault(ft, {"type": ft, "count": 0, "sample_ids": []})
+                bucket["count"] += 1
+                if len(bucket["sample_ids"]) < 3:
+                    bucket["sample_ids"].append(str(r["capture_id"]))
+
+        parity_pct = round((matched / compared) * 100.0, 1) if compared > 0 else 0.0
+        avg_p_cost = (sum(p_costs) / compared) if compared > 0 else 0.0
+        avg_c_cost = (sum(c_costs) / compared) if compared > 0 else 0.0
+        est_primary_monthly = round(avg_p_cost * monthly_volume, 2)
+        est_candidate_monthly = round(avg_c_cost * monthly_volume, 2)
+        est_monthly_savings = round(est_primary_monthly - est_candidate_monthly, 2)
+        savings_pct = (
+            round((est_monthly_savings / est_primary_monthly) * 100.0, 1)
+            if est_primary_monthly > 0
+            else 0.0
+        )
+
+        p_p95 = round(percentile(p_e2es, 95), 1) if p_e2es else None
+        c_p95 = round(percentile(c_e2es, 95), 1) if c_e2es else None
+        speedup = round(p_p95 / c_p95, 2) if (p_p95 and c_p95 and c_p95 > 0) else None
+
+        if compared == 0:
+            verdict = "NO_DATA"
+        elif parity_pct >= 95.0 and errors == 0:
+            verdict = "READY_TO_SWITCH"
+        elif parity_pct >= 85.0:
+            verdict = "REVIEW_DIVERGENCES"
+        else:
+            verdict = "DO_NOT_SWITCH"
+
+        sorted_clusters = sorted(clusters.values(), key=lambda x: x["count"], reverse=True)
+
+        return {
+            "total_captures": total_captures,
+            "active_candidate": active_label,
+            "candidate_labels": labels,
+            "compared": compared,
+            "matched": matched,
+            "diverged": diverged,
+            "errors": errors,
+            "cache_hits": cache_hits,
+            "parity_pct": parity_pct,
+            "verdict": verdict,
+            "primary_p95_ms": p_p95,
+            "candidate_p95_ms": c_p95,
+            "speedup_x": speedup,
+            "monthly_request_volume": monthly_volume,
+            "est_primary_monthly_usd": est_primary_monthly,
+            "est_candidate_monthly_usd": est_candidate_monthly,
+            "est_monthly_savings_usd": est_monthly_savings,
+            "savings_pct": savings_pct,
+            "today_shadow_spend_usd": round(self.get_today_spend_usd(), 4),
+            "failure_clusters": sorted_clusters,
+            "structural_issues": {"json_failures": json_total, "tool_failures": tool_total},
+        }
+
+    def iter_captures_for_replay(
+        self,
+        only_diverged: bool = False,
+        candidate_label: Optional[str] = None,
+        limit: Optional[int] = None,
+    ) -> List[Dict[str, Any]]:
+        """Return capture payloads ready to replay against any candidate model (primary never re-called)."""
+        with self._lock:
+            if only_diverged:
+                sql = """
+                SELECT DISTINCT c.*
+                FROM captures c
+                JOIN shadow_results s ON s.capture_id = c.id
+                WHERE (s.diff_status != 'match' OR s.human_verdict = 'regression')
+                  AND (s.human_verdict IS NULL OR s.human_verdict != 'acceptable')
+                  AND (? IS NULL OR s.candidate_label = ?)
+                ORDER BY c.created_at DESC
+                """
+                rows = self._conn.execute(sql, (candidate_label, candidate_label)).fetchall()
+            else:
+                rows = self._conn.execute("SELECT * FROM captures ORDER BY created_at DESC").fetchall()
+
+        if limit is not None and limit > 0:
+            rows = rows[:limit]
+
+        return [
+            {
+                "id": r["id"],
+                "messages": json.loads(r["messages_json"]),
+                "tools": json.loads(r["tools_json"]) if r["tools_json"] else None,
+                "temperature": r["temperature"],
+                "primary_content": r["primary_content"],
+                "primary_tool_calls": json.loads(r["primary_tool_calls_json"]) if r["primary_tool_calls_json"] else [],
+                "primary_e2e_ms": r["primary_e2e_ms"],
+            }
+            for r in rows
+        ]
+
+    def export_jsonl(self, only_diverged: bool = False) -> str:
+        """Export captured requests + primary ground-truth outputs as a JSONL regression dataset."""
+        rows = self.iter_captures_for_replay(only_diverged=only_diverged)
+        lines: List[str] = []
+        for r in rows:
+            lines.append(
+                json.dumps(
+                    {
+                        "id": r["id"],
+                        "messages": r["messages"],
+                        "tools": r["tools"],
+                        "expected_content": r["primary_content"],
+                        "expected_tool_calls": r["primary_tool_calls"],
+                    }
+                )
+            )
+        return "\n".join(lines) + ("\n" if lines else "")

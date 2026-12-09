@@ -1,0 +1,35 @@
+"""QuantServe Shadow Core: config, deterministic diff engine, SQLite store, replay, and 1-line SDK."""
+from quantserve.shadow.config import (
+    PROVIDER_PRESETS,
+    EndpointTarget,
+    ShadowConfig,
+    discover_local_servers,
+    estimate_cost_usd,
+    load_shadow_config,
+    redact_pii_text,
+    save_shadow_config,
+)
+from quantserve.shadow.demo_data import load_demo_dataset
+from quantserve.shadow.diff_engine import DiffOutcome, compare_outputs
+from quantserve.shadow.replay import replay_captures
+from quantserve.shadow.sdk import ShadowClient, shadow
+from quantserve.shadow.store import CaptureStore, make_cache_key
+
+__all__ = [
+    "PROVIDER_PRESETS",
+    "EndpointTarget",
+    "ShadowConfig",
+    "discover_local_servers",
+    "estimate_cost_usd",
+    "load_shadow_config",
+    "save_shadow_config",
+    "redact_pii_text",
+    "load_demo_dataset",
+    "DiffOutcome",
+    "compare_outputs",
+    "replay_captures",
+    "ShadowClient",
+    "shadow",
+    "CaptureStore",
+    "make_cache_key",
+]

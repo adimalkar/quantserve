@@ -1,0 +1,241 @@
+"""Configuration, pricing catalog, PII redaction, and local LLM server discovery."""
+from __future__ import annotations
+
+import asyncio
+import copy
+import os
+from pathlib import Path
+import re
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
+
+import httpx
+from pydantic import BaseModel, Field
+import yaml
+
+# Reference token pricing (USD per 1M tokens: input_usd, output_usd).
+# Local servers (localhost / 127.0.0.1) automatically default to (0.0, 0.0) unless overridden.
+MODEL_PRICING_PER_1M: Dict[str, Tuple[float, float]] = {
+    "gpt-4o-mini": (0.15, 0.60),
+    "gpt-4o": (2.50, 10.00),
+    "gpt-4.1-nano": (0.10, 0.40),
+    "gpt-4.1-mini": (0.40, 1.60),
+    "gpt-4.1": (2.00, 8.00),
+    "o3-mini": (1.10, 4.40),
+    "o1": (15.00, 60.00),
+    "claude-3-5-haiku": (0.80, 4.00),
+    "claude-3-5-sonnet": (3.00, 15.00),
+    "claude-3-7-sonnet": (3.00, 15.00),
+    "claude-sonnet-4": (3.00, 15.00),
+    "claude-opus-4": (15.00, 75.00),
+    "deepseek-r1": (0.55, 2.19),
+    "deepseek-v3": (0.27, 1.10),
+    "deepseek-chat": (0.27, 1.10),
+    "gemini-2.5-flash": (0.15, 0.60),
+    "gemini-2.5-pro": (1.25, 10.00),
+    "qwen2.5-72b": (0.40, 1.20),
+    "qwen2.5-32b": (0.20, 0.60),
+    "qwen2.5-14b": (0.12, 0.35),
+    "qwen2.5-7b": (0.06, 0.18),
+    "qwen3-32b": (0.20, 0.60),
+    "qwen3-8b": (0.06, 0.18),
+    "llama-3.3-70b": (0.40, 1.20),
+    "llama-3.1-70b": (0.40, 1.20),
+    "llama-3.1-8b": (0.05, 0.15),
+    "mistral-large": (2.00, 6.00),
+}
+
+PROVIDER_PRESETS: List[Dict[str, str]] = [
+    {"name": "OpenAI", "base_url": "https://api.openai.com/v1", "api_key_env": "OPENAI_API_KEY"},
+    {"name": "OpenRouter", "base_url": "https://openrouter.ai/api/v1", "api_key_env": "OPENROUTER_API_KEY"},
+    {"name": "DeepSeek", "base_url": "https://api.deepseek.com/v1", "api_key_env": "DEEPSEEK_API_KEY"},
+    {"name": "Groq", "base_url": "https://api.groq.com/openai/v1", "api_key_env": "GROQ_API_KEY"},
+    {"name": "Together AI", "base_url": "https://api.together.xyz/v1", "api_key_env": "TOGETHER_API_KEY"},
+    {"name": "Fireworks AI", "base_url": "https://api.fireworks.ai/inference/v1", "api_key_env": "FIREWORKS_API_KEY"},
+    {"name": "Ollama (Local)", "base_url": "http://127.0.0.1:11434/v1", "api_key_env": ""},
+    {"name": "vLLM (Local)", "base_url": "http://127.0.0.1:8000/v1", "api_key_env": ""},
+    {"name": "SGLang (Local)", "base_url": "http://127.0.0.1:30000/v1", "api_key_env": ""},
+    {"name": "llama.cpp (Local)", "base_url": "http://127.0.0.1:8081/v1", "api_key_env": ""},
+]
+
+_LOCAL_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
+
+_PII_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "[REDACTED_EMAIL]"),
+    (re.compile(r"\b\d{3}-\d{2}-\d{4}\b"), "[REDACTED_SSN]"),
+    (re.compile(r"\b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}\b"), "[REDACTED_PHONE]"),
+    (re.compile(r"\b(?:sk|pk|rk|ghp|gho|xoxb|xoxp)-[A-Za-z0-9_-]{16,}\b"), "[REDACTED_API_KEY]"),
+    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}\b"), "Bearer [REDACTED_TOKEN]"),
+)
+
+
+def is_local_url(base_url: str) -> bool:
+    try:
+        host = (urlparse(base_url).hostname or "").lower()
+        return host in _LOCAL_HOSTS
+    except ValueError:
+        return False
+
+
+def normalize_v1_url(base_url: str) -> str:
+    url = base_url.strip().rstrip("/")
+    if not url:
+        return ""
+    if not url.endswith("/v1"):
+        url = f"{url}/v1"
+    return url
+
+
+def estimate_cost_usd(
+    model: str,
+    base_url: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+    input_price_per_1m: Optional[float] = None,
+    output_price_per_1m: Optional[float] = None,
+) -> float:
+    """Estimate USD cost for a completion using custom rates, model catalog, or $0 for local servers."""
+    if input_price_per_1m is not None or output_price_per_1m is not None:
+        in_p = input_price_per_1m or 0.0
+        out_p = output_price_per_1m or 0.0
+        return round((prompt_tokens * in_p + completion_tokens * out_p) / 1_000_000.0, 6)
+
+    if is_local_url(base_url):
+        return 0.0
+
+    m_lower = model.strip().lower()
+    # Match longest prefix/substring first so gpt-4o-mini beats gpt-4o
+    for key in sorted(MODEL_PRICING_PER_1M.keys(), key=len, reverse=True):
+        if key in m_lower:
+            in_p, out_p = MODEL_PRICING_PER_1M[key]
+            return round((prompt_tokens * in_p + completion_tokens * out_p) / 1_000_000.0, 6)
+
+    return 0.0
+
+
+def redact_pii_text(text: str) -> str:
+    """Scrub emails, phone numbers, SSNs, API keys, and Bearer tokens before persistence."""
+    out = text
+    for pattern, replacement in _PII_PATTERNS:
+        out = pattern.sub(replacement, out)
+    return out
+
+
+def redact_payload(obj: Any) -> Any:
+    """Recursively redact PII strings inside messages/tool payloads without mutating the input."""
+    if isinstance(obj, str):
+        return redact_pii_text(obj)
+    if isinstance(obj, list):
+        return [redact_payload(x) for x in obj]
+    if isinstance(obj, dict):
+        return {k: redact_payload(v) for k, v in obj.items()}
+    return copy.deepcopy(obj)
+
+
+class EndpointTarget(BaseModel):
+    """Configuration for a Primary or Shadow Candidate OpenAI-compatible model endpoint."""
+
+    label: str = "Primary"
+    base_url: str = "https://api.openai.com/v1"
+    model: str = "gpt-4o"
+    api_key_env: str = ""
+    api_key: Optional[str] = Field(default=None, exclude=True)
+    input_price_per_1m: Optional[float] = None
+    output_price_per_1m: Optional[float] = None
+
+    def resolved_api_key(self, fallback_header: Optional[str] = None) -> Optional[str]:
+        if self.api_key:
+            return self.api_key
+        if self.api_key_env:
+            val = os.environ.get(self.api_key_env)
+            if val:
+                return val
+        if fallback_header:
+            tok = fallback_header.strip()
+            if tok.lower().startswith("bearer "):
+                return tok[7:].strip()
+            return tok
+        return None
+
+
+class ShadowConfig(BaseModel):
+    """Persistent configuration for QuantServe Shadow Proxy, Replay, and Web UI."""
+
+    primary: EndpointTarget = Field(
+        default_factory=lambda: EndpointTarget(
+            label="Primary (GPT-4o)",
+            base_url="https://api.openai.com/v1",
+            model="gpt-4o",
+            api_key_env="OPENAI_API_KEY",
+        )
+    )
+    candidates: List[EndpointTarget] = Field(
+        default_factory=lambda: [
+            EndpointTarget(
+                label="Candidate (Local Ollama)",
+                base_url="http://127.0.0.1:11434/v1",
+                model="qwen2.5:14b",
+                api_key_env="",
+            )
+        ]
+    )
+    sample_rate: float = Field(default=1.0, ge=0.0, le=1.0)
+    max_daily_spend_usd: float = Field(default=2.0, ge=0.0)
+    use_cache: bool = True
+    redact_pii: bool = False
+    monthly_request_volume: int = Field(default=100_000, ge=100)
+    db_path: str = ".quantserve/captures.db"
+    host: str = "127.0.0.1"
+    port: int = Field(default=8080, ge=1, le=65535)
+
+
+DEFAULT_CONFIG_PATH = Path("quantserve.yaml")
+
+
+def load_shadow_config(path: Optional[str | Path] = None) -> ShadowConfig:
+    """Load quantserve.yaml if present, else return clean defaults."""
+    cfg_path = Path(path) if path else DEFAULT_CONFIG_PATH
+    if not cfg_path.is_file():
+        return ShadowConfig()
+    raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8")) or {}
+    return ShadowConfig.model_validate(raw)
+
+
+def save_shadow_config(config: ShadowConfig, path: Optional[str | Path] = None) -> Path:
+    """Persist ShadowConfig to YAML (API keys are automatically excluded by Pydantic)."""
+    cfg_path = Path(path) if path else DEFAULT_CONFIG_PATH
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    data = config.model_dump(mode="json")
+    cfg_path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    return cfg_path
+
+
+async def _probe_single_local(name: str, base_url: str, timeout_s: float = 0.45) -> Optional[Dict[str, Any]]:
+    v1 = normalize_v1_url(base_url)
+    try:
+        async with httpx.AsyncClient(timeout=timeout_s) as client:
+            resp = await client.get(f"{v1}/models")
+            if resp.status_code == 200:
+                payload = resp.json()
+                models = [
+                    str(item["id"])
+                    for item in (payload.get("data") or [])
+                    if isinstance(item, dict) and "id" in item
+                ]
+                return {"name": name, "base_url": v1, "models": models, "status": "online"}
+    except Exception:
+        return None
+    return None
+
+
+async def discover_local_servers(timeout_s: float = 0.45) -> List[Dict[str, Any]]:
+    """Concurrently discover running local LLM servers (Ollama, vLLM, SGLang, llama.cpp)."""
+    targets = [
+        ("Ollama", "http://127.0.0.1:11434/v1"),
+        ("vLLM", "http://127.0.0.1:8000/v1"),
+        ("SGLang", "http://127.0.0.1:30000/v1"),
+        ("llama.cpp", "http://127.0.0.1:8081/v1"),
+        ("Local Server (:8001)", "http://127.0.0.1:8001/v1"),
+    ]
+    found = await asyncio.gather(*(_probe_single_local(n, u, timeout_s) for n, u in targets))
+    return [item for item in found if item is not None]

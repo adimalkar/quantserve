@@ -6,25 +6,32 @@ build-backend = "setuptools.build_meta"
 where = ["."]
 include = ["quantserve*"]
 
+[tool.setuptools.package-data]
+quantserve = [
+    "web/*.html",
+    "web/*.css",
+    "web/*.js",
+    "agent/*.md",
+]
+
 [project]
 name = "quantserve"
-version = "1.0.0"
-description = "QuantServe: The Quantization & Serving Truth Engine for OpenAI-compatible LLM servers (vLLM, SGLang, Ollama, llama.cpp)"
+version = "2.0.0"
+description = "QuantServe: Plug-and-play LLM Shadow Proxy, Replay Diff UI & Agent-Ready Migration Engine"
 readme = "README.md"
 license = "MIT"
 authors = [{ name = "Aditya Malkar" }]
 requires-python = ">=3.10"
 keywords = [
     "llm",
+    "shadow-testing",
+    "model-migration",
     "vllm",
-    "sglang",
     "ollama",
-    "llama-cpp",
+    "openai-proxy",
+    "mcp",
     "quantization",
-    "benchmark",
-    "inference",
-    "tool-calling",
-    "regression-testing",
+    "eval",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -36,6 +43,7 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
 ]
 dependencies = [
+    "aiohttp>=3.9.0",
     "httpx>=0.27.0",
     "pydantic>=2.6.0",
     "pyyaml>=6.0",

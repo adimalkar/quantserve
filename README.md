@@ -128,6 +128,14 @@ make test PYTHON=python
 
 The test suite exercises every layer—including real local HTTP/SSE OpenAI-compatible server integration tests, Prometheus `/metrics` scraping, sandboxed coding-canary execution, Pareto comparison, HTML/Markdown generation, policy gating, and CLI end-to-end flows.
 
+## Current Status & Limitations (v1.0 Foundation)
+
+QuantServe v1.0 replaces the earlier synthetic/simulated prototype with a zero-PyTorch, real-measurement architecture. Be aware of the current scope before adopting it in production:
+
+- **Built-in canary probes are a fast starter set (9–13 cases across 4 probes):** Useful for smoke-testing parser/schema/KV-cache breakage, but not yet a statistically large evaluation suite. Use `--dataset` with your own production prompts for domain-critical gating.
+- **No empirical benchmark table published yet:** Real GPU measurements across quantized checkpoints (`BF16` vs `FP8` vs `AWQ` vs `GGUF`) are planned next.
+- **Upcoming focus:** Expanding statistical depth (logprob KL-divergence / silent quantization detection, shadow traffic replay on real production requests, live `doctor` diagnostics, and larger non-memorized probe suites).
+
 ## Contributing & License
 
-MIT License ([LICENSE](LICENSE)). Contributions are welcome—especially new deterministic quality probes (SQL, MCP tool use, multilingual), GPU catalog additions, and engine telemetry adapters. See [CONTRIBUTING.md](CONTRIBUTING.md).
+MIT License ([LICENSE](LICENSE)). Pull requests to `main` require passing CI checks (`Tests / Python 3.10`, `Tests / Python 3.12`, `Build package`). See [CONTRIBUTING.md](CONTRIBUTING.md).

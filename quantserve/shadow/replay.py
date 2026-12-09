@@ -10,6 +10,13 @@ from typing import Any, Dict, List, Optional
 
 import httpx
 
+from quantserve.shadow.anthropic import (
+    ANTHROPIC_DEFAULT_VERSION,
+    anthropic_messages_url,
+    extract_anthropic_response,
+    is_anthropic_endpoint,
+    openai_request_to_anthropic,
+)
 from quantserve.shadow.config import (
     EndpointTarget,
     ShadowConfig,
@@ -34,9 +41,10 @@ async def call_candidate_once(
     timeout_s: float = 90.0,
     fallback_api_key: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Invoke a candidate OpenAI-compatible endpoint with SQLite caching and daily spend circuit-breaker."""
-    v1_url = normalize_v1_url(target.base_url)
-    cache_key = make_cache_key(v1_url, target.model, messages, tools, temperature)
+    """Invoke a candidate OpenAI-compatible or Anthropic endpoint with SQLite caching and spend guard."""
+    use_anthropic = is_anthropic_endpoint(target.base_url, target.protocol)
+    target_url = anthropic_messages_url(target.base_url) if use_anthropic else normalize_v1_url(target.base_url)
+    cache_key = make_cache_key(target_url, target.model, messages, tools, temperature)
 
     if use_cache:
         cached = store.get_cached_response(cache_key)
@@ -44,7 +52,7 @@ async def call_candidate_once(
             return {**cached, "from_cache": True}
 
     # Circuit-breaker: protect user's paid cloud API spend (local $0 servers are never blocked)
-    is_paid = not is_local_url(v1_url) or bool(target.input_price_per_1m or target.output_price_per_1m)
+    is_paid = not is_local_url(target_url) or bool(target.input_price_per_1m or target.output_price_per_1m)
     if is_paid and max_daily_spend_usd >= 0 and store.get_today_spend_usd() >= max_daily_spend_usd:
         return {
             "ok": False,
@@ -62,25 +70,38 @@ async def call_candidate_once(
 
     headers: Dict[str, str] = {"Content-Type": "application/json"}
     api_key = target.resolved_api_key(fallback_header=fallback_api_key)
-    if api_key:
-        headers["Authorization"] = f"Bearer {api_key}"
-
-    payload: Dict[str, Any] = {
-        "model": target.model,
-        "messages": messages,
-        "stream": False,
-    }
-    if tools:
-        payload["tools"] = tools
-    if temperature is not None:
-        payload["temperature"] = temperature
-    if max_tokens is not None:
-        payload["max_tokens"] = max_tokens
+    if use_anthropic:
+        headers["anthropic-version"] = ANTHROPIC_DEFAULT_VERSION
+        if api_key:
+            headers["x-api-key"] = api_key
+        post_url = target_url
+        payload = openai_request_to_anthropic(
+            messages=messages,
+            model=target.model,
+            tools=tools,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+    else:
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        post_url = f"{target_url}/chat/completions"
+        payload = {
+            "model": target.model,
+            "messages": messages,
+            "stream": False,
+        }
+        if tools:
+            payload["tools"] = tools
+        if temperature is not None:
+            payload["temperature"] = temperature
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
 
     t0 = time.perf_counter()
     try:
         async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_s, connect=10.0)) as client:
-            resp = await client.post(f"{v1_url}/chat/completions", headers=headers, json=payload)
+            resp = await client.post(post_url, headers=headers, json=payload)
         e2e_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
         if resp.status_code != 200:
@@ -99,19 +120,22 @@ async def call_candidate_once(
             }
 
         data = resp.json()
-        choices = data.get("choices") or []
-        msg = choices[0].get("message") if choices and isinstance(choices[0], dict) else {}
-        usage = data.get("usage") or {}
-        prompt_tok = int(usage.get("prompt_tokens") or 0)
-        comp_tok = int(usage.get("completion_tokens") or 0)
-        content = str((msg or {}).get("content") or "")
-        tool_calls = (msg or {}).get("tool_calls") or []
-        if not isinstance(tool_calls, list):
-            tool_calls = []
+        if use_anthropic:
+            content, tool_calls, prompt_tok, comp_tok = extract_anthropic_response(data)
+        else:
+            choices = data.get("choices") or []
+            msg = choices[0].get("message") if choices and isinstance(choices[0], dict) else {}
+            usage = data.get("usage") or {}
+            prompt_tok = int(usage.get("prompt_tokens") or 0)
+            comp_tok = int(usage.get("completion_tokens") or 0)
+            content = str((msg or {}).get("content") or "")
+            tool_calls = (msg or {}).get("tool_calls") or []
+            if not isinstance(tool_calls, list):
+                tool_calls = []
 
         cost_usd = estimate_cost_usd(
             model=target.model,
-            base_url=v1_url,
+            base_url=target_url,
             prompt_tokens=prompt_tok,
             completion_tokens=comp_tok,
             input_price_per_1m=target.input_price_per_1m,

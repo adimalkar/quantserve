@@ -21,9 +21,13 @@ quantserve --demo
 
 ### Three Ways to Plug In Your Real App
 
-1. **Zero Code Change (`.env` / Cursor / n8n / Open WebUI / LangChain):**
+1. **Zero Code Change (OpenAI, Anthropic / Claude Code, Cursor, n8n, Open WebUI, LangChain):**
    ```bash
+   # For OpenAI-compatible apps
    OPENAI_BASE_URL=http://127.0.0.1:8080/v1
+
+   # For Anthropic / Claude apps (automatically mirrors to any OpenAI, local vLLM/Ollama, or Claude candidate)
+   ANTHROPIC_BASE_URL=http://127.0.0.1:8080
    ```
    Primary responses stream straight back to your users with zero blocking delay; candidate models run asynchronously in the background.
 

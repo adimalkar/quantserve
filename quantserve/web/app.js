@@ -56,10 +56,12 @@
 
   function updateSnippets() {
     const url = state.proxyUrl;
+    const rootOrigin = url.replace(/\/v1\/?$/, "");
     const snippets = {
       env: `OPENAI_BASE_URL=${url}`,
+      anthropic: `ANTHROPIC_BASE_URL=${rootOrigin}`,
       python: `from openai import OpenAI\nfrom quantserve import shadow_client\n\nclient = shadow_client(OpenAI(), candidate="http://127.0.0.1:11434/v1", model="qwen2.5:14b")`,
-      nocode: `Base URL: ${url}\nModel:    gpt-4o (or your current Primary)\nAPI Key:  your existing key (passed through, never saved)`,
+      nocode: `OpenAI Base URL:    ${url}\nAnthropic Base URL: ${rootOrigin}\nAPI Key:            your existing key (passed through, never saved)`,
     };
     const activeTab = document.querySelector(".snip-tab.active")?.dataset.snip || "env";
     $("snippet-box").textContent = snippets[activeTab];

@@ -6,7 +6,7 @@ import copy
 import os
 from pathlib import Path
 import re
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 from urllib.parse import urlparse
 
 import httpx
@@ -24,6 +24,7 @@ MODEL_PRICING_PER_1M: Dict[str, Tuple[float, float]] = {
     "o3-mini": (1.10, 4.40),
     "o1": (15.00, 60.00),
     "claude-3-5-haiku": (0.80, 4.00),
+    "claude-haiku-4": (1.00, 5.00),
     "claude-3-5-sonnet": (3.00, 15.00),
     "claude-3-7-sonnet": (3.00, 15.00),
     "claude-sonnet-4": (3.00, 15.00),
@@ -47,6 +48,7 @@ MODEL_PRICING_PER_1M: Dict[str, Tuple[float, float]] = {
 
 PROVIDER_PRESETS: List[Dict[str, str]] = [
     {"name": "OpenAI", "base_url": "https://api.openai.com/v1", "api_key_env": "OPENAI_API_KEY"},
+    {"name": "Anthropic (Claude)", "base_url": "https://api.anthropic.com", "api_key_env": "ANTHROPIC_API_KEY"},
     {"name": "OpenRouter", "base_url": "https://openrouter.ai/api/v1", "api_key_env": "OPENROUTER_API_KEY"},
     {"name": "DeepSeek", "base_url": "https://api.deepseek.com/v1", "api_key_env": "DEEPSEEK_API_KEY"},
     {"name": "Groq", "base_url": "https://api.groq.com/openai/v1", "api_key_env": "GROQ_API_KEY"},
@@ -138,6 +140,7 @@ class EndpointTarget(BaseModel):
     label: str = "Primary"
     base_url: str = "https://api.openai.com/v1"
     model: str = "gpt-4o"
+    protocol: Literal["auto", "openai", "anthropic"] = "auto"
     api_key_env: str = ""
     api_key: Optional[str] = Field(default=None, exclude=True)
     input_price_per_1m: Optional[float] = None

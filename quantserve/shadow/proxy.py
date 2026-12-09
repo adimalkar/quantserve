@@ -11,6 +11,15 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 from aiohttp import web
 import httpx
 
+from quantserve.shadow.anthropic import (
+    ANTHROPIC_DEFAULT_BASE_URL,
+    ANTHROPIC_DEFAULT_VERSION,
+    AnthropicStreamAccumulator,
+    anthropic_messages_url,
+    anthropic_request_to_openai,
+    extract_anthropic_response,
+    is_anthropic_endpoint,
+)
 from quantserve.shadow.config import (
     PROVIDER_PRESETS,
     EndpointTarget,
@@ -326,6 +335,178 @@ def create_shadow_app(
             headers={"X-QuantServe-Capture-Id": cid},
         )
 
+    async def handle_v1_messages(request: web.Request) -> web.StreamResponse:
+        """Drop-in Anthropic /v1/messages shadow proxy (streaming & non-streaming)."""
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"type": "error", "error": {"type": "invalid_request_error", "message": "Invalid JSON body"}}, status=400)
+
+        cfg = state.config
+        primary = cfg.primary
+        # Use configured primary URL if it's custom/local/Anthropic, else default to api.anthropic.com
+        if is_anthropic_endpoint(primary.base_url, primary.protocol) or "openai.com" not in primary.base_url.lower():
+            primary_base = primary.base_url
+        else:
+            primary_base = ANTHROPIC_DEFAULT_BASE_URL
+        post_url = anthropic_messages_url(primary_base)
+
+        req_model = str(body.get("model") or primary.model)
+        is_stream = bool(body.get("stream", False))
+
+        headers: Dict[str, str] = {
+            "Content-Type": "application/json",
+            "anthropic-version": request.headers.get("anthropic-version", ANTHROPIC_DEFAULT_VERSION),
+        }
+        incoming_key = request.headers.get("x-api-key") or request.headers.get("Authorization")
+        api_key = primary.resolved_api_key(fallback_header=incoming_key)
+        if api_key:
+            headers["x-api-key"] = api_key
+        if request.headers.get("anthropic-beta"):
+            headers["anthropic-beta"] = request.headers["anthropic-beta"]
+
+        normalized = anthropic_request_to_openai(body)
+        messages = normalized["messages"]
+        tools = normalized["tools"]
+        temperature = normalized["temperature"]
+        should_mirror = bool(cfg.candidates) and (random.random() <= cfg.sample_rate)
+        t_start = time.perf_counter()
+
+        # --- Anthropic SSE Streaming pass-through ---
+        if is_stream:
+            upstream_client = httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0))
+            try:
+                req_ctx = upstream_client.stream("POST", post_url, headers=headers, json=body)
+                upstream_resp = await req_ctx.__aenter__()
+            except Exception as exc:
+                await upstream_client.aclose()
+                return web.json_response({"type": "error", "error": {"type": "api_error", "message": f"Upstream Anthropic error: {exc}"}}, status=502)
+
+            if upstream_resp.status_code != 200:
+                err_bytes = await upstream_resp.aread()
+                await req_ctx.__aexit__(None, None, None)
+                await upstream_client.aclose()
+                return web.Response(status=upstream_resp.status_code, body=err_bytes, content_type="application/json")
+
+            stream_out = web.StreamResponse(
+                status=200,
+                headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"},
+            )
+            await stream_out.prepare(request)
+
+            acc = AnthropicStreamAccumulator()
+            first_token_t: Optional[float] = None
+            try:
+                async for line in upstream_resp.aiter_lines():
+                    await stream_out.write((line + "\n").encode("utf-8"))
+                    stripped = line.strip()
+                    if not stripped.startswith("data:"):
+                        continue
+                    data_str = stripped[5:].strip()
+                    if not data_str:
+                        continue
+                    try:
+                        ev = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    if acc.feed_data_json(ev) and first_token_t is None:
+                        first_token_t = time.perf_counter()
+            finally:
+                await req_ctx.__aexit__(None, None, None)
+                await upstream_client.aclose()
+                await stream_out.write_eof()
+
+            e2e_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+            ttft_ms = round((first_token_t - t_start) * 1000.0, 2) if first_token_t else e2e_ms
+            full_content, full_tools, in_tok, out_tok = acc.finalize()
+            p_cost = estimate_cost_usd(req_model, primary_base, in_tok, out_tok, primary.input_price_per_1m, primary.output_price_per_1m)
+
+            cid = state.store.insert_capture(
+                session_tag="anthropic",
+                primary_label=f"{req_model} (Anthropic)",
+                primary_url=post_url,
+                primary_model=req_model,
+                messages=redact_payload(messages) if cfg.redact_pii else messages,
+                tools=tools,
+                temperature=temperature,
+                primary_content=redact_payload(full_content) if cfg.redact_pii else full_content,
+                primary_tool_calls=redact_payload(full_tools) if cfg.redact_pii else full_tools,
+                primary_ttft_ms=ttft_ms,
+                primary_e2e_ms=e2e_ms,
+                primary_prompt_tokens=in_tok,
+                primary_completion_tokens=out_tok,
+                primary_cost_usd=p_cost,
+                streamed=True,
+            )
+            if should_mirror:
+                state.spawn_background(
+                    mirror_capture_to_candidates(
+                        store=state.store,
+                        config=cfg,
+                        capture_id=cid,
+                        messages=messages,
+                        primary_content=full_content,
+                        primary_tool_calls=full_tools,
+                        primary_e2e_ms=e2e_ms,
+                        tools=tools,
+                        temperature=temperature,
+                    )
+                )
+            return stream_out
+
+        # --- Anthropic Non-streaming pass-through ---
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0)) as client:
+                upstream_resp = await client.post(post_url, headers=headers, json=body)
+        except Exception as exc:
+            return web.json_response({"type": "error", "error": {"type": "api_error", "message": f"Upstream Anthropic error: {exc}"}}, status=502)
+
+        e2e_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+        if upstream_resp.status_code != 200:
+            return web.Response(status=upstream_resp.status_code, body=upstream_resp.content, content_type="application/json")
+
+        data = upstream_resp.json()
+        full_content, full_tools, in_tok, out_tok = extract_anthropic_response(data)
+        p_cost = estimate_cost_usd(req_model, primary_base, in_tok, out_tok, primary.input_price_per_1m, primary.output_price_per_1m)
+
+        cid = state.store.insert_capture(
+            session_tag="anthropic",
+            primary_label=f"{req_model} (Anthropic)",
+            primary_url=post_url,
+            primary_model=req_model,
+            messages=redact_payload(messages) if cfg.redact_pii else messages,
+            tools=tools,
+            temperature=temperature,
+            primary_content=redact_payload(full_content) if cfg.redact_pii else full_content,
+            primary_tool_calls=redact_payload(full_tools) if cfg.redact_pii else full_tools,
+            primary_ttft_ms=round(e2e_ms * 0.35, 2),
+            primary_e2e_ms=e2e_ms,
+            primary_prompt_tokens=in_tok,
+            primary_completion_tokens=out_tok,
+            primary_cost_usd=p_cost,
+            streamed=False,
+        )
+        if should_mirror:
+            state.spawn_background(
+                mirror_capture_to_candidates(
+                    store=state.store,
+                    config=cfg,
+                    capture_id=cid,
+                    messages=messages,
+                    primary_content=full_content,
+                    primary_tool_calls=full_tools,
+                    primary_e2e_ms=e2e_ms,
+                    tools=tools,
+                    temperature=temperature,
+                )
+            )
+        return web.Response(
+            status=200,
+            body=upstream_resp.content,
+            content_type="application/json",
+            headers={"X-QuantServe-Capture-Id": cid},
+        )
+
     # =========================================================================
     # 2. Local Web UI & Agent REST API (/api/*)
     # =========================================================================
@@ -581,6 +762,7 @@ def create_shadow_app(
 
     app.router.add_get("/v1/models", handle_v1_models)
     app.router.add_post("/v1/chat/completions", handle_v1_chat_completions)
+    app.router.add_post("/v1/messages", handle_v1_messages)
 
     app.router.add_get("/api/health", api_health)
     app.router.add_get("/api/summary", api_summary)

@@ -1,0 +1,642 @@
+(() => {
+  const state = {
+    candidate: "",
+    statusFilter: "all",
+    failureType: "",
+    query: "",
+    monthlyVolume: 100000,
+    selectedId: null,
+    selectedDetail: null,
+    viewMode: "pretty",
+    proxyUrl: `${window.location.origin}/v1`,
+    captures: [],
+    summary: null,
+    activeMobilePane: "stream",
+  };
+
+  const $ = (id) => document.getElementById(id);
+
+  function showToast(msg) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.classList.remove("hidden");
+    clearTimeout(showToast._t);
+    showToast._t = setTimeout(() => el.classList.add("hidden"), 2800);
+  }
+
+  function esc(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function fmtUsd(v) {
+    if (v === null || v === undefined) return "—";
+    if (Math.abs(v) >= 1) return `$${Number(v).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+    return `$${Number(v).toFixed(5)}`;
+  }
+
+  function fmtVol(n) {
+    return n >= 1000000 ? `${(n / 1000000).toFixed(1)}M req/mo` : `${Math.round(n / 1000)}k req/mo`;
+  }
+
+  async function api(path, opts = {}) {
+    const res = await fetch(path, {
+      headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
+      ...opts,
+    });
+    const text = await res.text();
+    let data = {};
+    try { data = JSON.parse(text); } catch { data = { raw: text }; }
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  }
+
+  function updateSnippets() {
+    const url = state.proxyUrl;
+    const snippets = {
+      env: `OPENAI_BASE_URL=${url}`,
+      python: `from openai import OpenAI\nfrom quantserve import shadow_client\n\nclient = shadow_client(OpenAI(), candidate="http://127.0.0.1:11434/v1", model="qwen2.5:14b")`,
+      nocode: `Base URL: ${url}\nModel:    gpt-4o (or your current Primary)\nAPI Key:  your existing key (passed through, never saved)`,
+    };
+    const activeTab = document.querySelector(".snip-tab.active")?.dataset.snip || "env";
+    $("snippet-box").textContent = snippets[activeTab];
+  }
+
+  function renderSummary(s) {
+    state.summary = s;
+    if (s.proxy_url) {
+      state.proxyUrl = s.proxy_url;
+      $("proxy-url-label").textContent = s.proxy_url;
+      updateSnippets();
+    }
+
+    // Candidate dropdown
+    const sel = $("candidate-select");
+    const labels = s.candidate_labels || [];
+    if (labels.length === 0) {
+      sel.innerHTML = `<option value="">No candidate data yet</option>`;
+      state.candidate = "";
+    } else {
+      if (!state.candidate || !labels.includes(state.candidate)) {
+        state.candidate = s.active_candidate || labels[0];
+      }
+      sel.innerHTML = labels.map((lbl) => `<option value="${esc(lbl)}"${lbl === state.candidate ? " selected" : ""}>${esc(lbl)}</option>`).join("");
+    }
+
+    // Toggle Empty State vs Workspace
+    const hasData = (s.total_captures || 0) > 0;
+    $("empty-state").classList.toggle("hidden", hasData);
+    $("workspace").classList.toggle("hidden", !hasData);
+    $("mobile-tabs").classList.toggle("hidden", !hasData);
+
+    // KPI Cards
+    $("kpi-parity").textContent = s.compared > 0 ? `${s.parity_pct.toFixed(1)}%` : "—";
+    const badge = $("kpi-verdict-badge");
+    badge.textContent = (s.verdict || "NO_DATA").replace(/_/g, " ");
+    badge.className = "verdict-pill " + (
+      s.verdict === "READY_TO_SWITCH" ? "ok" :
+      s.verdict === "REVIEW_DIVERGENCES" ? "warn" :
+      s.verdict === "DO_NOT_SWITCH" ? "bad" : "neutral"
+    );
+    $("kpi-sub-parity").textContent = `${s.matched}/${s.compared} matched · ${s.diverged} diverged · ${s.errors} errors`;
+
+    $("volume-label").textContent = fmtVol(state.monthlyVolume);
+    if (s.compared > 0) {
+      const sign = s.est_monthly_savings_usd >= 0 ? "Save " : "+";
+      $("kpi-savings").textContent = `${sign}${fmtUsd(Math.abs(s.est_monthly_savings_usd))}/mo`;
+      $("kpi-savings-pct").textContent = s.savings_pct ? `(${s.savings_pct > 0 ? "-" : "+"}${Math.abs(s.savings_pct)}%)` : "";
+    } else {
+      $("kpi-savings").textContent = "—";
+      $("kpi-savings-pct").textContent = "";
+    }
+
+    if (s.speedup_x) {
+      $("kpi-speedup").textContent = `${s.speedup_x}x ${s.speedup_x >= 1 ? "faster" : "slower"}`;
+      $("kpi-latency-sub").textContent = `P95: ${s.primary_p95_ms} ms → ${s.candidate_p95_ms} ms`;
+    } else {
+      $("kpi-speedup").textContent = "—";
+      $("kpi-latency-sub").textContent = "Primary vs Candidate P95";
+    }
+
+    const si = s.structural_issues || { json_failures: 0, tool_failures: 0 };
+    $("kpi-structural").textContent = `JSON: ${si.json_failures === 0 ? "OK" : si.json_failures + " fail"} · Tools: ${si.tool_failures === 0 ? "OK" : si.tool_failures + " fail"}`;
+    $("kpi-spend-sub").textContent = `Today spend: $${Number(s.today_shadow_spend_usd || 0).toFixed(3)} / $${Number(s.max_daily_spend_usd || 0).toFixed(2)} · Cache hits: ${s.cache_hits || 0}`;
+
+    // Failure cluster pills
+    const cp = $("cluster-pills");
+    const clusters = s.failure_clusters || [];
+    cp.innerHTML = clusters.map((c) => {
+      const active = state.failureType === c.type ? " active" : "";
+      return `<button class="pill cluster${active}" data-cluster="${esc(c.type)}">${esc(c.type)} (${c.count})</button>`;
+    }).join("");
+    cp.querySelectorAll("button").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const ft = btn.dataset.cluster;
+        state.failureType = state.failureType === ft ? "" : ft;
+        refreshCaptures();
+      });
+    });
+  }
+
+  function renderCaptureList(items) {
+    state.captures = items;
+    const list = $("capture-list");
+    if (!items.length) {
+      list.innerHTML = `<div class="inspector-empty">No requests match the current filter.</div>`;
+      return;
+    }
+    list.innerHTML = items.map((it) => {
+      const sel = it.id === state.selectedId ? " selected" : "";
+      const verdictIcon = it.human_verdict === "acceptable" ? " 👍" : (it.human_verdict === "regression" ? " 👎" : "");
+      const latTxt = it.candidate_e2e_ms ? `${Math.round(it.primary_e2e_ms || 0)}→${Math.round(it.candidate_e2e_ms)}ms` : "pending";
+      return `
+        <div class="capture-row${sel}" data-id="${esc(it.id)}" role="option" aria-selected="${it.id === state.selectedId}">
+          <div class="row-top">
+            <span class="row-id"><span class="status-dot ${esc(it.diff_status)}"></span>${esc(it.id)}${verdictIcon}</span>
+            <span class="mono-muted">${esc(it.failure_type)}</span>
+          </div>
+          <div class="row-prompt">${esc(it.prompt_preview || "(empty prompt)")}</div>
+          <div class="row-meta">
+            <span>${it.has_tools ? "🔧 tools" : "💬 text"}</span>
+            <span>${esc(latTxt)}</span>
+          </div>
+        </div>`;
+    }).join("");
+
+    list.querySelectorAll(".capture-row").forEach((row) => {
+      row.addEventListener("click", () => {
+        selectCapture(row.dataset.id);
+        if (window.innerWidth <= 960) switchMobilePane("diff");
+      });
+    });
+
+    if (!state.selectedId && items.length > 0) {
+      selectCapture(items[0].id);
+    }
+  }
+
+  function formatOutputBlock(content, toolCalls, missingKeys = []) {
+    if (state.viewMode === "raw") {
+      const rawObj = toolCalls && toolCalls.length ? { content, tool_calls: toolCalls } : content;
+      return esc(typeof rawObj === "string" ? rawObj : JSON.stringify(rawObj, null, 2));
+    }
+    let html = "";
+    if (toolCalls && toolCalls.length) {
+      html += toolCalls.map((tc) => {
+        const fn = tc.function || {};
+        let argsPretty = fn.arguments || "{}";
+        try {
+          argsPretty = JSON.stringify(typeof argsPretty === "string" ? JSON.parse(argsPretty) : argsPretty, null, 2);
+        } catch {}
+        return `<div class="tool-card"><div class="tool-card-name">🔧 ${esc(fn.name || "unknown_tool")}</div><div>${esc(argsPretty)}</div></div>`;
+      }).join("");
+    }
+    if (content) {
+      let body = content;
+      try {
+        const parsed = JSON.parse(content.trim());
+        body = JSON.stringify(parsed, null, 2);
+      } catch {}
+      html += `<div>${esc(body)}</div>`;
+    }
+    if (missingKeys && missingKeys.length) {
+      html += `<div style="margin-top:8px;">${missingKeys.map((k) => `<span class="json-key-missing">- missing key: ${esc(k)}</span>`).join("")}</div>`;
+    }
+    return html || `<span class="mono-muted">(empty)</span>`;
+  }
+
+  function renderDetail(detail) {
+    state.selectedDetail = detail;
+    $("diff-placeholder").classList.add("hidden");
+    $("diff-content").classList.remove("hidden");
+    $("inspector-empty").classList.add("hidden");
+    $("inspector-body").classList.remove("hidden");
+
+    const cand = (detail.candidates || []).find((c) => c.label === state.candidate) || (detail.candidates || [])[0] || null;
+    const effStatus = cand ? (cand.human_verdict === "acceptable" ? "match" : (cand.human_verdict === "regression" ? "diverged" : cand.diff_status)) : "pending";
+
+    $("detail-id").textContent = detail.id;
+    const badge = $("detail-failure-badge");
+    badge.textContent = cand ? cand.failure_type : "pending";
+    badge.className = `status-badge ${effStatus}`;
+    $("detail-cache-badge").classList.toggle("hidden", !(cand && cand.from_cache));
+
+    // Diff Alerts
+    const alerts = $("diff-alerts");
+    const detailsList = (cand && cand.diff_details && cand.diff_details.details) || [];
+    if (detailsList.length) {
+      alerts.classList.remove("hidden");
+      alerts.classList.toggle("ok-alert", effStatus === "match");
+      alerts.innerHTML = detailsList.map((d) => `<div>• ${esc(d)}</div>`).join("");
+    } else {
+      alerts.classList.add("hidden");
+    }
+
+    // Messages
+    const msgs = (detail.request && detail.request.messages) || [];
+    $("detail-messages").innerHTML = msgs.map((m) => `
+      <div class="msg-bubble">
+        <span class="msg-role">${esc(m.role || "user")}</span>${esc(m.content || "")}
+      </div>
+    `).join("");
+
+    // Side-by-side Primary vs Candidate
+    $("primary-model-tag").textContent = `${detail.primary.model}`;
+    $("candidate-model-tag").textContent = cand ? `${cand.model}` : "not mirrored";
+    const missingKeys = (cand && cand.diff_details && cand.diff_details.json_diff && cand.diff_details.json_diff.missing_keys) || [];
+    $("primary-output").innerHTML = formatOutputBlock(detail.primary.content, detail.primary.tool_calls);
+    $("candidate-output").innerHTML = cand
+      ? (cand.error ? `<span style="color:var(--red);">${esc(cand.error)}</span>` : formatOutputBlock(cand.content, cand.tool_calls, missingKeys))
+      : `<span class="mono-muted">No candidate output recorded yet.</span>`;
+
+    // Right Inspector
+    const pMs = detail.primary.e2e_ms || 0;
+    const cMs = (cand && cand.e2e_ms) || 0;
+    const maxMs = Math.max(pMs, cMs, 1);
+    $("insp-p-ms").textContent = pMs ? `${Math.round(pMs)} ms` : "—";
+    $("insp-c-ms").textContent = cMs ? `${Math.round(cMs)} ms` : "—";
+    $("bar-p-ms").style.width = `${Math.min(100, (pMs / maxMs) * 100)}%`;
+    $("bar-c-ms").style.width = `${Math.min(100, (cMs / maxMs) * 100)}%`;
+
+    $("insp-p-cost").textContent = fmtUsd(detail.primary.cost_usd);
+    $("insp-c-cost").textContent = cand ? fmtUsd(cand.cost_usd) : "—";
+    const pTok = (detail.primary.prompt_tokens || 0) + (detail.primary.completion_tokens || 0);
+    const cTok = cand ? (cand.prompt_tokens || 0) + (cand.completion_tokens || 0) : 0;
+    $("insp-tokens").textContent = `${pTok} / ${cTok}`;
+    $("insp-sim").textContent = cand ? `${Math.round((cand.similarity_score || 0) * 100)}%` : "—";
+
+    $("btn-mark-clear").classList.toggle("hidden", !(cand && cand.human_verdict));
+  }
+
+  async function selectCapture(id) {
+    state.selectedId = id;
+    document.querySelectorAll(".capture-row").forEach((r) => {
+      r.classList.toggle("selected", r.dataset.id === id);
+    });
+    try {
+      const detail = await api(`/api/captures/${encodeURIComponent(id)}`);
+      renderDetail(detail);
+    } catch (e) {
+      showToast(e.message);
+    }
+  }
+
+  async function refreshCaptures() {
+    const params = new URLSearchParams();
+    if (state.candidate) params.set("candidate", state.candidate);
+    if (state.statusFilter) params.set("status", state.statusFilter);
+    if (state.failureType) params.set("failure_type", state.failureType);
+    if (state.query) params.set("q", state.query);
+    params.set("limit", "80");
+    const data = await api(`/api/captures?${params.toString()}`);
+    renderCaptureList(data.items || []);
+  }
+
+  async function refreshAll() {
+    const params = new URLSearchParams();
+    if (state.candidate) params.set("candidate", state.candidate);
+    params.set("monthly_volume", String(state.monthlyVolume));
+    const summary = await api(`/api/summary?${params.toString()}`);
+    renderSummary(summary);
+    await refreshCaptures();
+    if (state.selectedId) {
+      try {
+        const d = await api(`/api/captures/${encodeURIComponent(state.selectedId)}`);
+        renderDetail(d);
+      } catch {}
+    }
+  }
+
+  async function setVerdict(verdict) {
+    if (!state.selectedId) return;
+    try {
+      await api(`/api/captures/${encodeURIComponent(state.selectedId)}/verdict`, {
+        method: "POST",
+        body: JSON.stringify({ candidate: state.candidate || null, verdict }),
+      });
+      showToast(verdict === "clear" ? "Cleared manual verdict" : `Marked as ${verdict}`);
+      await refreshAll();
+    } catch (e) {
+      showToast(e.message);
+    }
+  }
+
+  function switchMobilePane(pane) {
+    state.activeMobilePane = pane;
+    document.querySelectorAll(".mobile-tab").forEach((t) => t.classList.toggle("active", t.dataset.pane === pane));
+    document.querySelectorAll(".pane").forEach((p) => p.classList.toggle("active-pane", p.dataset.pane === pane));
+  }
+
+  async function openConfigModal() {
+    $("modal-config").classList.remove("hidden");
+    try {
+      const { config } = await api("/api/config");
+      $("cfg-p-label").value = config.primary.label || "";
+      $("cfg-p-url").value = config.primary.base_url || "";
+      $("cfg-p-model").value = config.primary.model || "";
+      $("cfg-p-env").value = config.primary.api_key_env || "";
+      const c0 = (config.candidates && config.candidates[0]) || {};
+      $("cfg-c-label").value = c0.label || "";
+      $("cfg-c-url").value = c0.base_url || "";
+      $("cfg-c-model").value = c0.model || "";
+      $("cfg-c-env").value = c0.api_key_env || "";
+      $("cfg-sample").value = config.sample_rate;
+      $("cfg-spend").value = config.max_daily_spend_usd;
+      $("cfg-cache").checked = !!config.use_cache;
+      $("cfg-pii").checked = !!config.redact_pii;
+    } catch (e) {
+      showToast(e.message);
+    }
+  }
+
+  async function scanLocalServers() {
+    const el = $("discovered-list");
+    el.textContent = "Scanning localhost ports (Ollama, vLLM, SGLang, llama.cpp)…";
+    try {
+      const { servers } = await api("/api/discover");
+      if (!servers.length) {
+        el.textContent = "No running local servers found. Start Ollama, vLLM, SGLang, or llama.cpp and click Scan Now.";
+        return;
+      }
+      el.innerHTML = servers.map((srv) => {
+        const m = (srv.models && srv.models[0]) || "local-model";
+        return `<button class="discover-chip" data-url="${esc(srv.base_url)}" data-model="${esc(m)}" data-name="${esc(srv.name)}">${esc(srv.name)}: ${esc(m)}</button>`;
+      }).join("");
+      el.querySelectorAll(".discover-chip").forEach((chip) => {
+        chip.addEventListener("click", () => {
+          $("cfg-c-label").value = `${chip.dataset.name} (${chip.dataset.model})`;
+          $("cfg-c-url").value = chip.dataset.url;
+          $("cfg-c-model").value = chip.dataset.model;
+          $("cfg-c-env").value = "";
+          showToast(`Selected ${chip.dataset.name} as Candidate`);
+        });
+      });
+    } catch (e) {
+      el.textContent = e.message;
+    }
+  }
+
+  async function loadDemo() {
+    try {
+      const res = await api("/api/demo", { method: "POST" });
+      state.selectedId = null;
+      state.failureType = "";
+      state.statusFilter = "all";
+      showToast(`Loaded ${res.loaded_captures} demo captures across ${res.candidates.length} candidates`);
+      await refreshAll();
+    } catch (e) {
+      showToast(e.message);
+    }
+  }
+
+  // Event Bindings
+  $("btn-demo").addEventListener("click", loadDemo);
+  $("empty-load-demo").addEventListener("click", loadDemo);
+
+  $("copy-proxy-btn").addEventListener("click", () => {
+    navigator.clipboard?.writeText(state.proxyUrl);
+    showToast(`Copied ${state.proxyUrl}`);
+  });
+  $("copy-snippet-btn").addEventListener("click", () => {
+    navigator.clipboard?.writeText($("snippet-box").textContent);
+    showToast("Copied integration snippet");
+  });
+
+  document.querySelectorAll(".snip-tab").forEach((tab) => {
+    tab.addEventListener("click", () => {
+      document.querySelectorAll(".snip-tab").forEach((t) => t.classList.remove("active"));
+      tab.classList.add("active");
+      updateSnippets();
+    });
+  });
+
+  $("candidate-select").addEventListener("change", (e) => {
+    state.candidate = e.target.value;
+    state.failureType = "";
+    refreshAll();
+  });
+
+  $("volume-slider").addEventListener("input", (e) => {
+    state.monthlyVolume = Number(e.target.value);
+    $("volume-label").textContent = fmtVol(state.monthlyVolume);
+    clearTimeout($("volume-slider")._t);
+    $("volume-slider")._t = setTimeout(refreshAll, 120);
+  });
+
+  $("search-input").addEventListener("input", (e) => {
+    state.query = e.target.value;
+    clearTimeout($("search-input")._t);
+    $("search-input")._t = setTimeout(refreshCaptures, 120);
+  });
+
+  document.querySelectorAll(".filter-pills .pill").forEach((p) => {
+    p.addEventListener("click", () => {
+      document.querySelectorAll(".filter-pills .pill").forEach((x) => x.classList.remove("active"));
+      p.classList.add("active");
+      state.statusFilter = p.dataset.status;
+      refreshCaptures();
+    });
+  });
+
+  document.querySelectorAll(".toggle-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".toggle-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.viewMode = btn.dataset.view;
+      if (state.selectedDetail) renderDetail(state.selectedDetail);
+    });
+  });
+
+  document.querySelectorAll(".mobile-tab").forEach((t) => {
+    t.addEventListener("click", () => switchMobilePane(t.dataset.pane));
+  });
+
+  $("btn-mark-acceptable").addEventListener("click", () => setVerdict("acceptable"));
+  $("btn-mark-regression").addEventListener("click", () => setVerdict("regression"));
+  $("btn-mark-clear").addEventListener("click", () => setVerdict("clear"));
+
+  $("btn-config").addEventListener("click", openConfigModal);
+  $("btn-discover").addEventListener("click", scanLocalServers);
+  $("btn-save-config").addEventListener("click", async () => {
+    try {
+      await api("/api/config", {
+        method: "POST",
+        body: JSON.stringify({
+          primary: {
+            label: $("cfg-p-label").value.trim() || "Primary",
+            base_url: $("cfg-p-url").value.trim(),
+            model: $("cfg-p-model").value.trim(),
+            api_key_env: $("cfg-p-env").value.trim(),
+          },
+          candidates: [
+            {
+              label: $("cfg-c-label").value.trim() || "Candidate",
+              base_url: $("cfg-c-url").value.trim(),
+              model: $("cfg-c-model").value.trim(),
+              api_key_env: $("cfg-c-env").value.trim(),
+            },
+          ],
+          sample_rate: Number($("cfg-sample").value),
+          max_daily_spend_usd: Number($("cfg-spend").value),
+          use_cache: $("cfg-cache").checked,
+          redact_pii: $("cfg-pii").checked,
+          save_yaml: true,
+        }),
+      });
+      $("modal-config").classList.add("hidden");
+      showToast("Saved configuration to quantserve.yaml");
+      await refreshAll();
+    } catch (e) {
+      showToast(e.message);
+    }
+  });
+
+  // Playground
+  const openPlayground = (sysText = "", userText = "") => {
+    $("pg-system").value = sysText;
+    $("pg-prompt").value = userText;
+    $("pg-status").textContent = "";
+    $("modal-playground").classList.remove("hidden");
+  };
+  $("btn-playground").addEventListener("click", () => openPlayground());
+  $("empty-open-playground").addEventListener("click", () => openPlayground());
+  $("btn-rerun-playground").addEventListener("click", () => {
+    const msgs = (state.selectedDetail && state.selectedDetail.request && state.selectedDetail.request.messages) || [];
+    const sysM = msgs.find((m) => m.role === "system")?.content || "";
+    const usrM = [...msgs].reverse().find((m) => m.role === "user")?.content || "";
+    openPlayground(sysM, usrM);
+  });
+
+  $("btn-run-playground").addEventListener("click", async () => {
+    const prompt = $("pg-prompt").value.trim();
+    if (!prompt) { $("pg-status").textContent = "Enter a prompt first."; return; }
+    $("pg-status").textContent = "Running Primary + Candidate…";
+    try {
+      const res = await api("/api/playground", {
+        method: "POST",
+        body: JSON.stringify({ system: $("pg-system").value.trim(), prompt }),
+      });
+      $("modal-playground").classList.add("hidden");
+      state.selectedId = res.capture_id;
+      showToast(`Captured ${res.capture_id}`);
+      await refreshAll();
+    } catch (e) {
+      $("pg-status").textContent = `Error: ${e.message}`;
+    }
+  });
+
+  // Upload Logs
+  const openUpload = () => { $("up-status").textContent = ""; $("modal-upload").classList.remove("hidden"); };
+  $("btn-upload").addEventListener("click", openUpload);
+  $("empty-open-upload").addEventListener("click", openUpload);
+
+  async function handleFileUpload(file) {
+    if (!file) return;
+    $("up-status").textContent = `Uploading ${file.name}…`;
+    const content = await file.text();
+    try {
+      const res = await api("/api/upload", {
+        method: "POST",
+        body: JSON.stringify({ filename: file.name, content, run_replay: $("up-replay-check").checked }),
+      });
+      $("up-status").textContent = `Imported ${res.imported} log row(s).`;
+      showToast(`Imported ${res.imported} log row(s)`);
+      $("modal-upload").classList.add("hidden");
+      await refreshAll();
+    } catch (e) {
+      $("up-status").textContent = `Error: ${e.message}`;
+    }
+  }
+  $("file-input").addEventListener("change", (e) => handleFileUpload(e.target.files[0]));
+  const dz = $("dropzone");
+  dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("dragover"); });
+  dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
+  dz.addEventListener("drop", (e) => { e.preventDefault(); dz.classList.remove("dragover"); handleFileUpload(e.dataTransfer.files[0]); });
+
+  // Replay Diverged & Copy helpers
+  $("btn-replay-diverged").addEventListener("click", async () => {
+    showToast("Replaying diverged captures…");
+    try {
+      const res = await api("/api/replay", {
+        method: "POST",
+        body: JSON.stringify({ only_diverged: true, source_candidate: state.candidate || null }),
+      });
+      showToast(`Replayed ${res.replayed} case(s) (${res.cache_hits || 0} cached)`);
+      await refreshAll();
+    } catch (e) {
+      showToast(e.message);
+    }
+  });
+
+  $("btn-copy-curl").addEventListener("click", () => {
+    if (!state.selectedDetail) return;
+    const payload = JSON.stringify({ model: state.selectedDetail.primary.model, messages: state.selectedDetail.request.messages }, null, 2);
+    const cmd = `curl -s ${state.proxyUrl}/chat/completions \\\n  -H "Content-Type: application/json" \\\n  -d '${payload.replace(/'/g, "'\\''")}'`;
+    navigator.clipboard?.writeText(cmd);
+    showToast("Copied cURL command");
+  });
+
+  $("btn-copy-python").addEventListener("click", () => {
+    if (!state.selectedDetail) return;
+    const msgs = JSON.stringify(state.selectedDetail.request.messages, null, 2);
+    const code = `from openai import OpenAI\nclient = OpenAI(base_url="${state.proxyUrl}")\nresp = client.chat.completions.create(model="${state.selectedDetail.primary.model}", messages=${msgs})\nprint(resp.choices[0].message.content)`;
+    navigator.clipboard?.writeText(code);
+    showToast("Copied Python snippet");
+  });
+
+  // Export Menu
+  $("btn-export").addEventListener("click", (e) => {
+    e.stopPropagation();
+    $("export-menu").classList.toggle("hidden");
+  });
+  document.addEventListener("click", () => $("export-menu").classList.add("hidden"));
+  $("export-menu").querySelectorAll("[data-export]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const kind = btn.dataset.export;
+      if (kind === "markdown") {
+        window.open(`/api/export/markdown?candidate=${encodeURIComponent(state.candidate)}&monthly_volume=${state.monthlyVolume}`, "_blank");
+      } else if (kind === "jsonl") {
+        window.open("/api/export/jsonl", "_blank");
+      } else if (kind === "jsonl-diverged") {
+        window.open("/api/export/jsonl?only_diverged=true", "_blank");
+      }
+    });
+  });
+
+  $("btn-clear-all").addEventListener("click", async () => {
+    await api("/api/clear", { method: "POST", body: "{}" });
+    state.selectedId = null;
+    state.selectedDetail = null;
+    showToast("Cleared all captured traffic");
+    await refreshAll();
+  });
+
+  // Modal Close + Keyboard Shortcuts
+  document.querySelectorAll("[data-close]").forEach((btn) => {
+    btn.addEventListener("click", () => $(btn.dataset.close).classList.add("hidden"));
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
+    if (e.key === "/") { e.preventDefault(); $("search-input").focus(); }
+    else if (e.key === "a") setVerdict("acceptable");
+    else if (e.key === "r") setVerdict("regression");
+    else if (e.key === "j" || e.key === "k") {
+      const idx = state.captures.findIndex((c) => c.id === state.selectedId);
+      if (idx >= 0) {
+        const next = e.key === "j" ? Math.min(state.captures.length - 1, idx + 1) : Math.max(0, idx - 1);
+        selectCapture(state.captures[next].id);
+      }
+    }
+  });
+
+  // Initial Load & Gentle Polling
+  updateSnippets();
+  refreshAll();
+  setInterval(() => {
+    if (document.visibilityState === "visible") refreshAll().catch(() => {});
+  }, 5000);
+})();

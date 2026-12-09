@@ -1,4 +1,4 @@
-"""QuantServe Shadow Core: config, deterministic diff engine, SQLite store, replay, and 1-line SDK."""
+"""QuantServe Shadow Proxy, Replay Engine, SQLite Capture Store, and 1-Line SDK."""
 from quantserve.shadow.config import (
     PROVIDER_PRESETS,
     EndpointTarget,
@@ -11,6 +11,7 @@ from quantserve.shadow.config import (
 )
 from quantserve.shadow.demo_data import load_demo_dataset
 from quantserve.shadow.diff_engine import DiffOutcome, compare_outputs
+from quantserve.shadow.proxy import create_shadow_app
 from quantserve.shadow.replay import replay_captures
 from quantserve.shadow.sdk import ShadowClient, shadow
 from quantserve.shadow.store import CaptureStore, make_cache_key
@@ -27,6 +28,7 @@ __all__ = [
     "load_demo_dataset",
     "DiffOutcome",
     "compare_outputs",
+    "create_shadow_app",
     "replay_captures",
     "ShadowClient",
     "shadow",

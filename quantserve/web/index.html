@@ -1,0 +1,343 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>QuantServe — Shadow Diff &amp; Migration Studio</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Command Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <div class="brand">
+          <span class="brand-mark">QS</span>
+          <span class="brand-name">QuantServe</span>
+          <span class="brand-tag">v2</span>
+        </div>
+        <button id="copy-proxy-btn" class="proxy-pill" title="Click to copy OpenAI-compatible proxy URL">
+          <span class="pulse-dot"></span>
+          <span id="proxy-url-label">http://127.0.0.1:8080/v1</span>
+        </button>
+      </div>
+
+      <div class="topbar-center">
+        <label class="candidate-picker-label" for="candidate-select">Candidate:</label>
+        <select id="candidate-select" class="select-input" aria-label="Select shadow candidate">
+          <option value="">No candidate data yet</option>
+        </select>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="btn-playground" class="btn btn-secondary">Playground</button>
+        <button id="btn-upload" class="btn btn-secondary">Upload Logs</button>
+        <button id="btn-config" class="btn btn-secondary">Configure</button>
+        <button id="btn-demo" class="btn btn-primary">Load Demo</button>
+        <div class="dropdown">
+          <button id="btn-export" class="btn btn-ghost">Export ▾</button>
+          <div id="export-menu" class="dropdown-menu hidden">
+            <button data-export="markdown">Markdown Migration Report (.md)</button>
+            <button data-export="jsonl">All Captures Dataset (.jsonl)</button>
+            <button data-export="jsonl-diverged">Diverged Only Dataset (.jsonl)</button>
+            <hr />
+            <button id="btn-clear-all" class="danger-item">Clear Captured Traffic</button>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <!-- Live KPI & Verdict Strip -->
+    <section id="kpi-strip" class="kpi-strip">
+      <div class="kpi-card">
+        <div class="kpi-label">Safe-to-Switch Verdict</div>
+        <div class="kpi-row">
+          <span id="kpi-parity" class="kpi-value">—</span>
+          <span id="kpi-verdict-badge" class="verdict-pill neutral">NO DATA</span>
+        </div>
+        <div id="kpi-sub-parity" class="kpi-sub">0 requests compared</div>
+      </div>
+
+      <div class="kpi-card">
+        <div class="kpi-label-row">
+          <span class="kpi-label">Projected Monthly Savings</span>
+          <span id="volume-label" class="mono-muted">100k req/mo</span>
+        </div>
+        <div class="kpi-row">
+          <span id="kpi-savings" class="kpi-value accent-green">—</span>
+          <span id="kpi-savings-pct" class="mono-muted"></span>
+        </div>
+        <input id="volume-slider" type="range" min="10000" max="1000000" step="10000" value="100000" aria-label="Monthly request volume slider" />
+      </div>
+
+      <div class="kpi-card">
+        <div class="kpi-label">P95 Latency Delta</div>
+        <div class="kpi-row">
+          <span id="kpi-speedup" class="kpi-value">—</span>
+        </div>
+        <div id="kpi-latency-sub" class="kpi-sub">Primary vs Candidate</div>
+      </div>
+
+      <div class="kpi-card">
+        <div class="kpi-label">Structural &amp; Spend Guard</div>
+        <div class="kpi-row">
+          <span id="kpi-structural" class="kpi-value-sm">JSON OK · Tools OK</span>
+        </div>
+        <div id="kpi-spend-sub" class="kpi-sub">Today spend: $0.00 / $2.00 · Cache: 0</div>
+      </div>
+    </section>
+
+    <!-- Mobile Pane Switcher (visible <= 960px) -->
+    <nav id="mobile-tabs" class="mobile-tabs hidden" aria-label="Workspace panes">
+      <button class="mobile-tab active" data-pane="stream">Stream</button>
+      <button class="mobile-tab" data-pane="diff">Diff</button>
+      <button class="mobile-tab" data-pane="inspector">Inspector</button>
+    </nav>
+
+    <!-- Active Instructional Empty State (shown when 0 captures) -->
+    <main id="empty-state" class="empty-state">
+      <div class="empty-hero">
+        <h1>Shadow-Test Cheaper &amp; Self-Hosted LLMs on Real Traffic</h1>
+        <p>Zero added latency. Zero Postgres or Docker. See exact JSON, tool-call, latency, and dollar savings before you switch.</p>
+      </div>
+
+      <div class="empty-grid">
+        <div class="empty-card highlight">
+          <div class="step-num">1</div>
+          <h3>See It Working in 1 Second</h3>
+          <p>Load 16 realistic GPT-4o vs Qwen2.5-32B (FP8 &amp; 4-bit AWQ) shadow captures—complete with dropped JSON keys, tool-call leaks, and cost savings.</p>
+          <button id="empty-load-demo" class="btn btn-primary btn-full">Load Interactive Demo (No API Key)</button>
+        </div>
+
+        <div class="empty-card">
+          <div class="step-num">2</div>
+          <h3>Test a Prompt or Drop Logs</h3>
+          <p>No code required. Try a live side-by-side prompt in the Playground or drop your existing <code>.jsonl</code> / <code>.csv</code> logs.</p>
+          <div class="btn-group-col">
+            <button id="empty-open-playground" class="btn btn-secondary btn-full">Open Side-by-Side Playground</button>
+            <button id="empty-open-upload" class="btn btn-ghost btn-full">Drag &amp; Drop JSONL / CSV Logs</button>
+          </div>
+        </div>
+
+        <div class="empty-card">
+          <div class="step-num">3</div>
+          <h3>Connect Any App in 1 Line</h3>
+          <div class="snippet-tabs">
+            <button class="snip-tab active" data-snip="env">.env</button>
+            <button class="snip-tab" data-snip="python">Python SDK</button>
+            <button class="snip-tab" data-snip="nocode">Cursor / n8n</button>
+          </div>
+          <pre id="snippet-box" class="code-box">OPENAI_BASE_URL=http://127.0.0.1:8080/v1</pre>
+          <div class="waiting-row">
+            <span class="pulse-dot"></span>
+            <span>Waiting for incoming requests on <code>/v1/chat/completions</code>…</span>
+            <button id="copy-snippet-btn" class="btn btn-sm btn-ghost">Copy</button>
+          </div>
+        </div>
+      </div>
+    </main>
+
+    <!-- 3-Pane IDE / DevTools Workspace (shown when captures exist) -->
+    <main id="workspace" class="workspace hidden">
+      <!-- Left Pane: Live Request Stream & Failure Clusters -->
+      <aside class="pane pane-stream active-pane" data-pane="stream">
+        <div class="pane-header">
+          <input id="search-input" type="search" class="search-input" placeholder="Filter prompts, IDs, or failure types (/)" aria-label="Filter captured requests" />
+          <div class="filter-pills">
+            <button class="pill active" data-status="all">All</button>
+            <button class="pill" data-status="diverged">Diverged</button>
+            <button class="pill" data-status="match">Matched</button>
+          </div>
+          <div id="cluster-pills" class="cluster-pills"></div>
+        </div>
+        <div id="capture-list" class="capture-list" role="listbox" aria-label="Captured requests"></div>
+      </aside>
+
+      <!-- Center Pane: GitHub-Style Side-by-Side Diff Stage -->
+      <section class="pane pane-diff" data-pane="diff">
+        <div id="diff-placeholder" class="diff-placeholder">
+          Select a request from the stream to inspect Primary vs Candidate side-by-side.
+        </div>
+        <div id="diff-content" class="diff-content hidden">
+          <div class="diff-header">
+            <div>
+              <span id="detail-id" class="mono-id">req_000</span>
+              <span id="detail-failure-badge" class="status-badge">match</span>
+              <span id="detail-cache-badge" class="cache-badge hidden">CACHED ($0)</span>
+            </div>
+            <div class="view-toggles">
+              <button class="toggle-btn active" data-view="pretty">Formatted</button>
+              <button class="toggle-btn" data-view="raw">Raw</button>
+            </div>
+          </div>
+
+          <div id="diff-alerts" class="diff-alerts hidden"></div>
+
+          <details class="prompt-box" open>
+            <summary>Input Prompt &amp; Tools</summary>
+            <div id="detail-messages" class="messages-stack"></div>
+          </details>
+
+          <div class="split-diff">
+            <div class="diff-col">
+              <div class="col-header">
+                <span class="col-title">Primary</span>
+                <span id="primary-model-tag" class="mono-muted">gpt-4o</span>
+              </div>
+              <div id="primary-output" class="output-body"></div>
+            </div>
+            <div class="diff-col">
+              <div class="col-header">
+                <span class="col-title">Candidate</span>
+                <span id="candidate-model-tag" class="mono-muted">qwen</span>
+              </div>
+              <div id="candidate-output" class="output-body"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Pane: Inspector, Human Verdict & Quick Actions -->
+      <aside class="pane pane-inspector" data-pane="inspector">
+        <div id="inspector-empty" class="inspector-empty">No request selected.</div>
+        <div id="inspector-body" class="inspector-body hidden">
+          <div class="insp-section">
+            <h4>Human Review <span class="hotkey-hint">Keys: a / r</span></h4>
+            <div class="verdict-actions">
+              <button id="btn-mark-acceptable" class="btn btn-ok btn-full">👍 Acceptable</button>
+              <button id="btn-mark-regression" class="btn btn-bad btn-full">👎 Regression</button>
+            </div>
+            <button id="btn-mark-clear" class="btn btn-ghost btn-sm btn-full hidden">Clear Manual Verdict</button>
+          </div>
+
+          <div class="insp-section">
+            <h4>Latency &amp; Cost</h4>
+            <div class="metric-bar-group">
+              <div class="metric-bar-label"><span>Primary E2E</span><span id="insp-p-ms" class="mono-val">—</span></div>
+              <div class="bar-track"><div id="bar-p-ms" class="bar-fill bar-primary"></div></div>
+            </div>
+            <div class="metric-bar-group">
+              <div class="metric-bar-label"><span>Candidate E2E</span><span id="insp-c-ms" class="mono-val">—</span></div>
+              <div class="bar-track"><div id="bar-c-ms" class="bar-fill bar-cand"></div></div>
+            </div>
+            <div class="kv-grid">
+              <span>Primary Cost</span><span id="insp-p-cost" class="mono-val">—</span>
+              <span>Candidate Cost</span><span id="insp-c-cost" class="mono-val">—</span>
+              <span>Tokens (P / C)</span><span id="insp-tokens" class="mono-val">—</span>
+              <span>Similarity</span><span id="insp-sim" class="mono-val">—</span>
+            </div>
+          </div>
+
+          <div class="insp-section">
+            <h4>Actions</h4>
+            <div class="btn-group-col">
+              <button id="btn-rerun-playground" class="btn btn-secondary btn-full">Edit &amp; Re-run in Playground</button>
+              <button id="btn-replay-diverged" class="btn btn-secondary btn-full">Replay Diverged Cases</button>
+              <button id="btn-copy-curl" class="btn btn-ghost btn-full">Copy as cURL</button>
+              <button id="btn-copy-python" class="btn btn-ghost btn-full">Copy as Python</button>
+            </div>
+          </div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Configure Modal -->
+  <div id="modal-config" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="cfg-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="cfg-title">Configure Primary &amp; Shadow Candidate</h2>
+        <button class="modal-close" data-close="modal-config" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="discover-box">
+          <div class="discover-head">
+            <span>Auto-Detected Local Servers (Ollama, vLLM, SGLang, llama.cpp)</span>
+            <button id="btn-discover" class="btn btn-sm btn-ghost">Scan Now</button>
+          </div>
+          <div id="discovered-list" class="discovered-list">Click "Scan Now" to detect local servers…</div>
+        </div>
+
+        <div class="form-grid">
+          <fieldset>
+            <legend>Primary (Live Production Model)</legend>
+            <label>Label <input id="cfg-p-label" type="text" /></label>
+            <label>Base URL <input id="cfg-p-url" type="text" placeholder="https://api.openai.com/v1" /></label>
+            <label>Model <input id="cfg-p-model" type="text" placeholder="gpt-4o" /></label>
+            <label>API Key Env Var <input id="cfg-p-env" type="text" placeholder="OPENAI_API_KEY" /></label>
+          </fieldset>
+
+          <fieldset>
+            <legend>Shadow Candidate (Cheaper / Local Model)</legend>
+            <label>Label <input id="cfg-c-label" type="text" /></label>
+            <label>Base URL <input id="cfg-c-url" type="text" placeholder="http://127.0.0.1:11434/v1" /></label>
+            <label>Model <input id="cfg-c-model" type="text" placeholder="qwen2.5:14b" /></label>
+            <label>API Key Env Var <input id="cfg-c-env" type="text" placeholder="(blank for local)" /></label>
+          </fieldset>
+        </div>
+
+        <div class="guard-grid">
+          <label>Sample Rate (0.0–1.0) <input id="cfg-sample" type="number" step="0.05" min="0" max="1" /></label>
+          <label>Daily Spend Cap ($) <input id="cfg-spend" type="number" step="0.5" min="0" /></label>
+          <label class="checkbox-row"><input id="cfg-cache" type="checkbox" /> SQLite Response Cache ($0 repeats)</label>
+          <label class="checkbox-row"><input id="cfg-pii" type="checkbox" /> Redact PII before saving</label>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" data-close="modal-config">Cancel</button>
+        <button id="btn-save-config" class="btn btn-primary">Save &amp; Apply</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Playground Modal -->
+  <div id="modal-playground" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="pg-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="pg-title">Side-by-Side Playground</h2>
+        <button class="modal-close" data-close="modal-playground" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <label class="field-block">System Prompt (optional)
+          <textarea id="pg-system" rows="2" placeholder="Return strictly valid JSON with keys..."></textarea>
+        </label>
+        <label class="field-block">User Prompt
+          <textarea id="pg-prompt" rows="4" placeholder="Paste any real prompt to test Primary vs Candidate side-by-side…"></textarea>
+        </label>
+        <div id="pg-status" class="status-msg"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" data-close="modal-playground">Close</button>
+        <button id="btn-run-playground" class="btn btn-primary">Run Primary + Candidate</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Upload Logs Modal -->
+  <div id="modal-upload" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="up-title">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h2 id="up-title">Upload &amp; Replay Production Logs (JSONL / CSV)</h2>
+        <button class="modal-close" data-close="modal-upload" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="dropzone" class="dropzone">
+          <p>Drag &amp; drop a <code>.jsonl</code> or <code>.csv</code> log file here, or click to select</p>
+          <input id="file-input" type="file" accept=".jsonl,.json,.csv,.txt" />
+        </div>
+        <label class="checkbox-row" style="margin-top: 12px;">
+          <input id="up-replay-check" type="checkbox" checked /> Immediately replay against active Candidate
+        </label>
+        <div id="up-status" class="status-msg"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" data-close="modal-upload">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

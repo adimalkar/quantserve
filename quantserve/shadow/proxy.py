@@ -1,0 +1,601 @@
+"""Unified aiohttp server: Drop-in OpenAI Shadow Proxy (/v1/*) + REST API (/api/*) + Local Web UI (/)."""
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+import random
+import time
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from aiohttp import web
+import httpx
+
+from quantserve.shadow.config import (
+    PROVIDER_PRESETS,
+    EndpointTarget,
+    ShadowConfig,
+    discover_local_servers,
+    estimate_cost_usd,
+    normalize_v1_url,
+    redact_payload,
+    save_shadow_config,
+)
+from quantserve.shadow.demo_data import load_demo_dataset
+from quantserve.shadow.replay import (
+    call_candidate_once,
+    mirror_capture_to_candidates,
+    parse_uploaded_logs,
+    replay_captures,
+)
+from quantserve.shadow.store import CaptureStore
+
+WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+
+
+def _accumulate_stream_tool_calls(acc: Dict[int, Dict[str, Any]], deltas: List[Dict[str, Any]]) -> None:
+    """Reassemble OpenAI streaming tool_calls chunks by index."""
+    for d in deltas:
+        idx = int(d.get("index", 0))
+        entry = acc.setdefault(
+            idx,
+            {"id": d.get("id") or f"call_{idx}", "type": "function", "function": {"name": "", "arguments": ""}},
+        )
+        if d.get("id"):
+            entry["id"] = d["id"]
+        fn = d.get("function") or {}
+        if fn.get("name"):
+            entry["function"]["name"] += str(fn["name"])
+        if fn.get("arguments"):
+            entry["function"]["arguments"] += str(fn["arguments"])
+
+
+def _render_shadow_markdown(summary: Dict[str, Any], primary_label: str) -> str:
+    lines = [
+        "### QuantServe Shadow Migration Report",
+        "",
+        f"- **Primary:** `{primary_label}`",
+        f"- **Candidate:** `{summary.get('active_candidate') or '—'}`",
+        f"- **Verdict:** `{summary['verdict']}` (**{summary['parity_pct']}%** parity across {summary['compared']} real requests)",
+        f"- **Projected Monthly Savings ({summary['monthly_request_volume']:,} req/mo):** "
+        f"**${summary['est_monthly_savings_usd']:,.2f}/mo** ({summary['savings_pct']}% reduction: "
+        f"${summary['est_primary_monthly_usd']:,.2f} → ${summary['est_candidate_monthly_usd']:,.2f})",
+    ]
+    if summary.get("speedup_x"):
+        lines.append(
+            f"- **P95 Latency:** {summary['primary_p95_ms']} ms → {summary['candidate_p95_ms']} ms (**{summary['speedup_x']}x**)"
+        )
+    clusters = summary.get("failure_clusters") or []
+    if clusters:
+        lines.extend(["", "| Failure Cluster | Count | Sample Capture IDs |", "| --- | ---: | --- |"])
+        for c in clusters:
+            lines.append(f"| `{c['type']}` | {c['count']} | {', '.join(f'`{i}`' for i in c['sample_ids'])} |")
+    lines.append("")
+    return "\n".join(lines)
+
+
+class ShadowServerState:
+    """Mutable runtime state held by the unified aiohttp app."""
+
+    def __init__(self, config: ShadowConfig, store: CaptureStore, config_path: Optional[Path] = None):
+        self.config = config
+        self.store = store
+        self.config_path = config_path
+        self.bg_tasks: Set[asyncio.Task[Any]] = set()
+
+    def spawn_background(self, coro: Any) -> asyncio.Task[Any]:
+        task = asyncio.create_task(coro)
+        self.bg_tasks.add(task)
+        task.add_done_callback(self.bg_tasks.discard)
+        return task
+
+
+STATE_KEY: web.AppKey[ShadowServerState] = web.AppKey("state", ShadowServerState)
+
+
+def create_shadow_app(
+    config: ShadowConfig,
+    store: CaptureStore,
+    config_path: Optional[Path] = None,
+) -> web.Application:
+    """Build the unified aiohttp app serving Shadow Proxy (/v1/*), REST API (/api/*), and Web UI (/)."""
+    state = ShadowServerState(config=config, store=store, config_path=config_path)
+    app = web.Application(client_max_size=16 * 1024 * 1024)
+    app[STATE_KEY] = state
+
+    async def on_cleanup(_app: web.Application) -> None:
+        if state.bg_tasks:
+            await asyncio.gather(*list(state.bg_tasks), return_exceptions=True)
+
+    app.on_cleanup.append(on_cleanup)
+
+    # =========================================================================
+    # 1. Drop-In OpenAI-Compatible Shadow Proxy (/v1/*)
+    # =========================================================================
+    async def handle_v1_models(request: web.Request) -> web.Response:
+        primary = state.config.primary
+        v1_url = normalize_v1_url(primary.base_url)
+        headers: Dict[str, str] = {}
+        api_key = primary.resolved_api_key(fallback_header=request.headers.get("Authorization"))
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        try:
+            async with httpx.AsyncClient(timeout=8.0) as client:
+                resp = await client.get(f"{v1_url}/models", headers=headers)
+            if resp.status_code == 200:
+                return web.Response(status=200, body=resp.content, content_type="application/json")
+        except Exception:
+            pass
+        return web.json_response(
+            {"object": "list", "data": [{"id": primary.model, "object": "model", "owned_by": "quantserve-proxy"}]}
+        )
+
+    async def handle_v1_chat_completions(request: web.Request) -> web.StreamResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": {"message": "Invalid JSON body"}}, status=400)
+
+        cfg = state.config
+        primary = cfg.primary
+        v1_url = normalize_v1_url(primary.base_url)
+        req_model = str(body.get("model") or primary.model)
+        # If client sends generic/proxy alias or omitted model, forward configured primary.model if set
+        upstream_body = dict(body)
+        if primary.model and req_model in {"quantserve", "default", "auto"}:
+            upstream_body["model"] = primary.model
+            req_model = primary.model
+
+        messages = upstream_body.get("messages") or []
+        tools = upstream_body.get("tools")
+        temperature = upstream_body.get("temperature")
+        is_stream = bool(upstream_body.get("stream", False))
+
+        headers: Dict[str, str] = {"Content-Type": "application/json"}
+        api_key = primary.resolved_api_key(fallback_header=request.headers.get("Authorization"))
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+
+        should_mirror = bool(cfg.candidates) and (random.random() <= cfg.sample_rate)
+        t_start = time.perf_counter()
+
+        # --- Streaming pass-through (zero blocking delay to caller) ---
+        if is_stream:
+            upstream_client = httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0))
+            try:
+                req_ctx = upstream_client.stream("POST", f"{v1_url}/chat/completions", headers=headers, json=upstream_body)
+                upstream_resp = await req_ctx.__aenter__()
+            except Exception as exc:
+                await upstream_client.aclose()
+                return web.json_response({"error": {"message": f"Upstream primary error: {exc}"}}, status=502)
+
+            if upstream_resp.status_code != 200:
+                err_bytes = await upstream_resp.aread()
+                await req_ctx.__aexit__(None, None, None)
+                await upstream_client.aclose()
+                return web.Response(status=upstream_resp.status_code, body=err_bytes, content_type="application/json")
+
+            stream_out = web.StreamResponse(
+                status=200,
+                headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache"},
+            )
+            await stream_out.prepare(request)
+
+            content_parts: List[str] = []
+            tool_acc: Dict[int, Dict[str, Any]] = {}
+            first_token_t: Optional[float] = None
+            prompt_tok = 0
+            comp_tok = 0
+
+            try:
+                async for line in upstream_resp.aiter_lines():
+                    await stream_out.write((line + "\n").encode("utf-8"))
+                    stripped = line.strip()
+                    if not stripped.startswith("data:"):
+                        continue
+                    data_str = stripped[5:].strip()
+                    if data_str == "[DONE]" or not data_str:
+                        continue
+                    try:
+                        ev = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    usage = ev.get("usage")
+                    if isinstance(usage, dict):
+                        prompt_tok = int(usage.get("prompt_tokens") or prompt_tok)
+                        comp_tok = int(usage.get("completion_tokens") or comp_tok)
+                    choices = ev.get("choices") or []
+                    if choices and isinstance(choices[0], dict):
+                        delta = choices[0].get("delta") or {}
+                        if delta.get("content"):
+                            if first_token_t is None:
+                                first_token_t = time.perf_counter()
+                            content_parts.append(str(delta["content"]))
+                        if delta.get("tool_calls"):
+                            if first_token_t is None:
+                                first_token_t = time.perf_counter()
+                            _accumulate_stream_tool_calls(tool_acc, delta["tool_calls"])
+            finally:
+                await req_ctx.__aexit__(None, None, None)
+                await upstream_client.aclose()
+                await stream_out.write_eof()
+
+            e2e_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+            ttft_ms = round(((first_token_t - t_start) * 1000.0), 2) if first_token_t else e2e_ms
+            full_content = "".join(content_parts)
+            full_tools = [tool_acc[k] for k in sorted(tool_acc.keys())]
+            p_cost = estimate_cost_usd(req_model, v1_url, prompt_tok, comp_tok, primary.input_price_per_1m, primary.output_price_per_1m)
+
+            stored_msgs = redact_payload(messages) if cfg.redact_pii else messages
+            stored_content = redact_payload(full_content) if cfg.redact_pii else full_content
+            stored_tools = redact_payload(full_tools) if cfg.redact_pii else full_tools
+
+            cid = state.store.insert_capture(
+                primary_label=primary.label,
+                primary_url=v1_url,
+                primary_model=req_model,
+                messages=stored_msgs,
+                tools=tools,
+                temperature=temperature,
+                primary_content=stored_content,
+                primary_tool_calls=stored_tools,
+                primary_ttft_ms=ttft_ms,
+                primary_e2e_ms=e2e_ms,
+                primary_prompt_tokens=prompt_tok,
+                primary_completion_tokens=comp_tok,
+                primary_cost_usd=p_cost,
+                streamed=True,
+            )
+            if should_mirror:
+                state.spawn_background(
+                    mirror_capture_to_candidates(
+                        store=state.store,
+                        config=cfg,
+                        capture_id=cid,
+                        messages=messages,
+                        primary_content=full_content,
+                        primary_tool_calls=full_tools,
+                        primary_e2e_ms=e2e_ms,
+                        tools=tools,
+                        temperature=temperature,
+                    )
+                )
+            return stream_out
+
+        # --- Non-streaming pass-through ---
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0)) as client:
+                upstream_resp = await client.post(f"{v1_url}/chat/completions", headers=headers, json=upstream_body)
+        except Exception as exc:
+            return web.json_response({"error": {"message": f"Upstream primary error: {exc}"}}, status=502)
+
+        e2e_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+        if upstream_resp.status_code != 200:
+            return web.Response(status=upstream_resp.status_code, body=upstream_resp.content, content_type="application/json")
+
+        data = upstream_resp.json()
+        choices = data.get("choices") or []
+        msg = choices[0].get("message") if choices and isinstance(choices[0], dict) else {}
+        usage = data.get("usage") or {}
+        prompt_tok = int(usage.get("prompt_tokens") or 0)
+        comp_tok = int(usage.get("completion_tokens") or 0)
+        full_content = str((msg or {}).get("content") or "")
+        full_tools = (msg or {}).get("tool_calls") or []
+        if not isinstance(full_tools, list):
+            full_tools = []
+        p_cost = estimate_cost_usd(req_model, v1_url, prompt_tok, comp_tok, primary.input_price_per_1m, primary.output_price_per_1m)
+
+        stored_msgs = redact_payload(messages) if cfg.redact_pii else messages
+        stored_content = redact_payload(full_content) if cfg.redact_pii else full_content
+        stored_tools = redact_payload(full_tools) if cfg.redact_pii else full_tools
+
+        cid = state.store.insert_capture(
+            primary_label=primary.label,
+            primary_url=v1_url,
+            primary_model=req_model,
+            messages=stored_msgs,
+            tools=tools,
+            temperature=temperature,
+            primary_content=stored_content,
+            primary_tool_calls=stored_tools,
+            primary_ttft_ms=round(e2e_ms * 0.35, 2),
+            primary_e2e_ms=e2e_ms,
+            primary_prompt_tokens=prompt_tok,
+            primary_completion_tokens=comp_tok,
+            primary_cost_usd=p_cost,
+            streamed=False,
+        )
+        if should_mirror:
+            state.spawn_background(
+                mirror_capture_to_candidates(
+                    store=state.store,
+                    config=cfg,
+                    capture_id=cid,
+                    messages=messages,
+                    primary_content=full_content,
+                    primary_tool_calls=full_tools,
+                    primary_e2e_ms=e2e_ms,
+                    tools=tools,
+                    temperature=temperature,
+                )
+            )
+        return web.Response(
+            status=200,
+            body=upstream_resp.content,
+            content_type="application/json",
+            headers={"X-QuantServe-Capture-Id": cid},
+        )
+
+    # =========================================================================
+    # 2. Local Web UI & Agent REST API (/api/*)
+    # =========================================================================
+    async def api_health(_request: web.Request) -> web.Response:
+        return web.json_response({"ok": True, "proxy_url": f"http://{state.config.host}:{state.config.port}/v1"})
+
+    async def api_summary(request: web.Request) -> web.Response:
+        cand = request.query.get("candidate") or None
+        vol_raw = request.query.get("monthly_volume")
+        vol = int(vol_raw) if (vol_raw and vol_raw.isdigit()) else state.config.monthly_request_volume
+        summary = state.store.get_summary(candidate_label=cand, monthly_volume=max(100, vol))
+        summary["primary_label"] = state.config.primary.label
+        summary["primary_model"] = state.config.primary.model
+        summary["proxy_url"] = f"http://{state.config.host}:{state.config.port}/v1"
+        summary["max_daily_spend_usd"] = state.config.max_daily_spend_usd
+        summary["sample_rate"] = state.config.sample_rate
+        summary["redact_pii"] = state.config.redact_pii
+        return web.json_response(summary)
+
+    async def api_captures(request: web.Request) -> web.Response:
+        cand = request.query.get("candidate") or None
+        status_filter = request.query.get("status") or "all"
+        failure_type = request.query.get("failure_type") or None
+        q = request.query.get("q") or None
+        limit = min(200, max(1, int(request.query.get("limit", "50"))))
+        offset = max(0, int(request.query.get("offset", "0")))
+        return web.json_response(
+            state.store.list_captures(
+                candidate_label=cand,
+                status_filter=status_filter,
+                failure_type=failure_type,
+                query=q,
+                limit=limit,
+                offset=offset,
+            )
+        )
+
+    async def api_capture_detail(request: web.Request) -> web.Response:
+        cid = request.match_info["capture_id"]
+        detail = state.store.get_capture_detail(cid)
+        if not detail:
+            return web.json_response({"error": f"Capture '{cid}' not found"}, status=404)
+        return web.json_response(detail)
+
+    async def api_verdict(request: web.Request) -> web.Response:
+        cid = request.match_info["capture_id"]
+        body = await request.json()
+        verdict = body.get("verdict")
+        if verdict == "clear":
+            verdict = None
+        cand = body.get("candidate")
+        note = body.get("note")
+        updated = state.store.set_human_verdict(cid, cand, verdict, note)
+        if not updated:
+            return web.json_response({"error": "Capture or candidate not found"}, status=404)
+        return web.json_response({"ok": True, "capture_id": cid, "verdict": verdict})
+
+    async def api_get_config(_request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "config": state.config.model_dump(mode="json"),
+                "presets": PROVIDER_PRESETS,
+            }
+        )
+
+    async def api_set_config(request: web.Request) -> web.Response:
+        body = await request.json()
+        merged = state.config.model_dump(mode="json")
+        for key in ("primary", "candidates", "sample_rate", "max_daily_spend_usd", "use_cache", "redact_pii", "monthly_request_volume"):
+            if key in body:
+                merged[key] = body[key]
+        new_cfg = ShadowConfig.model_validate(merged)
+        # Preserve in-memory session API keys if passed cleanly (never saved to YAML/SQLite)
+        if isinstance(body.get("primary"), dict) and body["primary"].get("api_key"):
+            new_cfg.primary.api_key = str(body["primary"]["api_key"])
+        if isinstance(body.get("candidates"), list):
+            for idx, raw_c in enumerate(body["candidates"]):
+                if idx < len(new_cfg.candidates) and isinstance(raw_c, dict) and raw_c.get("api_key"):
+                    new_cfg.candidates[idx].api_key = str(raw_c["api_key"])
+
+        state.config = new_cfg
+        if body.get("save_yaml") and state.config_path:
+            save_shadow_config(new_cfg, state.config_path)
+        return web.json_response({"ok": True, "config": new_cfg.model_dump(mode="json")})
+
+    async def api_discover(_request: web.Request) -> web.Response:
+        found = await discover_local_servers()
+        return web.json_response({"servers": found, "presets": PROVIDER_PRESETS})
+
+    async def api_playground(request: web.Request) -> web.Response:
+        body = await request.json()
+        prompt = str(body.get("prompt") or "").strip()
+        system_prompt = str(body.get("system") or "").strip()
+        if not prompt:
+            return web.json_response({"error": "prompt is required"}, status=400)
+
+        messages: List[Dict[str, Any]] = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": prompt})
+        temperature = float(body.get("temperature", 0.0))
+
+        cfg = state.config
+        p_res = await call_candidate_once(
+            target=cfg.primary,
+            messages=messages,
+            store=state.store,
+            temperature=temperature,
+            use_cache=False,
+            max_daily_spend_usd=1e9,  # Primary playground test explicitly triggered by user
+        )
+        if not p_res["ok"]:
+            return web.json_response({"error": f"Primary call failed: {p_res['error']}"}, status=502)
+
+        cid = state.store.insert_capture(
+            session_tag="playground",
+            primary_label=cfg.primary.label,
+            primary_url=normalize_v1_url(cfg.primary.base_url),
+            primary_model=cfg.primary.model,
+            messages=redact_payload(messages) if cfg.redact_pii else messages,
+            temperature=temperature,
+            primary_content=redact_payload(p_res["content"]) if cfg.redact_pii else p_res["content"],
+            primary_tool_calls=p_res["tool_calls"],
+            primary_ttft_ms=p_res["ttft_ms"],
+            primary_e2e_ms=p_res["e2e_ms"],
+            primary_prompt_tokens=p_res["prompt_tokens"],
+            primary_completion_tokens=p_res["completion_tokens"],
+            primary_cost_usd=p_res["cost_usd"],
+            streamed=False,
+        )
+        await mirror_capture_to_candidates(
+            store=state.store,
+            config=cfg,
+            capture_id=cid,
+            messages=messages,
+            primary_content=p_res["content"],
+            primary_tool_calls=p_res["tool_calls"],
+            primary_e2e_ms=p_res["e2e_ms"],
+            temperature=temperature,
+        )
+        return web.json_response({"ok": True, "capture_id": cid, "detail": state.store.get_capture_detail(cid)})
+
+    async def api_upload(request: web.Request) -> web.Response:
+        body = await request.json()
+        filename = str(body.get("filename") or "upload.jsonl")
+        content = str(body.get("content") or "")
+        run_replay = bool(body.get("run_replay", True))
+        rows = parse_uploaded_logs(content, filename=filename)
+        if not rows:
+            return web.json_response({"error": "No valid rows found in uploaded file"}, status=400)
+
+        inserted_ids: List[str] = []
+        for row in rows:
+            cid = state.store.insert_capture(
+                capture_id=row.get("id"),
+                session_tag="upload",
+                primary_label=row["primary_model"],
+                primary_url="uploaded://logs",
+                primary_model=row["primary_model"],
+                messages=redact_payload(row["messages"]) if state.config.redact_pii else row["messages"],
+                tools=row.get("tools"),
+                primary_content=row["expected_content"],
+                primary_tool_calls=row.get("expected_tool_calls"),
+                primary_e2e_ms=500.0,
+                primary_cost_usd=0.002,
+            )
+            inserted_ids.append(cid)
+
+        replay_res = None
+        if run_replay and state.config.candidates:
+            replay_res = await replay_captures(
+                store=state.store,
+                config=state.config,
+                candidate=state.config.candidates[0],
+                limit=len(inserted_ids),
+            )
+        return web.json_response({"ok": True, "imported": len(inserted_ids), "replay": replay_res})
+
+    async def api_replay(request: web.Request) -> web.Response:
+        body = await request.json()
+        only_diverged = bool(body.get("only_diverged", False))
+        limit = body.get("limit")
+        if body.get("candidate_url") and body.get("candidate_model"):
+            cand = EndpointTarget(
+                label=str(body.get("candidate_label") or body["candidate_model"]),
+                base_url=str(body["candidate_url"]),
+                model=str(body["candidate_model"]),
+                api_key=body.get("api_key"),
+            )
+        elif state.config.candidates:
+            cand = state.config.candidates[0]
+        else:
+            return web.json_response({"error": "No candidate configured"}, status=400)
+
+        res = await replay_captures(
+            store=state.store,
+            config=state.config,
+            candidate=cand,
+            only_diverged=only_diverged,
+            source_candidate_label=body.get("source_candidate"),
+            limit=int(limit) if limit else None,
+        )
+        return web.json_response({"ok": True, **res})
+
+    async def api_demo(_request: web.Request) -> web.Response:
+        info = load_demo_dataset(state.store)
+        return web.json_response({"ok": True, **info})
+
+    async def api_clear(request: web.Request) -> web.Response:
+        body = await request.json() if request.can_read_body else {}
+        deleted = state.store.clear_captures(session_tag=body.get("session_tag"))
+        return web.json_response({"ok": True, "deleted": deleted})
+
+    async def api_export_jsonl(request: web.Request) -> web.Response:
+        only_div = request.query.get("only_diverged", "").lower() in {"1", "true", "yes"}
+        data = state.store.export_jsonl(only_diverged=only_div)
+        return web.Response(
+            text=data,
+            content_type="application/x-ndjson",
+            headers={"Content-Disposition": 'attachment; filename="quantserve-golden.jsonl"'},
+        )
+
+    async def api_export_markdown(request: web.Request) -> web.Response:
+        cand = request.query.get("candidate") or None
+        vol = int(request.query.get("monthly_volume", str(state.config.monthly_request_volume)))
+        summary = state.store.get_summary(candidate_label=cand, monthly_volume=vol)
+        md = _render_shadow_markdown(summary, state.config.primary.label)
+        return web.Response(
+            text=md,
+            content_type="text/markdown",
+            headers={"Content-Disposition": 'attachment; filename="quantserve-migration-report.md"'},
+        )
+
+    # =========================================================================
+    # 3. Bundled Zero-Build Local Web UI (/)
+    # =========================================================================
+    async def handle_index(_request: web.Request) -> web.Response:
+        html_file = WEB_DIR / "index.html"
+        return web.Response(text=html_file.read_text(encoding="utf-8"), content_type="text/html")
+
+    async def handle_static(request: web.Request) -> web.Response:
+        name = request.match_info["filename"]
+        if "/" in name or "\\" in name or ".." in name:
+            raise web.HTTPForbidden()
+        target = WEB_DIR / name
+        if not target.is_file():
+            raise web.HTTPNotFound()
+        ctype = "text/css" if name.endswith(".css") else ("application/javascript" if name.endswith(".js") else "text/plain")
+        return web.Response(text=target.read_text(encoding="utf-8"), content_type=ctype)
+
+    app.router.add_get("/", handle_index)
+    app.router.add_get("/static/{filename}", handle_static)
+
+    app.router.add_get("/v1/models", handle_v1_models)
+    app.router.add_post("/v1/chat/completions", handle_v1_chat_completions)
+
+    app.router.add_get("/api/health", api_health)
+    app.router.add_get("/api/summary", api_summary)
+    app.router.add_get("/api/captures", api_captures)
+    app.router.add_get("/api/captures/{capture_id}", api_capture_detail)
+    app.router.add_post("/api/captures/{capture_id}/verdict", api_verdict)
+    app.router.add_get("/api/config", api_get_config)
+    app.router.add_post("/api/config", api_set_config)
+    app.router.add_get("/api/discover", api_discover)
+    app.router.add_post("/api/playground", api_playground)
+    app.router.add_post("/api/upload", api_upload)
+    app.router.add_post("/api/replay", api_replay)
+    app.router.add_post("/api/demo", api_demo)
+    app.router.add_post("/api/clear", api_clear)
+    app.router.add_get("/api/export/jsonl", api_export_jsonl)
+    app.router.add_get("/api/export/markdown", api_export_markdown)
+
+    return app

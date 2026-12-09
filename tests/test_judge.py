@@ -112,11 +112,36 @@ async def test_judge_skips_json_and_tools_judges_text_and_caches(tmp_path: Path)
                 await client.post("/api/judge", json={"candidate": "Qwen2.5-32B AWQ (4-bit)", "limit": 5})
             ).json()
             assert api_res["ok"] is True and api_res["judged"] >= 1
-
-        # CLI `quantserve judge --agent` works cleanly
-        rc = cli_main(["judge", "--db", str(db_path), "--judge-url", url, "--judge-model", "judge-model", "--agent"])
-        assert rc in (0, 1)
     finally:
         store.close()
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_judge_cli_agent_command(tmp_path: Path, capsys):
+    srv, url, _counters = _start_judge_server()
+    db_path = tmp_path / "judge_cli.db"
+    store = CaptureStore(db_path)
+    load_demo_dataset(store)
+    store.close()
+    try:
+        rc = cli_main(
+            [
+                "judge",
+                "--db",
+                str(db_path),
+                "--candidate",
+                "Qwen2.5-32B FP8",
+                "--judge-url",
+                url,
+                "--judge-model",
+                "judge-model",
+                "--agent",
+            ]
+        )
+        out = json.loads(capsys.readouterr().out)
+        assert out["judged"] >= 1
+        assert rc == (0 if out["regressions"] == 0 else 1)
+    finally:
         srv.shutdown()
         srv.server_close()

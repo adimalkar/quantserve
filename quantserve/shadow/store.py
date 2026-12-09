@@ -339,6 +339,107 @@ class CaptureStore:
             self._conn.commit()
             return cur.rowcount
 
+    def list_ambiguous_text_pairs(
+        self,
+        candidate_label: Optional[str] = None,
+        max_similarity: float = 0.85,
+        limit: int = 10,
+    ) -> List[Dict[str, Any]]:
+        """Select plain-text shadow pairs not already failed structurally, judged, or human-reviewed."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT
+                    c.id AS capture_id, c.messages_json, c.primary_content, c.primary_tool_calls_json,
+                    s.candidate_label, s.content AS candidate_content, s.tool_calls_json,
+                    s.failure_type, s.similarity_score, s.diff_details_json, s.human_verdict
+                FROM shadow_results s
+                JOIN captures c ON c.id = s.capture_id
+                WHERE s.failure_type IN ('match', 'text_divergence')
+                  AND s.human_verdict IS NULL
+                  AND s.similarity_score <= ?
+                  AND (? IS NULL OR s.candidate_label = ?)
+                ORDER BY s.similarity_score ASC, c.created_at DESC
+                """,
+                (max_similarity, candidate_label, candidate_label),
+            ).fetchall()
+
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            if r["primary_tool_calls_json"] or r["tool_calls_json"]:
+                continue
+            p_text = (r["primary_content"] or "").strip()
+            c_text = (r["candidate_content"] or "").strip()
+            if not p_text or not c_text:
+                continue
+            # Skip strict JSON objects (already structurally diffed at $0)
+            if p_text[0] in "{[":
+                try:
+                    json.loads(p_text)
+                    continue
+                except json.JSONDecodeError:
+                    pass
+            details = json.loads(r["diff_details_json"] or "{}")
+            if "judge" in details:
+                continue
+            msgs = json.loads(r["messages_json"])
+            user_text = next((str(m.get("content", "")) for m in reversed(msgs) if m.get("role") == "user"), "")
+            out.append(
+                {
+                    "capture_id": r["capture_id"],
+                    "candidate_label": r["candidate_label"],
+                    "prompt_text": user_text,
+                    "primary_content": p_text,
+                    "candidate_content": c_text,
+                    "similarity_score": r["similarity_score"],
+                }
+            )
+            if len(out) >= limit:
+                break
+        return out
+
+    def record_judge_verdict(
+        self,
+        capture_id: str,
+        candidate_label: str,
+        judge_model: str,
+        verdict: str,
+        score: float,
+        reason: str,
+    ) -> bool:
+        """Persist opt-in AI Judge result inside diff_details_json and update diff status if regression."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, diff_status, failure_type, diff_details_json FROM shadow_results WHERE capture_id = ? AND candidate_label = ?",
+                (capture_id, candidate_label),
+            ).fetchone()
+            if not row:
+                return False
+            details = json.loads(row["diff_details_json"] or "{}")
+            details["judge"] = {
+                "model": judge_model,
+                "verdict": verdict,
+                "score": score,
+                "reason": reason,
+            }
+            detail_list = list(details.get("details") or [])
+            detail_list.append(f"AI Judge ({judge_model}): {verdict.upper()} ({score:.2f}) — {reason}")
+            details["details"] = detail_list
+
+            new_status = "diverged" if verdict == "regression" else "match"
+            new_failure = "judge_regression" if verdict == "regression" else "match"
+
+            self._conn.execute(
+                """
+                UPDATE shadow_results
+                SET diff_status = ?, failure_type = ?, similarity_score = ?, diff_details_json = ?
+                WHERE id = ?
+                """,
+                (new_status, new_failure, score, json.dumps(details), row["id"]),
+            )
+            self._conn.commit()
+            return True
+
     # --- Paginated List, Single Detail, and Token-Efficient Digest ---
     def list_captures(
         self,

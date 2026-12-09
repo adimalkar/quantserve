@@ -573,6 +573,24 @@
     }
   });
 
+  $("btn-run-judge").addEventListener("click", async () => {
+    showToast("Running opt-in AI Judge on ambiguous text diffs…");
+    try {
+      const res = await api("/api/judge", {
+        method: "POST",
+        body: JSON.stringify({ candidate: state.candidate || null, limit: 10 }),
+      });
+      if (res.judged === 0 && res.errors === 0) {
+        showToast("No unreviewed ambiguous plain-text diffs to judge.");
+      } else {
+        showToast(`AI Judge: ${res.acceptable} acceptable, ${res.regressions} regression(s) (${res.cache_hits} cached)`);
+      }
+      await refreshAll();
+    } catch (e) {
+      showToast(e.message);
+    }
+  });
+
   $("btn-copy-curl").addEventListener("click", () => {
     if (!state.selectedDetail) return;
     const payload = JSON.stringify({ model: state.selectedDetail.primary.model, messages: state.selectedDetail.request.messages }, null, 2);

@@ -31,6 +31,7 @@ from quantserve.shadow.config import (
     save_shadow_config,
 )
 from quantserve.shadow.demo_data import load_demo_dataset
+from quantserve.shadow.judge import run_judge_on_ambiguous
 from quantserve.shadow.replay import (
     call_candidate_once,
     mirror_capture_to_candidates,
@@ -711,6 +712,26 @@ def create_shadow_app(
         )
         return web.json_response({"ok": True, **res})
 
+    async def api_judge(request: web.Request) -> web.Response:
+        body = await request.json() if request.can_read_body else {}
+        judge_target = None
+        if body.get("judge_url") and body.get("judge_model"):
+            judge_target = EndpointTarget(
+                label=str(body["judge_model"]),
+                base_url=str(body["judge_url"]),
+                model=str(body["judge_model"]),
+                api_key=body.get("api_key"),
+            )
+        res = await run_judge_on_ambiguous(
+            store=state.store,
+            config=state.config,
+            judge_target=judge_target,
+            candidate_label=body.get("candidate") or None,
+            max_similarity=float(body.get("max_similarity", 0.85)),
+            limit=min(50, max(1, int(body.get("limit", 10)))),
+        )
+        return web.json_response({"ok": True, **res})
+
     async def api_demo(_request: web.Request) -> web.Response:
         info = load_demo_dataset(state.store)
         return web.json_response({"ok": True, **info})
@@ -775,6 +796,7 @@ def create_shadow_app(
     app.router.add_post("/api/playground", api_playground)
     app.router.add_post("/api/upload", api_upload)
     app.router.add_post("/api/replay", api_replay)
+    app.router.add_post("/api/judge", api_judge)
     app.router.add_post("/api/demo", api_demo)
     app.router.add_post("/api/clear", api_clear)
     app.router.add_get("/api/export/jsonl", api_export_jsonl)

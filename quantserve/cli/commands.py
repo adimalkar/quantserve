@@ -45,6 +45,7 @@ from quantserve.shadow.config import (
     save_shadow_config,
 )
 from quantserve.shadow.demo_data import load_demo_dataset
+from quantserve.shadow.judge import run_judge_on_ambiguous
 from quantserve.shadow.proxy import create_shadow_app
 from quantserve.shadow.replay import parse_uploaded_logs, replay_captures
 from quantserve.shadow.store import CaptureStore
@@ -338,6 +339,49 @@ def cmd_skill(args: Any) -> int:
         return 0
     console.print(f"[bold green]Installed QuantServe SKILL.md[/bold green] → {dest}")
     return 0
+
+
+def cmd_judge(args: Any) -> int:
+    """Opt-in AI Judge: grades ONLY ambiguous plain-text shadow diffs not already caught deterministically."""
+    cfg = load_shadow_config(getattr(args, "config", None))
+    if getattr(args, "db", None):
+        cfg.db_path = args.db
+    store = CaptureStore(cfg.db_path)
+    try:
+        judge_target = None
+        if getattr(args, "judge_url", None) and getattr(args, "judge_model", None):
+            judge_target = EndpointTarget(
+                label=args.judge_model,
+                base_url=args.judge_url,
+                model=args.judge_model,
+                api_key=getattr(args, "api_key", None),
+            )
+        res = asyncio.run(
+            run_judge_on_ambiguous(
+                store=store,
+                config=cfg,
+                judge_target=judge_target,
+                candidate_label=getattr(args, "candidate", None),
+                max_similarity=float(getattr(args, "max_similarity", 0.85)),
+                limit=int(getattr(args, "limit", 10)),
+            )
+        )
+    finally:
+        store.close()
+
+    if getattr(args, "agent", False):
+        compact = {k: res[k] for k in ("judged", "acceptable", "regressions", "errors", "cache_hits")}
+        print(json.dumps(compact, separators=(",", ":")))
+        return 0 if res["regressions"] == 0 else 1
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=2))
+        return 0 if res["regressions"] == 0 else 1
+
+    console.print(
+        f"[bold]AI Judge complete:[/bold] judged={res['judged']} · acceptable={res['acceptable']} · "
+        f"regressions={res['regressions']} · errors={res['errors']} · cache_hits={res['cache_hits']}"
+    )
+    return 0 if res["regressions"] == 0 else 1
 
 
 # =============================================================================

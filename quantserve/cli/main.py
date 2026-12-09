@@ -14,6 +14,7 @@ from quantserve.cli.commands import (
     cmd_hardware,
     cmd_init,
     cmd_inspect,
+    cmd_judge,
     cmd_mcp,
     cmd_plan,
     cmd_replay,
@@ -110,6 +111,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_sk.add_argument("--target", choices=["claude", "cursor", "gemini", "codex", "global-claude", "global-gemini"], default="claude")
     p_sk.add_argument("--json", action="store_true")
     p_sk.set_defaults(func=cmd_skill)
+
+    # 8. judge (opt-in semantic judge for ambiguous plain-text diffs only)
+    p_jg = sub.add_parser("judge", help="Opt-in AI judge on ambiguous plain-text diffs (never runs by default)")
+    p_jg.add_argument("--candidate", type=str, default=None)
+    p_jg.add_argument("--judge-url", type=str, default=None)
+    p_jg.add_argument("--judge-model", type=str, default=None)
+    p_jg.add_argument("--api-key", type=str, default=None)
+    p_jg.add_argument("--max-similarity", type=float, default=0.85)
+    p_jg.add_argument("--limit", type=int, default=10)
+    p_jg.add_argument("--db", type=str, default=None)
+    p_jg.add_argument("--config", type=str, default=None)
+    p_jg.add_argument("--agent", action="store_true")
+    p_jg.add_argument("--json", action="store_true")
+    p_jg.set_defaults(func=cmd_judge)
 
     # --- v1 Power Tools (kept intact) ---
     p_hw = sub.add_parser("hardware", help="Probe local GPU via nvidia-smi/sysctl or inspect GPU catalog")

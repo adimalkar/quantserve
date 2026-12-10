@@ -11,6 +11,7 @@ for migrating across **cheaper cloud APIs** (OpenAI, Anthropic, DeepSeek, Groq, 
 [![PyPI](https://img.shields.io/pypi/v/quantserve.svg?color=3776AB&logo=pypi&logoColor=white)](https://pypi.org/project/quantserve/)
 [![CI](https://github.com/adimalkar/quantserve/actions/workflows/ci.yml/badge.svg)](https://github.com/adimalkar/quantserve/actions/workflows/ci.yml)
 [![GitHub Marketplace](https://img.shields.io/badge/Marketplace-QuantServe%20Gate-2563EB?logo=githubactions&logoColor=white)](https://github.com/marketplace/actions/quantserve-regression-gate)
+[![quantserve MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/adimalkar/quantserve/badges/score.svg)](https://glama.ai/mcp/servers/adimalkar/quantserve)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-22C55E.svg)](LICENSE)
 [![Zero Infra](https://img.shields.io/badge/infra-SQLite%20only%20%7C%200%20PyTorch-0EA5E9)](#why-quantserve)
@@ -165,6 +166,11 @@ Drop into Claude Desktop, Claude Code, or Cursor MCP config:
   }
 }
 ```
+
+#### Try QuantServe MCP on Glama
+Browse QuantServe's discovered tools, inspect its quality and maintenance score, or test the server online with [MCP Inspector](https://glama.ai/mcp/inspector) on the [QuantServe Glama MCP server listing](https://glama.ai/mcp/servers/adimalkar/quantserve):
+
+[![quantserve MCP server – quality and maintenance score on Glama](https://glama.ai/mcp/servers/adimalkar/quantserve/badges/card.svg)](https://glama.ai/mcp/servers/adimalkar/quantserve)
 
 Agents call `quantserve status --agent` (or MCP tool `quantserve_summary`) and get a **~150-token JSON digest** instead of megabytes of raw logs:
 

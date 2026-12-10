@@ -16,10 +16,14 @@ from quantserve.shadow.store import CaptureStore
 
 @pytest.mark.asyncio
 async def test_mcp_server_is_ultra_thin_and_functional(tmp_path: Path):
-    # Verify anti-bloat guarantee: strictly 3 tools and tiny schema footprint!
+    # Verify anti-bloat & high-quality MCP tool definitions (strictly 3 tools with annotations & outputSchema)
     assert len(MCP_TOOLS) == 3
     schema_chars = len(json.dumps(MCP_TOOLS))
-    assert schema_chars < 1600, f"MCP tool schema too bloated ({schema_chars} chars)"
+    assert schema_chars < 6500, f"MCP tool schema too bloated ({schema_chars} chars)"
+    for tool in MCP_TOOLS:
+        assert "annotations" in tool and "readOnlyHint" in tool["annotations"]
+        assert "outputSchema" in tool
+        assert tool["inputSchema"].get("additionalProperties") is False
 
     db_path = tmp_path / "mcp.db"
     store = CaptureStore(db_path)

@@ -11,42 +11,158 @@ from quantserve.shadow.config import EndpointTarget, ShadowConfig, load_shadow_c
 from quantserve.shadow.replay import replay_captures
 from quantserve.shadow.store import CaptureStore
 
-# Intentionally tiny tool schema (<350 tokens total) to avoid MCP context bloat!
+_SUMMARY_OUTPUT_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "candidate": {"type": ["string", "null"]},
+        "all_candidates": {"type": "array", "items": {"type": "string"}},
+        "verdict": {"type": "string"},
+        "compared": {"type": "integer"},
+        "parity_pct": {"type": "number"},
+        "est_monthly_savings_usd": {"type": "number"},
+        "savings_pct": {"type": "number"},
+        "speedup_x": {"type": ["number", "null"]},
+        "today_spend_usd": {"type": "number"},
+        "failure_clusters": {"type": "array", "items": {"type": "object"}},
+    },
+    "required": ["verdict", "compared", "parity_pct", "est_monthly_savings_usd", "failure_clusters"],
+}
+
+# Intentionally compact 3-tool schema with explicit MCP annotations, routing guidance & outputSchema.
 MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "quantserve_summary",
-        "description": "Return compact (~150-token) shadow migration summary: parity %, monthly $ savings, and failure clusters with sample IDs.",
+        "title": "Get Shadow Migration Summary",
+        "description": (
+            "Read-only summary (~150 tokens) of live local SQLite shadow captures: verdict, parity %, projected monthly "
+            "$ savings, P95 speedup, and grouped failure clusters with sample_ids. Call this FIRST before "
+            "quantserve_inspect or quantserve_replay to discover candidate labels and failing capture IDs. "
+            "Returns compared=0 when the database is empty; makes zero external API calls."
+        ),
+        "annotations": {
+            "title": "Get Shadow Migration Summary",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
-                "candidate": {"type": "string", "description": "Optional candidate label"},
-                "monthly_volume": {"type": "integer", "description": "Monthly request volume for savings projection"},
+                "candidate": {
+                    "type": "string",
+                    "description": "Optional candidate label to summarize (defaults to active/first candidate in SQLite).",
+                },
+                "monthly_volume": {
+                    "type": "integer",
+                    "minimum": 100,
+                    "description": "Monthly request volume used to project USD savings (defaults to quantserve.yaml monthly_request_volume, typically 100000).",
+                },
             },
         },
+        "outputSchema": _SUMMARY_OUTPUT_SCHEMA,
     },
     {
         "name": "quantserve_inspect",
-        "description": "Inspect one captured request ID (~200-token compact Primary vs Candidate diff). Use sample IDs from quantserve_summary.",
+        "title": "Inspect Captured Request Diff",
+        "description": (
+            "Read-only inspection (~200 tokens) of one captured request's prompt, Primary vs. Candidate outputs, "
+            "deterministic JSON/tool-call diff, and cost delta from local SQLite. Call AFTER quantserve_summary using "
+            "a sample_id from failure_clusters; use quantserve_replay (not this tool) to re-run prompts against an "
+            "endpoint. Makes zero external network calls and returns isError=true if capture_id is not found."
+        ),
+        "annotations": {
+            "title": "Inspect Captured Request Diff",
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
-                "capture_id": {"type": "string", "description": "Capture ID (e.g. demo_001 or req_abcd1234)"},
-                "candidate": {"type": "string", "description": "Optional candidate label"},
+                "capture_id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Capture ID to inspect (from quantserve_summary failure_clusters[].sample_ids, e.g. 'demo_001' or 'req_abcd1234').",
+                },
+                "candidate": {
+                    "type": "string",
+                    "description": "Optional candidate label from quantserve_summary.all_candidates (defaults to the first candidate stored for this capture).",
+                },
             },
             "required": ["capture_id"],
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "prompt": {"type": "string"},
+                "primary_model": {"type": "string"},
+                "primary_output": {"type": "string"},
+                "candidate": {"type": ["string", "null"]},
+                "candidate_output": {"type": ["string", "null"]},
+                "failure_type": {"type": "string"},
+                "diff_details": {"type": "array", "items": {"type": "string"}},
+                "json_diff": {"type": "object"},
+                "cost_delta_usd": {"type": "number"},
+                "human_verdict": {"type": ["string", "null"]},
+            },
+            "required": ["id", "prompt", "primary_model", "primary_output", "failure_type"],
         },
     },
     {
         "name": "quantserve_replay",
-        "description": "Replay captured requests against a candidate model using $0 SQLite cache and spend limits. Returns compact delta digest.",
+        "title": "Replay Captured Prompts Against Candidate",
+        "description": (
+            "Re-runs previously captured prompts from local SQLite against a candidate LLM endpoint while reusing "
+            "cached responses at $0 and enforcing max_daily_spend_usd (Primary is NEVER re-billed). Call AFTER "
+            "quantserve_summary and quantserve_inspect to verify prompt or model fixes—do not use for read-only "
+            "inspection. Returns {replayed, cache_hits, summary} with updated parity and failure clusters."
+        ),
+        "annotations": {
+            "title": "Replay Captured Prompts Against Candidate",
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": True,
+        },
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
-                "candidate_url": {"type": "string", "description": "Optional OpenAI-compatible base URL"},
-                "candidate_model": {"type": "string", "description": "Optional candidate model ID"},
-                "only_diverged": {"type": "boolean", "description": "Replay only previously diverged requests (default true)"},
-                "limit": {"type": "integer", "description": "Max requests to replay (default 20)"},
+                "candidate_url": {
+                    "type": "string",
+                    "description": "Optional OpenAI-compatible or Anthropic base URL override (pass together with candidate_model; defaults to first candidate in quantserve.yaml).",
+                },
+                "candidate_model": {
+                    "type": "string",
+                    "description": "Optional candidate model ID override (pass together with candidate_url; defaults to first candidate in quantserve.yaml).",
+                },
+                "only_diverged": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "When true (default), replays only previously diverged requests; set false to replay all captures.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 200,
+                    "default": 20,
+                    "description": "Maximum number of captured requests to replay (1–200, default 20).",
+                },
             },
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "replayed": {"type": "integer", "description": "Captures replayed against candidate"},
+                "cache_hits": {"type": "integer", "description": "Captures served from $0 SHA256 SQLite cache"},
+                "summary": {"type": "object", "description": "Updated compact summary digest matching quantserve_summary output"},
+            },
+            "required": ["replayed", "cache_hits", "summary"],
         },
     },
 ]
@@ -108,11 +224,14 @@ class QuantServeMCPServer:
             return None
 
         if method == "initialize":
+            req_ver = str(params.get("protocolVersion") or "")
+            supported = ("2025-06-18", "2025-03-26", "2024-11-05")
+            proto = req_ver if req_ver in supported else "2025-06-18"
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
                 "result": {
-                    "protocolVersion": "2024-11-05",
+                    "protocolVersion": proto,
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "quantserve", "version": __version__},
                 },
@@ -134,6 +253,7 @@ class QuantServeMCPServer:
                     "id": req_id,
                     "result": {
                         "content": [{"type": "text", "text": json.dumps(payload, separators=(",", ":"))}],
+                        "structuredContent": payload,
                         "isError": False,
                     },
                 }

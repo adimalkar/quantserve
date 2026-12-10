@@ -97,3 +97,19 @@ def test_v2_cli_init_status_inspect_and_parity_gate(tmp_path: Path, capsys):
     assert cli_main(["inspect", "demo_002", "--db", str(db_path), "--candidate", "Qwen2.5-32B AWQ (4-bit)", "--agent"]) == 0
     insp_data = json.loads(capsys.readouterr().out)
     assert insp_data["failure_type"] == "tool_markup_leak"
+
+
+def test_mcp_registry_server_json_and_readme_marker():
+    from quantserve import __version__
+
+    root = Path(__file__).resolve().parent.parent
+    manifest = json.loads((root / "server.json").read_text(encoding="utf-8"))
+    readme = (root / "README.md").read_text(encoding="utf-8")
+
+    assert manifest["name"] == "io.github.adimalkar/quantserve"
+    assert manifest["version"] == __version__
+    assert len(manifest["description"]) <= 100
+    assert f"<!-- mcp-name: {manifest['name']} -->" in readme
+    assert manifest["packages"][0]["registryType"] == "pypi"
+    assert manifest["packages"][0]["identifier"] == "quantserve"
+    assert manifest["packages"][0]["transport"]["type"] == "stdio"

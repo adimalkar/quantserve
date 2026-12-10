@@ -178,7 +178,8 @@
     });
 
     if (!state.selectedId && items.length > 0) {
-      selectCapture(items[0].id);
+      const firstIssue = items.find((it) => it.diff_status === "diverged" || it.diff_status === "error");
+      selectCapture((firstIssue || items[0]).id);
     }
   }
 

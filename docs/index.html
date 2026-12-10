@@ -12,9 +12,13 @@
   <meta property="og:title" content="QuantServe — Cut Your LLM Bill 60–90% Safely" />
   <meta property="og:description" content="Drop-in OpenAI &amp; Anthropic shadow proxy, gradual canary router, local 3-pane diff studio UI, and zero-waste 3-tool MCP server. Zero PyTorch, SQLite only." />
   <meta property="og:url" content="https://adimalkar.github.io/quantserve/" />
-  <meta name="twitter:card" content="summary" />
+  <meta property="og:image" content="https://adimalkar.github.io/quantserve/assets/studio-ui.png" />
+  <meta property="og:image:width" content="1440" />
+  <meta property="og:image:height" content="860" />
+  <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="QuantServe — Open-Source LLM Shadow Proxy &amp; Canary Router" />
   <meta name="twitter:description" content="Mirror real OpenAI &amp; Anthropic traffic with zero added latency, catch JSON &amp; tool-call regressions for $0, and roll out cheaper cloud or local models safely." />
+  <meta name="twitter:image" content="https://adimalkar.github.io/quantserve/assets/studio-ui.png" />
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
@@ -168,6 +172,8 @@
       <a class="btn" href="https://github.com/marketplace/actions/quantserve-regression-gate">GitHub Action</a>
       <a class="btn" href="./llms.txt">llms.txt</a>
     </div>
+
+    <img src="./assets/studio-ui.png" alt="QuantServe Local 3-Pane Web Studio UI showing JSON type mismatch diff, Safe-to-Switch verdict, and monthly savings" style="width:100%;border-radius:12px;border:1px solid var(--border);margin:8px 0 12px;" />
 
     <h2>30-Second Quickstart (No API Keys Needed)</h2>
     <pre><code>uvx quantserve --demo

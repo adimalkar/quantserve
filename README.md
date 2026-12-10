@@ -25,6 +25,10 @@ for migrating across **cheaper cloud APIs** (OpenAI, Anthropic, DeepSeek, Groq, 
 [FAQ](#frequently-asked-questions) •
 [llms.txt](llms.txt)
 
+<br />
+
+<img src="docs/assets/studio-ui.png" alt="QuantServe Local 3-Pane Web Studio UI catching a JSON type mismatch between GPT-4o and Qwen2.5-32B AWQ while showing projected monthly savings and P95 latency delta" width="100%" />
+
 </div>
 
 ---

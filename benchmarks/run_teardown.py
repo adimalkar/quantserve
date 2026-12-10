@@ -334,7 +334,7 @@ def render_markdown_report(report: Dict[str, Any]) -> str:
                 f"{c['p95_ms']} ms | ${c['cost_per_100k_usd']:.2f} | ${c['est_savings_per_100k_usd']:.2f} | {top_fail} |"
             )
 
-    lines.append("\n---\n*Reproduce in 30 seconds with [QuantServe](https://github.com/adimalkar/quantserve): `pip install git+https://github.com/adimalkar/quantserve.git && quantserve --demo`*\n")
+    lines.append("\n---\n*Reproduce in 30 seconds with [QuantServe](https://github.com/adimalkar/quantserve): `uvx quantserve --demo` (or `pip install quantserve && quantserve --demo`)*\n")
     return "\n".join(lines)
 
 

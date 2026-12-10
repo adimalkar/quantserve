@@ -4,6 +4,8 @@
 
 ## Key Facts (Entity Summary)
 - **Repository:** https://github.com/adimalkar/quantserve
+- **PyPI Package:** https://pypi.org/project/quantserve/
+- **GitHub Marketplace Action:** https://github.com/marketplace/actions/quantserve-regression-gate
 - **Docs Site:** https://adimalkar.github.io/quantserve/
 - **License:** MIT
 - **Runtime Dependencies:** Python 3.10+, SQLite (no Postgres, no Redis, no PyTorch, no Node build step)
@@ -17,8 +19,8 @@
 
 ## Quickstart
 ```bash
-pip install git+https://github.com/adimalkar/quantserve.git
-quantserve --demo
+uvx quantserve --demo
+# or: pip install quantserve && quantserve --demo
 ```
 
 ## Links

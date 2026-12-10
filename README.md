@@ -8,7 +8,9 @@
 **Drop-in Shadow Proxy, Gradual Canary Router, Visual Diff Studio & Zero-Waste Agent Tool**
 for migrating across **cheaper cloud APIs** (OpenAI, Anthropic, DeepSeek, Groq, OpenRouter, Together, Fireworks) **or self-hosted models** (Ollama, vLLM, SGLang, llama.cpp).
 
+[![PyPI](https://img.shields.io/pypi/v/quantserve.svg?color=3776AB&logo=pypi&logoColor=white)](https://pypi.org/project/quantserve/)
 [![CI](https://github.com/adimalkar/quantserve/actions/workflows/ci.yml/badge.svg)](https://github.com/adimalkar/quantserve/actions/workflows/ci.yml)
+[![GitHub Marketplace](https://img.shields.io/badge/Marketplace-QuantServe%20Gate-2563EB?logo=githubactions&logoColor=white)](https://github.com/marketplace/actions/quantserve-regression-gate)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-22C55E.svg)](LICENSE)
 [![Zero Infra](https://img.shields.io/badge/infra-SQLite%20only%20%7C%200%20PyTorch-0EA5E9)](#why-quantserve)
@@ -67,9 +69,11 @@ flowchart LR
 Try the full 3-pane Web Studio UI immediately with preloaded real-world GPT-4o vs. Qwen2.5-32B captures:
 
 ```bash
-pip install git+https://github.com/adimalkar/quantserve.git
+# Zero-install 1-command try (with uv):
+uvx quantserve --demo
 
-# Launch Local Web Studio UI + Shadow Proxy on http://127.0.0.1:8080
+# Or install via pip:
+pip install quantserve
 quantserve --demo
 ```
 
@@ -146,7 +150,20 @@ Designed so AI coding agents can debug and iterate on model migrations **without
 quantserve skill install --target claude   # or: cursor | gemini | codex | global-claude | global-gemini
 
 # Or run the ultra-thin 3-tool stdio MCP server (<350-token total tool schema)
-quantserve mcp
+uvx quantserve mcp   # or: quantserve mcp
+```
+
+Drop into Claude Desktop, Claude Code, or Cursor MCP config:
+
+```json
+{
+  "mcpServers": {
+    "quantserve": {
+      "command": "uvx",
+      "args": ["quantserve", "mcp"]
+    }
+  }
+}
 ```
 
 Agents call `quantserve status --agent` (or MCP tool `quantserve_summary`) and get a **~150-token JSON digest** instead of megabytes of raw logs:
@@ -236,7 +253,7 @@ Prevent model upgrades, quantization changes, or serving-flag tweaks from silent
 
 ```yaml
 - name: QuantServe Regression Gate
-  uses: adimalkar/quantserve@main
+  uses: adimalkar/quantserve@v2.0.0
   with:
     baseline: benchmarks/baseline.json
     candidate: benchmarks/candidate.json

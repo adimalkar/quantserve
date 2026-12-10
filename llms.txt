@@ -4,6 +4,8 @@
 
 ## Key Facts (Entity Summary)
 - **Repository:** https://github.com/adimalkar/quantserve
+- **PyPI Package:** https://pypi.org/project/quantserve/
+- **GitHub Marketplace Action:** https://github.com/marketplace/actions/quantserve-regression-gate
 - **License:** MIT
 - **Runtime Dependencies:** Python 3.10+, SQLite (no Postgres, no Redis, no PyTorch, no Node build step)
 - **Supported Protocols:** OpenAI `/v1/chat/completions` (streaming SSE + non-streaming), Native Anthropic `/v1/messages` (bidirectional Claude ↔ OpenAI translation including `system`, `tool_use`, `tool_result`, `input_schema`), JSON-RPC 2.0 stdio MCP (`quantserve mcp`)
@@ -16,8 +18,8 @@
 
 ## Quickstart
 ```bash
-pip install git+https://github.com/adimalkar/quantserve.git
-quantserve --demo
+uvx quantserve --demo
+# or: pip install quantserve && quantserve --demo
 ```
 
 ## Integration Modes

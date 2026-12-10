@@ -17,7 +17,7 @@ quantserve = [
 [project]
 name = "quantserve"
 version = "2.0.0"
-description = "QuantServe: Plug-and-play LLM Shadow Proxy, Replay Diff UI & Agent-Ready Migration Engine"
+description = "Open-source OpenAI & Anthropic LLM shadow proxy, gradual canary router, visual diff studio & thin 3-tool MCP server"
 readme = "README.md"
 license = "MIT"
 authors = [{ name = "Aditya Malkar" }]
@@ -25,13 +25,21 @@ requires-python = ">=3.10"
 keywords = [
     "llm",
     "shadow-testing",
+    "canary-deployment",
     "model-migration",
+    "openai-proxy",
+    "anthropic",
+    "claude",
+    "deepseek",
     "vllm",
     "ollama",
-    "openai-proxy",
+    "sglang",
     "mcp",
+    "ai-agents",
+    "llmops",
+    "llm-evaluation",
+    "cost-optimization",
     "quantization",
-    "eval",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -51,7 +59,8 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/adimalkar/quantserve"
+Homepage = "https://adimalkar.github.io/quantserve/"
+Documentation = "https://github.com/adimalkar/quantserve#readme"
 Repository = "https://github.com/adimalkar/quantserve"
 Issues = "https://github.com/adimalkar/quantserve/issues"
 

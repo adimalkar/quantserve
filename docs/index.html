@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>QuantServe — Open-Source LLM Shadow Proxy, Canary Router &amp; Visual Diff Studio</title>
+  <meta name="description" content="Cut LLM bills 60–90% safely. Drop-in OpenAI &amp; Anthropic shadow proxy, 0–100% canary router with auto-fallback, $0 deterministic JSON/tool-call diff studio UI, 1-line Python SDK, and 3-tool MCP server." />
+  <meta name="keywords" content="LLM shadow testing, OpenAI shadow proxy, Anthropic shadow proxy, LLM canary deployment, migrate GPT-4o to DeepSeek, migrate Claude Sonnet to cheaper model, Ollama, vLLM, SGLang, MCP server, JSON schema diff, tool calling eval" />
+  <link rel="canonical" href="https://adimalkar.github.io/quantserve/" />
+  <link rel="alternate" type="text/markdown" href="https://adimalkar.github.io/quantserve/llms.txt" title="LLMs.txt Summary" />
+  <meta property="og:type" content="website" />
+  <meta property="og:title" content="QuantServe — Cut Your LLM Bill 60–90% Safely" />
+  <meta property="og:description" content="Drop-in OpenAI &amp; Anthropic shadow proxy, gradual canary router, local 3-pane diff studio UI, and zero-waste 3-tool MCP server. Zero PyTorch, SQLite only." />
+  <meta property="og:url" content="https://adimalkar.github.io/quantserve/" />
+  <meta name="twitter:card" content="summary" />
+  <meta name="twitter:title" content="QuantServe — Open-Source LLM Shadow Proxy &amp; Canary Router" />
+  <meta name="twitter:description" content="Mirror real OpenAI &amp; Anthropic traffic with zero added latency, catch JSON &amp; tool-call regressions for $0, and roll out cheaper cloud or local models safely." />
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "QuantServe",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "Linux, macOS, Windows",
+    "softwareVersion": "2.0.0",
+    "license": "https://opensource.org/licenses/MIT",
+    "url": "https://adimalkar.github.io/quantserve/",
+    "codeRepository": "https://github.com/adimalkar/quantserve",
+    "description": "Open-source Python + SQLite LLM shadow proxy, gradual canary router with automatic fallback, local 3-pane visual diff studio, 1-line SDK, and 3-tool MCP server for safely migrating from expensive APIs (GPT-4o, Claude Sonnet) to cheaper cloud APIs (DeepSeek, Groq, GPT-4o-mini, Claude Haiku, OpenRouter) or self-hosted servers (Ollama, vLLM, SGLang, llama.cpp).",
+    "offers": {
+      "@type": "Offer",
+      "price": "0",
+      "priceCurrency": "USD"
+    },
+    "keywords": "LLM shadow proxy, canary deployment, OpenAI, Anthropic, DeepSeek, Ollama, vLLM, SGLang, MCP server, JSON diff, tool calling"
+  }
+  </script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "FAQPage",
+    "mainEntity": [
+      {
+        "@type": "Question",
+        "name": "How do I shadow-test migrating from GPT-4o or Claude Sonnet without adding latency to users?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "Run quantserve locally and point OPENAI_BASE_URL=http://127.0.0.1:8080/v1 (or ANTHROPIC_BASE_URL=http://127.0.0.1:8080) at the proxy. Primary responses stream straight back to your users immediately while candidate models mirror asynchronously in the background and save side-by-side diffs to SQLite."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "Can QuantServe shadow-test Anthropic /v1/messages against OpenAI-compatible or local Ollama/vLLM models?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "Yes. QuantServe natively proxies Anthropic /v1/messages (including SSE streaming and tool calls) and translates system prompts, tool_use, tool_result, and input_schema bidirectionally so you can compare Claude directly against DeepSeek, OpenAI, OpenRouter, Ollama, vLLM, or another Claude model."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "How is QuantServe different from LiteLLM Proxy or Promptfoo?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "QuantServe requires zero external infrastructure (single Python + SQLite install, no Postgres or Redis) and combines live OpenAI and Anthropic shadow mirroring, a 3-pane visual diff and monthly savings UI, $0 deterministic JSON and tool-call checks, gradual 0% to 100% canary routing with automatic fallback, and a thin 3-tool MCP server for coding agents."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "Does QuantServe require PyTorch, Docker, Postgres, or Redis?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "No. Core QuantServe installs in seconds using pure Python and stores captures and response cache in a single local SQLite database (.quantserve/captures.db). An optional Dockerfile is provided for containerized deployments."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "Does QuantServe burn extra tokens on LLM-as-a-judge or coding agent tool schemas?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "No. Deterministic JSON, tool-call, refusal, and latency checks run locally for $0. Semantic grading via quantserve judge is strictly opt-in for ambiguous plain-text diffs, a SHA256 SQLite cache deduplicates candidate calls, max_daily_spend_usd caps paid shadow spend, and quantserve mcp exposes only 3 tools (<350-token schema) returning ~150-token digests."
+        }
+      }
+    ]
+  }
+  </script>
+  <style>
+    :root {
+      --bg: #0b1220;
+      --card: #111a2e;
+      --border: #1f2e4d;
+      --text: #e6edf7;
+      --muted: #93a4c3;
+      --accent: #38bdf8;
+      --green: #22c55e;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }
+    main { max-width: 920px; margin: 0 auto; padding: 48px 20px 80px; }
+    .badge-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 16px; }
+    .pill {
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--accent);
+    }
+    h1 { font-size: 2.4rem; margin: 0 0 12px; letter-spacing: -0.02em; }
+    h2 { margin-top: 44px; font-size: 1.45rem; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+    h3 { font-size: 1.05rem; margin-bottom: 6px; color: #f8fafc; }
+    p, li { color: var(--muted); }
+    strong { color: var(--text); }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .cta-row { display: flex; flex-wrap: wrap; gap: 12px; margin: 24px 0 32px; }
+    .btn {
+      display: inline-block;
+      padding: 10px 18px;
+      border-radius: 8px;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--card);
+      color: var(--text);
+    }
+    .btn.primary { background: #2563eb; border-color: #3b82f6; color: #fff; }
+    pre {
+      background: #070d18;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      overflow-x: auto;
+      font-size: 0.9rem;
+      color: #dbeafe;
+    }
+    code { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; color: #bae6fd; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 16px; margin-top: 16px; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 18px;
+    }
+    .card p { margin: 6px 0 0; font-size: 0.94rem; }
+    footer { margin-top: 56px; padding-top: 20px; border-top: 1px solid var(--border); font-size: 0.88rem; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <main>
+    <div class="badge-row">
+      <span class="pill">Open Source · MIT</span>
+      <span class="pill">OpenAI + Anthropic + MCP</span>
+      <span class="pill">SQLite Only · Zero PyTorch</span>
+    </div>
+    <h1>QuantServe</h1>
+    <p>
+      <strong>QuantServe</strong> is an open-source, lightweight Python + SQLite <strong>LLM shadow proxy, gradual canary router, visual diff studio, and 3-tool MCP server</strong>.
+      Cut LLM API bills by 60–90% by testing cheaper cloud APIs (GPT-4o-mini, Claude Haiku, DeepSeek-V3, Groq, OpenRouter, Together, Fireworks) or self-hosted models (Ollama, vLLM, SGLang, llama.cpp) on real production traffic—without adding user latency or breaking JSON schemas and tool calls.
+    </p>
+    <div class="cta-row">
+      <a class="btn primary" href="https://github.com/adimalkar/quantserve">View on GitHub</a>
+      <a class="btn" href="https://github.com/adimalkar/quantserve#quickstart-30-seconds">30s Quickstart</a>
+      <a class="btn" href="./llms.txt">llms.txt</a>
+    </div>
+
+    <h2>30-Second Quickstart (No API Keys Needed)</h2>
+    <pre><code>pip install git+https://github.com/adimalkar/quantserve.git
+quantserve --demo</code></pre>
+    <p>Point existing apps with zero code changes: <code>OPENAI_BASE_URL=http://127.0.0.1:8080/v1</code> or <code>ANTHROPIC_BASE_URL=http://127.0.0.1:8080</code>.</p>
+
+    <h2>Core Capabilities</h2>
+    <div class="grid">
+      <div class="card">
+        <h3>OpenAI &amp; Native Anthropic Proxy</h3>
+        <p>Streams primary replies immediately while mirroring asynchronously to any cheaper cloud API or local Ollama/vLLM/SGLang server.</p>
+      </div>
+      <div class="card">
+        <h3>$0 Deterministic Diff + Opt-In Judge</h3>
+        <p>Detects broken JSON, dropped keys, type drift, tool-call arg mismatches, and raw <code>&lt;tool_call&gt;</code> leaks locally at $0, with opt-in <code>quantserve judge</code> for ambiguous text.</p>
+      </div>
+      <div class="card">
+        <h3>0% → 100% Canary with Auto-Fallback</h3>
+        <p>Gradually shift live traffic to your candidate model with transparent fallback to Primary if the candidate errors or times out.</p>
+      </div>
+      <div class="card">
+        <h3>Zero-Waste Coding Agent Surface</h3>
+        <p>Includes progressive-disclosure <code>SKILL.md</code>, ~150-token <code>--agent</code> digests, and an ultra-thin 3-tool stdio MCP server (<code>&lt;350</code>-token schema).</p>
+      </div>
+    </div>
+
+    <h2>Frequently Asked Questions</h2>
+    <h3>How do I shadow-test migrating from GPT-4o or Claude Sonnet without adding latency?</h3>
+    <p>Run <code>quantserve</code> locally and set <code>OPENAI_BASE_URL</code> or <code>ANTHROPIC_BASE_URL</code> to <code>http://127.0.0.1:8080</code>. Primary responses stream directly to users while candidate calls execute asynchronously in the background.</p>
+
+    <h3>Can QuantServe compare Anthropic Claude against DeepSeek, OpenAI, or local Ollama?</h3>
+    <p>Yes. QuantServe translates Anthropic <code>/v1/messages</code> (including <code>system</code>, <code>tool_use</code>, <code>tool_result</code>, and <code>input_schema</code>) bidirectionally to OpenAI-compatible and local endpoints.</p>
+
+    <h3>How is QuantServe different from LiteLLM Proxy or Promptfoo?</h3>
+    <p>QuantServe requires zero Postgres or Redis and combines live OpenAI + Anthropic shadow mirroring, a 3-pane local visual diff &amp; monthly savings studio, $0 structural checks, gradual canary rollout with auto-fallback, and a thin 3-tool MCP server in one lightweight Python package.</p>
+
+    <footer>
+      MIT License · <a href="https://github.com/adimalkar/quantserve">github.com/adimalkar/quantserve</a> · <a href="./llms.txt">llms.txt</a> · <a href="./sitemap.xml">sitemap.xml</a>
+    </footer>
+  </main>
+</body>
+</html>

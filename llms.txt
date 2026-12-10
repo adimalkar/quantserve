@@ -1,0 +1,40 @@
+# QuantServe
+
+> QuantServe is an open-source, lightweight Python + SQLite shadow proxy, gradual canary router, visual diff studio, and 3-tool MCP server that helps developers safely migrate LLM apps from expensive frontier APIs (GPT-4o, Claude Sonnet) to cheaper cloud APIs (GPT-4o-mini, Claude Haiku, DeepSeek-V3, Gemini Flash, Groq, OpenRouter, Together, Fireworks) or self-hosted models (Ollama, vLLM, SGLang, llama.cpp) without breaking JSON schemas or tool calls.
+
+## Key Facts (Entity Summary)
+- **Repository:** https://github.com/adimalkar/quantserve
+- **License:** MIT
+- **Runtime Dependencies:** Python 3.10+, SQLite (no Postgres, no Redis, no PyTorch, no Node build step)
+- **Supported Protocols:** OpenAI `/v1/chat/completions` (streaming SSE + non-streaming), Native Anthropic `/v1/messages` (bidirectional Claude ↔ OpenAI translation including `system`, `tool_use`, `tool_result`, `input_schema`), JSON-RPC 2.0 stdio MCP (`quantserve mcp`)
+- **Primary Use Cases:**
+  1. Shadow-testing cheaper LLM APIs (e.g. GPT-4o → DeepSeek-V3 or GPT-4o-mini; Claude Sonnet → Claude Haiku or local Qwen/Ollama) on real production prompts with zero added user latency.
+  2. Catching silent quantization and model-migration regressions locally for $0 (broken JSON, missing keys, JSON type mismatches, tool-call argument drift, raw `<tool_call>` markup leaks, refusal mismatches, and 2x latency spikes).
+  3. Gradual canary rollout (`0% -> 100%`) with automatic zero-downtime fallback to Primary on candidate 5xx or timeout (`X-QuantServe-Route: canary | primary | canary-fallback`).
+  4. Giving AI coding agents (Claude Code, Cursor, Gemini CLI, Codex) token-budgeted visibility into migration parity via ~150-token `--agent` CLI digests, progressive-disclosure `SKILL.md`, and a <350-token 3-tool MCP server (`quantserve_summary`, `quantserve_inspect`, `quantserve_replay`).
+  5. Sizing GPU VRAM (`quantserve plan`) and gating LLM serving changes in CI/CD (`quantserve bench`, `quantserve compare`, `quantserve gate`, GitHub Action `adimalkar/quantserve`).
+
+## Quickstart
+```bash
+pip install git+https://github.com/adimalkar/quantserve.git
+quantserve --demo
+```
+
+## Integration Modes
+- **Drop-In Proxy (0 code changes):** Set `OPENAI_BASE_URL=http://127.0.0.1:8080/v1` or `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`.
+- **1-Line Python SDK:** `client = quantserve.shadow_client(OpenAI(), candidate="https://api.deepseek.com/v1", model="deepseek-chat", api_key=...)`.
+- **Local Web Studio UI:** `quantserve` launches a 3-pane diff studio at `http://127.0.0.1:8080` with Safe-to-Switch verdicts, monthly savings projection, Playground, and JSONL/CSV log upload.
+- **Coding Agents:** `quantserve skill install --target claude` or `quantserve mcp`.
+
+## Cost & Context Guardrails
+- `$0` Primary re-billing: primary responses are recorded once in SQLite; `quantserve replay` tests new candidates without calling the expensive primary again.
+- Content-addressed SHA256 SQLite response cache prevents paying twice for identical candidate prompts.
+- `$0` deterministic structural diff engine runs locally; semantic AI Judge (`quantserve judge`) is strictly opt-in and only evaluates ambiguous plain-text replies.
+- Daily spend circuit-breaker (`max_daily_spend_usd`) auto-pauses paid cloud shadow/judge calls while keeping local Ollama/vLLM mirroring unlimited.
+
+## Documentation & Source Links
+- [README](https://github.com/adimalkar/quantserve/blob/main/README.md): Full overview, quickstart, architecture, comparison table, and FAQ
+- [Agent Skill Instructions](https://github.com/adimalkar/quantserve/blob/main/quantserve/agent/SKILL.md): Progressive-disclosure workflow for coding agents
+- [GitHub Action Definition](https://github.com/adimalkar/quantserve/blob/main/action.yml): Regression gate for GitHub Actions CI/CD
+- [Docker Image](https://github.com/adimalkar/quantserve/blob/main/Dockerfile): Non-root container for running QuantServe anywhere
+- [Docs Site](https://adimalkar.github.io/quantserve/): Static overview and structured FAQ

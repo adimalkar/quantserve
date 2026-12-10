@@ -16,13 +16,18 @@ for migrating across **cheaper cloud APIs** (OpenAI, Anthropic, DeepSeek, Groq, 
 [30s Quickstart](#quickstart-30-seconds) •
 [How It Works](#how-it-works) •
 [Plug In (3 Surfaces)](#plug-into-any-stack) •
-[Canary & AI Judge](#gradual-canary-rollout--opt-in-ai-judge) •
+[Migration Workflows](#common-llm-migration-workflows) •
 [Why QuantServe](#why-quantserve) •
-[Docker & CI Gate](#docker--github-actions-gate)
+[FAQ](#frequently-asked-questions) •
+[llms.txt](llms.txt)
 
 </div>
 
 ---
+
+## What Is QuantServe?
+
+**QuantServe** is an open-source, zero-PyTorch Python + SQLite **LLM shadow proxy, gradual canary router, visual diff studio, and 3-tool MCP server**. It lets developers safely test and migrate production apps from expensive frontier models (**GPT-4o, Claude Sonnet**) to cheaper cloud APIs (**GPT-4o-mini, Claude Haiku, DeepSeek-V3, Gemini Flash, Groq, OpenRouter, Together, Fireworks**) or self-hosted servers (**Ollama, vLLM, SGLang, llama.cpp**) by mirroring real traffic with zero added latency and catching JSON, tool-call, and latency regressions for `$0`.
 
 ## The Problem Every LLM App Hits
 
@@ -169,6 +174,14 @@ Then the agent inspects only the failing IDs (`quantserve inspect demo_001 --age
 
 ---
 
+## Common LLM Migration Workflows
+
+- **Cut OpenAI bills (GPT-4o → GPT-4o-mini, DeepSeek-V3, or Groq Llama 3.3):** Set `OPENAI_BASE_URL=http://127.0.0.1:8080/v1`, select a 1-click preset in **Configure**, and see exact JSON schema parity and projected monthly savings before switching.
+- **Migrate Anthropic Claude apps (Claude Sonnet → Claude Haiku, DeepSeek, or local Qwen/Ollama):** Set `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`. QuantServe speaks native `/v1/messages` to your app while translating `system`, `tool_use`, `tool_result`, and `input_schema` to any OpenAI-compatible, local, or Claude candidate.
+- **Verify quantized self-hosted models (FP16 → FP8, AWQ 4-bit, or GGUF Q4_K_M on vLLM / SGLang / Ollama):** Catch silent tool-calling collapse (`<tool_call>` tag leaks, dropped JSON fields, wrong arg types) on your exact production prompts—then run `quantserve plan` and `quantserve bench` for VRAM sizing and P95 TTFT/TPOT SLO verification.
+
+---
+
 ## Gradual Canary Rollout & Opt-In AI Judge
 
 ### Safe Cutover: `0%` Shadow → `10%` Canary → `100%` Migration
@@ -263,6 +276,27 @@ quantserve status --min-parity 95.0
 - **Localhost-only by default:** Binds strictly to `127.0.0.1` unless explicitly overridden via `--host`.
 - **Zero key persistence:** Never writes API keys or `Authorization` headers to SQLite or `quantserve.yaml`.
 - **1-click PII redaction:** Automatically scrubs emails, phone numbers, SSNs, `sk-` API keys, and Bearer tokens before storing captures when enabled.
+
+---
+
+## Frequently Asked Questions
+
+### How do I shadow-test migrating from GPT-4o or Claude Sonnet without adding latency to users?
+Run `quantserve` locally and point `OPENAI_BASE_URL=http://127.0.0.1:8080/v1` (or `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`) at the proxy. Primary responses stream straight back to your application immediately while candidate models run asynchronously in the background and save side-by-side diffs to SQLite.
+
+### Can QuantServe shadow-test Anthropic `/v1/messages` against OpenAI-compatible or local Ollama/vLLM models?
+Yes. QuantServe natively proxies Anthropic `/v1/messages` (including SSE streaming and tool calls) and translates `system`, `tool_use`, `tool_result`, and `input_schema` bidirectionally so you can compare Claude directly against DeepSeek, OpenAI, OpenRouter, Ollama, vLLM, or another Claude model.
+
+### How is QuantServe different from LiteLLM Proxy or Promptfoo?
+LiteLLM is an API gateway focused on routing across providers (requiring Postgres/Redis for full UI/logging), and Promptfoo focuses on offline YAML test suites. QuantServe requires zero external infrastructure (single Python + SQLite install) and combines live OpenAI + Anthropic shadow mirroring, a 3-pane visual diff & savings UI, `$0` deterministic JSON/tool regression checks, gradual `0% → 100%` canary routing with automatic fallback, and a thin 3-tool MCP server for coding agents.
+
+### Does QuantServe require PyTorch, Docker, Postgres, or Redis?
+No. Core QuantServe installs in seconds using pure Python (`aiohttp`, `httpx`, `pydantic`, `pyyaml`, `rich`) and stores everything in a single local SQLite file (`.quantserve/captures.db`). An optional `Dockerfile` is included if you prefer running it in a container.
+
+### Does QuantServe burn extra tokens on LLM-as-a-judge or coding agent tool schemas?
+No. Structural diffs (JSON validity, missing keys, type mismatches, tool-call names/args, `<tool_call>` leaks, refusals, latency spikes) run locally for `$0`. Semantic grading (`quantserve judge`) is strictly opt-in for ambiguous plain-text diffs, `response_cache` deduplicates candidate calls in SQLite, `max_daily_spend_usd` caps paid shadow spend, and `quantserve mcp` exposes only 3 tools (<350-token schema) returning ~150-token digests.
+
+---
 
 ## Development & Contributing
 

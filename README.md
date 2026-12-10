@@ -17,6 +17,8 @@ for migrating across **cheaper cloud APIs** (OpenAI, Anthropic, DeepSeek, Groq, 
 [![Zero Infra](https://img.shields.io/badge/infra-SQLite%20only%20%7C%200%20PyTorch-0EA5E9)](#why-quantserve)
 [![Protocols](https://img.shields.io/badge/protocols-OpenAI%20%2B%20Anthropic%20%2B%20MCP-8B5CF6)](#plug-into-any-stack)
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-adimalkar-quantserve-792c5ada/badge.svg)](https://www.tensorblock.co/mcp/servers/github-adimalkar-quantserve-792c5ada)
+
 [30s Quickstart](#quickstart-30-seconds) •
 [How It Works](#how-it-works) •
 [Plug In (3 Surfaces)](#plug-into-any-stack) •

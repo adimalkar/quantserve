@@ -108,7 +108,11 @@ def build_parser() -> argparse.ArgumentParser:
     # 7. skill
     p_sk = sub.add_parser("skill", help="Install QuantServe's progressive-disclosure SKILL.md for coding agents")
     p_sk.add_argument("action", choices=["install"], help="Action to perform")
-    p_sk.add_argument("--target", choices=["claude", "cursor", "gemini", "codex", "global-claude", "global-gemini"], default="claude")
+    p_sk.add_argument(
+        "--target",
+        choices=["claude", "cursor", "gemini", "codex", "opencode", "global-claude", "global-gemini", "global-opencode", "hermes"],
+        default="claude",
+    )
     p_sk.add_argument("--json", action="store_true")
     p_sk.set_defaults(func=cmd_skill)
 
@@ -167,6 +171,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--kv-cache", type=str, default=None)
     p_bench.add_argument("--probes", nargs="*", default=None)
     p_bench.add_argument("--probe-tier", choices=["fast", "standard", "full"], default="fast")
+    p_bench.add_argument(
+        "--allow-code-exec",
+        action="store_true",
+        help="Opt in to executing LLM-generated Python inside the sandboxed coding_canary probe",
+    )
     p_bench.add_argument("--dataset", type=str, default=None)
     p_bench.add_argument("--no-gpu-telemetry", action="store_true")
     p_bench.add_argument("--no-prometheus", action="store_true")

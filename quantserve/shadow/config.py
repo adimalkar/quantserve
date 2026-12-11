@@ -88,6 +88,20 @@ def normalize_v1_url(base_url: str) -> str:
     return url
 
 
+def openrouter_extra_headers(base_url: str) -> Dict[str, str]:
+    """Attach recommended OpenRouter app-attribution headers when targeting openrouter.ai."""
+    try:
+        host = (urlparse(base_url).hostname or "").lower()
+    except ValueError:
+        return {}
+    if host == "openrouter.ai" or host.endswith(".openrouter.ai"):
+        return {
+            "HTTP-Referer": "https://github.com/adimalkar/quantserve",
+            "X-Title": "QuantServe",
+        }
+    return {}
+
+
 def estimate_cost_usd(
     model: str,
     base_url: str,
@@ -187,6 +201,12 @@ class ShadowConfig(BaseModel):
     canary_fallback_to_primary: bool = True
     max_daily_spend_usd: float = Field(default=2.0, ge=0.0)
     use_cache: bool = True
+    # Third-party token & usage-quota savers (recommended safe defaults)
+    auto_prompt_cache: bool = True
+    loop_guard_max_identical: int = Field(default=3, ge=0, le=50)
+    primary_cache_ttl_s: int = Field(default=0, ge=0, le=86400)
+    offload_auxiliary: bool = False
+    quota_fallback_to_candidate: bool = False
     redact_pii: bool = False
     monthly_request_volume: int = Field(default=100_000, ge=100)
     db_path: str = ".quantserve/captures.db"

@@ -42,6 +42,13 @@
     return n >= 1000000 ? `${(n / 1000000).toFixed(1)}M req/mo` : `${Math.round(n / 1000)}k req/mo`;
   }
 
+  function fmtTok(n) {
+    const v = Number(n || 0);
+    if (v >= 1000000) return `${(v / 1000000).toFixed(1)}M`;
+    if (v >= 1000) return `${(v / 1000).toFixed(1)}k`;
+    return String(Math.round(v));
+  }
+
   async function api(path, opts = {}) {
     const res = await fetch(path, {
       headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
@@ -60,11 +67,13 @@
     const snippets = {
       env: `OPENAI_BASE_URL=${url}`,
       anthropic: `ANTHROPIC_BASE_URL=${rootOrigin}`,
+      opencode: `// opencode.json\n{\n  "provider": {\n    "quantserve": {\n      "npm": "@ai-sdk/openai-compatible",\n      "options": { "baseURL": "${url}" },\n      "models": { "quantserve": { "id": "quantserve", "name": "QuantServe", "tool_call": true } }\n    }\n  },\n  "mcp": {\n    "quantserve": { "type": "local", "command": ["uvx", "quantserve", "mcp"], "enabled": true }\n  }\n}`,
+      hermes: `# ~/.hermes/config.yaml\nmodel:\n  provider: custom\n  default: quantserve\n  base_url: ${url}\n  api_mode: openai\nmcp_servers:\n  quantserve:\n    command: uvx\n    args: ["quantserve", "mcp"]`,
+      cline: `Provider: OpenAI Compatible\nBase URL: ${url}\nModel ID: quantserve\nAPI Key:  your existing key (passed through, never saved)\nAnthropic Base URL: ${rootOrigin}`,
       python: `from openai import OpenAI\nfrom quantserve import shadow_client\n\nclient = shadow_client(OpenAI(), candidate="http://127.0.0.1:11434/v1", model="qwen2.5:14b")`,
-      nocode: `OpenAI Base URL:    ${url}\nAnthropic Base URL: ${rootOrigin}\nAPI Key:            your existing key (passed through, never saved)`,
     };
     const activeTab = document.querySelector(".snip-tab.active")?.dataset.snip || "env";
-    $("snippet-box").textContent = snippets[activeTab];
+    $("snippet-box").textContent = snippets[activeTab] || snippets.env;
   }
 
   function renderSummary(s) {
@@ -128,6 +137,32 @@
     const canaryPct = Math.round(Number(s.canary_weight || 0) * 100);
     const routeTxt = canaryPct > 0 ? `Canary ${canaryPct}% live` : "Shadow mode";
     $("kpi-spend-sub").textContent = `${routeTxt} · Spend: $${Number(s.today_shadow_spend_usd || 0).toFixed(3)}/$${Number(s.max_daily_spend_usd || 0).toFixed(2)} · Cache: ${s.cache_hits || 0}`;
+
+    const qs = s.quota_saved || {};
+    const savedTok = Number(qs.total_tokens_saved || 0);
+    const savedUsd = Number(qs.total_cost_saved_usd || 0);
+    const loopsBlocked = Number(qs.loops_blocked || 0);
+    const retryHits = Number(qs.primary_cache_hits || 0);
+    const auxOffloads = Number(qs.auxiliary_offloads || 0);
+    const failovers = Number(qs.quota_fallbacks || 0);
+    const bustCount = Number(qs.prefix_bust_warnings || 0);
+
+    const warnEl = $("kpi-prefix-warn");
+    if (warnEl) {
+      warnEl.classList.toggle("hidden", bustCount === 0);
+      warnEl.textContent = `⚠ Prefix Bust (${bustCount})`;
+      warnEl.title = qs.last_prefix_bust_detail || "System prompt prefix changed mid-session, invalidating provider prompt cache.";
+    }
+    const quotaEl = $("kpi-quota-sub");
+    if (quotaEl) {
+      const savedPart = savedUsd > 0 ? `Saved: ${fmtTok(savedTok)} tok (${fmtUsd(savedUsd)})` : `Saved: ${fmtTok(savedTok)} tok`;
+      const parts = [savedPart, `Loops: ${loopsBlocked}`];
+      if (retryHits > 0) parts.push(`RetryCache: ${retryHits}`);
+      if (auxOffloads > 0) parts.push(`Aux: ${auxOffloads}`);
+      if (failovers > 0) parts.push(`429→Cand: ${failovers}`);
+      quotaEl.textContent = parts.join(" · ");
+      quotaEl.classList.toggle("accent-green", savedTok > 0 || loopsBlocked > 0 || failovers > 0);
+    }
 
     // Failure cluster pills
     const cp = $("cluster-pills");
@@ -354,6 +389,11 @@
       $("cfg-fallback").checked = config.canary_fallback_to_primary !== false;
       $("cfg-cache").checked = !!config.use_cache;
       $("cfg-pii").checked = !!config.redact_pii;
+      $("cfg-auto-cache").checked = config.auto_prompt_cache !== false;
+      $("cfg-loop-guard").value = config.loop_guard_max_identical ?? 3;
+      $("cfg-primary-ttl").value = config.primary_cache_ttl_s ?? 0;
+      $("cfg-aux-offload").checked = !!config.offload_auxiliary;
+      $("cfg-quota-fallback").checked = !!config.quota_fallback_to_candidate;
     } catch (e) {
       showToast(e.message);
     }
@@ -492,6 +532,11 @@
           max_daily_spend_usd: Number($("cfg-spend").value),
           use_cache: $("cfg-cache").checked,
           redact_pii: $("cfg-pii").checked,
+          auto_prompt_cache: $("cfg-auto-cache").checked,
+          loop_guard_max_identical: Math.max(0, Number($("cfg-loop-guard").value || 0)),
+          primary_cache_ttl_s: Math.max(0, Number($("cfg-primary-ttl").value || 0)),
+          offload_auxiliary: $("cfg-aux-offload").checked,
+          quota_fallback_to_candidate: $("cfg-quota-fallback").checked,
           save_yaml: true,
         }),
       });

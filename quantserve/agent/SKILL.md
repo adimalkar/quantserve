@@ -12,7 +12,7 @@ Use QuantServe's `--agent` mode for progressive disclosure so you never dump raw
    ```bash
    quantserve status --agent
    ```
-   This returns `verdict`, `parity_pct`, `est_monthly_savings_usd`, and grouped `failure_clusters` with up to 3 `sample_ids` per cluster.
+   This returns `verdict`, `parity_pct`, `est_monthly_savings_usd`, `quota_saved` (`tokens`, `loops`, `cache_hits`, `prefix_bust` cache-invalidation flag), and grouped `failure_clusters` with up to 3 `sample_ids` per cluster.
 
 2. **Drill down into ONE failing request at a time (~200 tokens):**
    ```bash
@@ -33,6 +33,6 @@ Use QuantServe's `--agent` mode for progressive disclosure so you never dump raw
    Exits `0` if parity >= threshold and zero candidate errors, else exits `1`.
 
 ## Useful Setup Commands
-- `quantserve` — Start the local 3-pane Web UI + OpenAI-compatible Shadow Proxy (`http://127.0.0.1:8080/v1`).
+- `quantserve` — Start the local 3-pane Web UI + OpenAI/Anthropic Shadow & Quota-Saver Proxy (`http://127.0.0.1:8080/v1`).
 - `quantserve init --auto` — Auto-discover local Ollama/vLLM/SGLang/llama.cpp servers and write `quantserve.yaml`.
 - `quantserve plan <hf-model> --gpu <preset> --json` — Analytical VRAM/KV sizing before deploying.

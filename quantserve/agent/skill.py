@@ -11,8 +11,11 @@ TARGET_PATHS: Dict[str, Path] = {
     "cursor": Path(".cursor/skills/quantserve/SKILL.md"),
     "gemini": Path(".gemini/skills/quantserve/SKILL.md"),
     "codex": Path(".codex/skills/quantserve/SKILL.md"),
+    "opencode": Path(".opencode/skills/quantserve/SKILL.md"),
     "global-claude": Path.home() / ".claude/skills/quantserve/SKILL.md",
     "global-gemini": Path.home() / ".gemini/skills/quantserve/SKILL.md",
+    "global-opencode": Path.home() / ".config/opencode/skills/quantserve/SKILL.md",
+    "hermes": Path.home() / ".hermes/skills/quantserve/SKILL.md",
 }
 
 

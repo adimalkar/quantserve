@@ -6,7 +6,13 @@ from dataclasses import dataclass
 import re
 import subprocess
 import sys
+import tempfile
 from typing import List, Tuple
+
+try:
+    import resource as _resource
+except ImportError:  # pragma: no cover - Windows
+    _resource = None  # type: ignore[assignment]
 
 from quantserve.bench.client import OpenAICompatClient
 from quantserve.probes.base import BaseProbe
@@ -77,17 +83,45 @@ def extract_python_code(text: str) -> str:
     return text.strip()
 
 
+def _apply_posix_limits(cpu_s: int) -> None:
+    """Apply conservative POSIX rlimits inside the coding-canary child process."""
+    if _resource is None:  # pragma: no cover
+        return
+    for res_name, soft_limit in (
+        ("RLIMIT_CPU", max(2, cpu_s)),
+        ("RLIMIT_FSIZE", 1 * 1024 * 1024),  # 1 MiB max file write
+        ("RLIMIT_NOFILE", 64),
+    ):
+        res_id = getattr(_resource, res_name, None)
+        if res_id is None:
+            continue
+        try:
+            _, hard = _resource.getrlimit(res_id)
+            if hard != _resource.RLIM_INFINITY:
+                soft_limit = min(soft_limit, hard)
+            _resource.setrlimit(res_id, (soft_limit, hard))
+        except (ValueError, OSError):
+            pass
+
+
 def _execute_code_isolated(code: str, harness: str, timeout_s: float = 3.0) -> Tuple[bool, str]:
-    """Run candidate Python code + assertions in an isolated subprocess with a hard timeout."""
+    """Run candidate Python code + assertions in a scrubbed, resource-limited temp subprocess."""
     script = f"{code}\n\n# --- quantserve assertions ---\n{harness}\n"
+    # Scrub inherited host secrets (API keys, tokens, HOME, PATH) from child env
+    safe_env = {"PYTHONIOENCODING": "utf-8", "LANG": "C.UTF-8"}
+    preexec = (lambda: _apply_posix_limits(int(timeout_s) + 1)) if _resource is not None else None
     try:
-        proc = subprocess.run(
-            [sys.executable, "-I", "-c", script],
-            capture_output=True,
-            text=True,
-            timeout=timeout_s,
-            check=False,
-        )
+        with tempfile.TemporaryDirectory(prefix="qs_canary_") as sandbox_dir:
+            proc = subprocess.run(
+                [sys.executable, "-I", "-c", script],
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                cwd=sandbox_dir,
+                env=safe_env,
+                preexec_fn=preexec,
+                check=False,
+            )
     except subprocess.TimeoutExpired:
         return False, f"Execution timed out after {timeout_s}s"
     except OSError as exc:

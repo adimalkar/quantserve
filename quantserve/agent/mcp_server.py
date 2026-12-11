@@ -1,15 +1,88 @@
 """Ultra-thin, zero-bloat stdio MCP server (JSON-RPC 2.0) exposing only 3 compact tools."""
 from __future__ import annotations
 
+import argparse
 import asyncio
+import contextlib
+import ipaddress
 import json
+import os
 import sys
-from typing import Any, Dict, List, Optional, TextIO
+import time
+from typing import Any, Dict, List, Optional, Sequence, TextIO
+from urllib.parse import urlparse
 
 from quantserve import __version__
-from quantserve.shadow.config import EndpointTarget, ShadowConfig, load_shadow_config
+from quantserve.shadow.config import EndpointTarget, ShadowConfig, is_local_url, load_shadow_config
 from quantserve.shadow.replay import replay_captures
 from quantserve.shadow.store import CaptureStore
+
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+MCP_SERVER_INSTRUCTIONS = (
+    "Always call quantserve_summary first (~150 tokens) to inspect migration parity, quota_saved, and "
+    "failure_clusters before calling quantserve_inspect on 1-2 failing sample_ids. Only invoke "
+    "quantserve_replay after fixing prompts or selecting a candidate; primary responses stay cached in "
+    "local SQLite and are never re-billed."
+)
+
+
+class _InvalidParamsError(ValueError):
+    """Raised when JSON-RPC / MCP tool params violate declared inputSchema (maps to -32602)."""
+
+
+def _check_allowed_keys(args: Dict[str, Any], allowed: set[str], tool_name: str) -> None:
+    extra = sorted(set(args.keys()) - allowed)
+    if extra:
+        raise _InvalidParamsError(f"Unknown parameter(s) for {tool_name}: {', '.join(extra)}")
+
+
+def _parse_strict_int(value: Any, name: str, *, minimum: int, maximum: Optional[int] = None) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise _InvalidParamsError(f"Parameter '{name}' must be an integer")
+    if value < minimum:
+        raise _InvalidParamsError(f"Parameter '{name}' must be >= {minimum}")
+    if maximum is not None and value > maximum:
+        raise _InvalidParamsError(f"Parameter '{name}' must be <= {maximum}")
+    return value
+
+
+def _validate_mcp_candidate_url(url: str, config: ShadowConfig) -> None:
+    """Defend quantserve_replay against SSRF (scheme, metadata IPs, unconfigured remote hosts)."""
+    parsed = urlparse(url.strip())
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("candidate_url must be a valid http:// or https:// URL with a hostname.")
+
+    host = parsed.hostname.lower()
+    # Always block cloud metadata / link-local / unspecified addresses
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+            raise ValueError(f"Blocked disallowed IP address '{host}' in candidate_url.")
+    except ValueError as exc:
+        if "Blocked disallowed" in str(exc):
+            raise
+
+    if is_local_url(url):
+        return
+
+    configured_hosts = set()
+    for ep in [config.primary, *config.candidates]:
+        try:
+            eh = (urlparse(ep.base_url).hostname or "").lower()
+            if eh:
+                configured_hosts.add(eh)
+        except ValueError:
+            pass
+    if host in configured_hosts:
+        return
+
+    if os.environ.get("QUANTSERVE_MCP_ALLOW_REMOTE_URLS", "").strip().lower() in {"1", "true", "yes"}:
+        return
+
+    raise ValueError(
+        f"Blocked unconfigured remote candidate_url host '{host}' to prevent SSRF. "
+        "Add the endpoint to quantserve.yaml, target localhost, or set QUANTSERVE_MCP_ALLOW_REMOTE_URLS=1."
+    )
 
 _SUMMARY_OUTPUT_SCHEMA: Dict[str, Any] = {
     "type": "object",
@@ -217,25 +290,71 @@ def format_compact_inspect(detail: Dict[str, Any], candidate_label: Optional[str
 
 
 class QuantServeMCPServer:
-    """Minimal JSON-RPC 2.0 MCP handler decoupled from stdio for direct unit testing."""
+    """Strict JSON-RPC 2.0 MCP handler decoupled from stdio for direct unit testing."""
 
-    def __init__(self, config: Optional[ShadowConfig] = None, store: Optional[CaptureStore] = None):
+    def __init__(
+        self,
+        config: Optional[ShadowConfig] = None,
+        store: Optional[CaptureStore] = None,
+        audit_stream: Optional[TextIO] = None,
+    ):
         self.config = config or load_shadow_config()
         self.store = store or CaptureStore(self.config.db_path)
+        self._audit_stream = audit_stream
 
-    async def handle_request(self, msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        method = msg.get("method")
+    def _audit_log(self, event: Dict[str, Any]) -> None:
+        stream = self._audit_stream if self._audit_stream is not None else sys.stderr
+        try:
+            stream.write(json.dumps(event, separators=(",", ":")) + "\n")
+            stream.flush()
+        except Exception:
+            pass
+
+    async def handle_request(self, msg: Any) -> Optional[Dict[str, Any]]:
+        if not isinstance(msg, dict):
+            return {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid Request: JSON-RPC message must be an object"},
+            }
+
         req_id = msg.get("id")
-        params = msg.get("params") or {}
+        has_id = "id" in msg and req_id is not None
 
-        # Notifications have no id and expect no response
-        if req_id is None and method and method.startswith("notifications/"):
+        if "jsonrpc" in msg and msg.get("jsonrpc") != "2.0":
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id if has_id else None,
+                "error": {"code": -32600, "message": "Invalid Request: jsonrpc version must be '2.0'"},
+            }
+
+        method = msg.get("method")
+        if not isinstance(method, str) or not method:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id if has_id else None,
+                "error": {"code": -32600, "message": "Invalid Request: method must be a non-empty string"},
+            }
+
+        # JSON-RPC 2.0 §4.1: notifications (no id / id is null) MUST NOT receive a response
+        if not has_id:
             return None
+
+        raw_params = msg.get("params")
+        if raw_params is None:
+            params: Dict[str, Any] = {}
+        elif isinstance(raw_params, dict):
+            params = raw_params
+        else:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid params: params must be an object"},
+            }
 
         if method == "initialize":
             req_ver = str(params.get("protocolVersion") or "")
-            supported = ("2025-06-18", "2025-03-26", "2024-11-05")
-            proto = req_ver if req_ver in supported else "2025-06-18"
+            proto = req_ver if req_ver in SUPPORTED_PROTOCOL_VERSIONS else SUPPORTED_PROTOCOL_VERSIONS[0]
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -243,6 +362,7 @@ class QuantServeMCPServer:
                     "protocolVersion": proto,
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "quantserve", "version": __version__},
+                    "instructions": MCP_SERVER_INSTRUCTIONS,
                 },
             }
 
@@ -254,9 +374,35 @@ class QuantServeMCPServer:
 
         if method == "tools/call":
             tool_name = params.get("name")
-            args = params.get("arguments") or {}
+            if not isinstance(tool_name, str) or not tool_name:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": "Invalid params: tool 'name' must be a non-empty string"},
+                }
+            raw_args = params.get("arguments")
+            if raw_args is None:
+                args: Dict[str, Any] = {}
+            elif isinstance(raw_args, dict):
+                args = raw_args
+            else:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": "Invalid params: 'arguments' must be an object"},
+                }
+
+            t0 = time.perf_counter()
             try:
-                payload = await self._call_tool(str(tool_name), args)
+                payload = await self._call_tool(tool_name, args)
+                self._audit_log(
+                    {
+                        "event": "mcp_tool_call",
+                        "tool": tool_name,
+                        "ok": True,
+                        "ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    }
+                )
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -266,7 +412,31 @@ class QuantServeMCPServer:
                         "isError": False,
                     },
                 }
+            except _InvalidParamsError as exc:
+                self._audit_log(
+                    {
+                        "event": "mcp_tool_call",
+                        "tool": tool_name,
+                        "ok": False,
+                        "code": -32602,
+                        "ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    }
+                )
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": str(exc)},
+                }
             except Exception as exc:
+                self._audit_log(
+                    {
+                        "event": "mcp_tool_call",
+                        "tool": tool_name,
+                        "ok": False,
+                        "error_type": type(exc).__name__,
+                        "ms": round((time.perf_counter() - t0) * 1000.0, 2),
+                    }
+                )
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
@@ -284,27 +454,57 @@ class QuantServeMCPServer:
 
     async def _call_tool(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
         if name == "quantserve_summary":
-            vol = int(args.get("monthly_volume") or self.config.monthly_request_volume)
-            raw = self.store.get_summary(candidate_label=args.get("candidate"), monthly_volume=vol)
+            _check_allowed_keys(args, {"candidate", "monthly_volume"}, name)
+            cand_label = args.get("candidate")
+            if cand_label is not None and not isinstance(cand_label, str):
+                raise _InvalidParamsError("Parameter 'candidate' must be a string")
+            if "monthly_volume" in args and args["monthly_volume"] is not None:
+                vol = _parse_strict_int(args["monthly_volume"], "monthly_volume", minimum=100)
+            else:
+                vol = self.config.monthly_request_volume
+            raw = self.store.get_summary(candidate_label=cand_label, monthly_volume=vol)
             return format_compact_summary(raw)
 
         if name == "quantserve_inspect":
-            cid = str(args.get("capture_id") or "").strip()
-            if not cid:
-                raise ValueError("capture_id is required")
+            _check_allowed_keys(args, {"capture_id", "candidate"}, name)
+            raw_cid = args.get("capture_id")
+            if not isinstance(raw_cid, str) or not raw_cid.strip():
+                raise _InvalidParamsError("capture_id must be a non-empty string")
+            cid = raw_cid.strip()
+            cand_label = args.get("candidate")
+            if cand_label is not None and not isinstance(cand_label, str):
+                raise _InvalidParamsError("Parameter 'candidate' must be a string")
             detail = self.store.get_capture_detail(cid)
             if not detail:
                 raise ValueError(f"Capture '{cid}' not found")
-            return format_compact_inspect(detail, candidate_label=args.get("candidate"))
+            return format_compact_inspect(detail, candidate_label=cand_label)
 
         if name == "quantserve_replay":
-            only_div = bool(args.get("only_diverged", True))
-            limit = int(args.get("limit") or 20)
-            if args.get("candidate_url") and args.get("candidate_model"):
+            _check_allowed_keys(args, {"candidate_url", "candidate_model", "only_diverged", "limit"}, name)
+            only_div_raw = args.get("only_diverged", True)
+            if not isinstance(only_div_raw, bool):
+                raise _InvalidParamsError("Parameter 'only_diverged' must be a boolean")
+            only_div = only_div_raw
+
+            if "limit" in args and args["limit"] is not None:
+                limit = _parse_strict_int(args["limit"], "limit", minimum=1, maximum=200)
+            else:
+                limit = 20
+
+            c_url = args.get("candidate_url")
+            c_model = args.get("candidate_model")
+            if (c_url is not None) != (c_model is not None):
+                raise _InvalidParamsError("Pass both 'candidate_url' and 'candidate_model' together, or omit both.")
+            if c_url is not None and c_model is not None:
+                if not isinstance(c_url, str) or not c_url.strip():
+                    raise _InvalidParamsError("Parameter 'candidate_url' must be a non-empty string")
+                if not isinstance(c_model, str) or not c_model.strip():
+                    raise _InvalidParamsError("Parameter 'candidate_model' must be a non-empty string")
+                _validate_mcp_candidate_url(c_url, self.config)
                 cand = EndpointTarget(
-                    label=str(args["candidate_model"]),
-                    base_url=str(args["candidate_url"]),
-                    model=str(args["candidate_model"]),
+                    label=c_model.strip(),
+                    base_url=c_url.strip(),
+                    model=c_model.strip(),
                 )
             elif self.config.candidates:
                 cand = self.config.candidates[0]
@@ -323,16 +523,17 @@ class QuantServeMCPServer:
                 "summary": format_compact_summary(res["summary"]),
             }
 
-        raise ValueError(f"Unknown tool: {name}")
+        raise _InvalidParamsError(f"Unknown tool: {name}")
 
 
 def run_stdio_mcp_server(
     config: Optional[ShadowConfig] = None,
     stdin: TextIO = sys.stdin,
     stdout: TextIO = sys.stdout,
+    stderr: TextIO = sys.stderr,
 ) -> int:
-    """Serve JSON-RPC 2.0 MCP messages over line-delimited stdio."""
-    server = QuantServeMCPServer(config=config)
+    """Serve strict JSON-RPC 2.0 MCP messages over line-delimited stdio (stdout strictly isolated)."""
+    server = QuantServeMCPServer(config=config, audit_stream=stderr)
     loop = asyncio.new_event_loop()
     try:
         for line in stdin:
@@ -342,8 +543,17 @@ def run_stdio_mcp_server(
             try:
                 msg = json.loads(stripped)
             except json.JSONDecodeError:
+                err_resp = {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": "Parse error: invalid JSON"},
+                }
+                stdout.write(json.dumps(err_resp, separators=(",", ":")) + "\n")
+                stdout.flush()
                 continue
-            resp = loop.run_until_complete(server.handle_request(msg))
+            # Isolate stdout during handler execution so accidental prints never corrupt JSON-RPC framing
+            with contextlib.redirect_stdout(stderr):
+                resp = loop.run_until_complete(server.handle_request(msg))
             if resp is not None:
                 stdout.write(json.dumps(resp, separators=(",", ":")) + "\n")
                 stdout.flush()
@@ -351,3 +561,15 @@ def run_stdio_mcp_server(
         loop.close()
         server.store.close()
     return 0
+
+
+def mcp_cli_main(argv: Optional[Sequence[str]] = None) -> int:
+    """Standalone CLI entrypoint for `quantserve-mcp` supporting `--db` and `--config`."""
+    parser = argparse.ArgumentParser(prog="quantserve-mcp", description="Run QuantServe's ultra-thin 3-tool stdio MCP server.")
+    parser.add_argument("--db", type=str, default=None, help="Path to SQLite capture database")
+    parser.add_argument("--config", type=str, default=None, help="Path to quantserve.yaml")
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    cfg = load_shadow_config(args.config)
+    if args.db:
+        cfg.db_path = args.db
+    return run_stdio_mcp_server(config=cfg)

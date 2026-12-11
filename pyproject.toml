@@ -70,7 +70,7 @@ Issues = "https://github.com/adimalkar/quantserve/issues"
 
 [project.scripts]
 quantserve = "quantserve.cli.main:main"
-quantserve-mcp = "quantserve.agent.mcp_server:run_stdio_mcp_server"
+quantserve-mcp = "quantserve.agent.mcp_server:mcp_cli_main"
 
 [project.optional-dependencies]
 dev = [

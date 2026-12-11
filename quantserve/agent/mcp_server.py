@@ -23,6 +23,7 @@ _SUMMARY_OUTPUT_SCHEMA: Dict[str, Any] = {
         "savings_pct": {"type": "number"},
         "speedup_x": {"type": ["number", "null"]},
         "today_spend_usd": {"type": "number"},
+        "quota_saved": {"type": "object"},
         "failure_clusters": {"type": "array", "items": {"type": "object"}},
     },
     "required": ["verdict", "compared", "parity_pct", "est_monthly_savings_usd", "failure_clusters"],
@@ -170,6 +171,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
 
 def format_compact_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
     """Strip UI-only fields to produce an ultra-compact ~150-token digest for coding agents."""
+    qs = summary.get("quota_saved") or {}
     return {
         "candidate": summary.get("active_candidate"),
         "all_candidates": summary.get("candidate_labels", []),
@@ -179,7 +181,14 @@ def format_compact_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
         "est_monthly_savings_usd": summary.get("est_monthly_savings_usd", 0.0),
         "savings_pct": summary.get("savings_pct", 0.0),
         "speedup_x": summary.get("speedup_x"),
-        "today_spend_usd": summary.get("today_spend_usd", 0.0),
+        "today_spend_usd": summary.get("today_shadow_spend_usd", summary.get("today_spend_usd", 0.0)),
+        "quota_saved": {
+            "tokens": int(qs.get("total_tokens_saved", 0)),
+            "cost_usd": round(float(qs.get("total_cost_saved_usd", 0.0)), 4),
+            "loops": int(qs.get("loops_blocked", 0)),
+            "cache_hits": int(qs.get("primary_cache_hits", 0)) + int(qs.get("prompt_cache_read_events", 0)),
+            "prefix_bust": bool(qs.get("prefix_bust_warnings", 0)),
+        },
         "failure_clusters": summary.get("failure_clusters", [])[:6],
     }
 

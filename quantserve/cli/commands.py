@@ -89,6 +89,12 @@ def cmd_ui(args: Any) -> int:
         info.add_row("Candidate", f"{cfg.candidates[0].label} → {cfg.candidates[0].model}")
     info.add_row("SQLite Store", str(Path(cfg.db_path).resolve()))
     info.add_row("Spend Guard", f"${cfg.max_daily_spend_usd:.2f}/day · sample={int(cfg.sample_rate * 100)}% · cache={'on' if cfg.use_cache else 'off'}")
+    info.add_row(
+        "Quota Savers",
+        f"auto_cache={'on' if cfg.auto_prompt_cache else 'off'} · loop_guard={cfg.loop_guard_max_identical} · "
+        f"retry_ttl={cfg.primary_cache_ttl_s}s · aux_offload={'on' if cfg.offload_auxiliary else 'off'} · "
+        f"429_failover={'on' if cfg.quota_fallback_to_candidate else 'off'}",
+    )
     console.print(Panel(info, title="QuantServe Studio & Shadow Proxy", border_style="cyan"))
 
     if not getattr(args, "no_open", False):
@@ -200,6 +206,24 @@ def cmd_status(args: Any) -> int:
     if summary.get("speedup_x"):
         table.add_row("P95 Latency", f"{summary['primary_p95_ms']} ms → {summary['candidate_p95_ms']} ms ({summary['speedup_x']}x)")
     table.add_row("Today Shadow Spend", f"${summary['today_shadow_spend_usd']:.4f}")
+    qs = summary.get("quota_saved") or {}
+    if (
+        qs.get("total_tokens_saved")
+        or qs.get("loops_blocked")
+        or qs.get("quota_fallbacks")
+        or qs.get("prefix_bust_warnings")
+    ):
+        parts = [
+            f"{int(qs.get('total_tokens_saved', 0)):,} tok (${float(qs.get('total_cost_saved_usd', 0.0)):.4f})",
+            f"loops={qs.get('loops_blocked', 0)}",
+            f"retry_cache={qs.get('primary_cache_hits', 0)}",
+            f"aux_offload={qs.get('auxiliary_offloads', 0)}",
+            f"429_failover={qs.get('quota_fallbacks', 0)}",
+        ]
+        table.add_row("Quota & Token Savers", " · ".join(parts))
+        if qs.get("prefix_bust_warnings"):
+            detail = qs.get("last_prefix_bust_detail") or "System prefix changed mid-session."
+            table.add_row("Prefix Cache Warning", f"[bold yellow]{qs['prefix_bust_warnings']}x — {detail}[/bold yellow]")
     console.print(Panel(table, border_style="green" if summary["verdict"] == "READY_TO_SWITCH" else "yellow"))
 
     if summary["failure_clusters"]:

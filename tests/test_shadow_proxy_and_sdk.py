@@ -111,12 +111,56 @@ async def test_shadow_proxy_streaming_and_non_streaming_and_web_api(tmp_path: Pa
         app = create_shadow_app(config=cfg, store=store, config_path=tmp_path / "quantserve.yaml")
 
         async with TestClient(TestServer(app)) as client:
-            # 1. Verify Web UI assets serve cleanly
+            # 1. Verify Web UI assets serve cleanly (including Token & Quota Saver controls & harness snippets)
             r_idx = await client.get("/")
             assert r_idx.status == 200
-            assert "QuantServe" in await r_idx.text()
+            idx_html = await r_idx.text()
+            assert "QuantServe" in idx_html
+            for marker in (
+                "cfg-auto-cache",
+                "cfg-loop-guard",
+                "cfg-primary-ttl",
+                "cfg-aux-offload",
+                "cfg-quota-fallback",
+                'data-snip="opencode"',
+                'data-snip="hermes"',
+                'data-snip="cline"',
+                "kpi-prefix-warn",
+            ):
+                assert marker in idx_html
             assert (await client.get("/static/app.js")).status == 200
             assert (await client.get("/static/styles.css")).status == 200
+
+            # 1b. Round-trip Token & Quota Saver config via /api/config
+            cfg_save = await client.post(
+                "/api/config",
+                json={
+                    "auto_prompt_cache": False,
+                    "loop_guard_max_identical": 5,
+                    "primary_cache_ttl_s": 90,
+                    "offload_auxiliary": True,
+                    "quota_fallback_to_candidate": True,
+                    "save_yaml": True,
+                },
+            )
+            assert cfg_save.status == 200
+            cfg_got = (await (await client.get("/api/config")).json())["config"]
+            assert cfg_got["auto_prompt_cache"] is False
+            assert cfg_got["loop_guard_max_identical"] == 5
+            assert cfg_got["primary_cache_ttl_s"] == 90
+            assert cfg_got["offload_auxiliary"] is True
+            assert cfg_got["quota_fallback_to_candidate"] is True
+            # Restore test defaults before proxy traffic tests
+            await client.post(
+                "/api/config",
+                json={
+                    "auto_prompt_cache": True,
+                    "loop_guard_max_identical": 3,
+                    "primary_cache_ttl_s": 0,
+                    "offload_auxiliary": False,
+                    "quota_fallback_to_candidate": False,
+                },
+            )
 
             # 2. Non-streaming pass-through through /v1/chat/completions
             r_non = await client.post(

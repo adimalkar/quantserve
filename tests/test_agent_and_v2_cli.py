@@ -53,6 +53,31 @@ async def test_mcp_server_is_ultra_thin_and_functional(tmp_path: Path):
         sum_data = json.loads(sum_text)
         assert sum_data["compared"] == 16
         assert len(sum_data["failure_clusters"]) >= 2
+        assert sum_data["quota_saved"] == {
+            "tokens": 0,
+            "cost_usd": 0.0,
+            "loops": 0,
+            "cache_hits": 0,
+            "prefix_bust": False,
+        }
+
+        # Verify savings events surface compactly in MCP summary while staying < 900 chars
+        store.record_savings_event("loop_blocked", tokens_saved=4200, cost_saved_usd=0.0126, model="claude-sonnet-4")
+        store.record_savings_event("prefix_bust_warning", model="claude-sonnet-4", detail="System prefix mutated")
+        sum_resp2 = await server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "tools/call",
+                "params": {"name": "quantserve_summary", "arguments": {"candidate": "Qwen2.5-32B AWQ (4-bit)"}},
+            }
+        )
+        sum_text2 = sum_resp2["result"]["content"][0]["text"]
+        assert len(sum_text2) < 900
+        qs_mcp = json.loads(sum_text2)["quota_saved"]
+        assert qs_mcp["tokens"] == 4200
+        assert qs_mcp["loops"] == 1
+        assert qs_mcp["prefix_bust"] is True
 
         insp_resp = await server.handle_request(
             {
@@ -111,6 +136,21 @@ def test_v2_cli_init_status_inspect_and_parity_gate(tmp_path: Path, capsys):
     assert len(agent_raw) < 900
     agent_data = json.loads(agent_raw)
     assert agent_data["compared"] == 16
+    assert "quota_saved" in agent_data
+    assert agent_data["quota_saved"]["loops"] == 0
+
+    # Record savings + prefix bust and verify human Rich output displays them
+    s_tmp = CaptureStore(db_path)
+    try:
+        s_tmp.record_savings_event("loop_blocked", tokens_saved=1800, cost_saved_usd=0.0054, model="gpt-4o")
+        s_tmp.record_savings_event("prefix_bust_warning", model="gpt-4o", detail="Timestamp changed in system prompt")
+    finally:
+        s_tmp.close()
+    assert cli_main(["status", "--db", str(db_path), "--candidate", "Qwen2.5-32B AWQ (4-bit)"]) == 0
+    human_out = capsys.readouterr().out
+    assert "Quota & Token Savers" in human_out
+    assert "1,800 tok" in human_out
+    assert "Prefix Cache Warning" in human_out
 
     # 3. status --min-parity 99 exits 1 (CI gate)
     assert cli_main(["status", "--db", str(db_path), "--candidate", "Qwen2.5-32B AWQ (4-bit)", "--min-parity", "99", "--agent"]) == 1

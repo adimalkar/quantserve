@@ -79,11 +79,15 @@
       </div>
 
       <div class="kpi-card">
-        <div class="kpi-label">Structural &amp; Spend Guard</div>
+        <div class="kpi-label-row">
+          <span class="kpi-label">Structural &amp; Quota Guard</span>
+          <span id="kpi-prefix-warn" class="prefix-warn-pill hidden" title="">⚠ Prefix Bust</span>
+        </div>
         <div class="kpi-row">
           <span id="kpi-structural" class="kpi-value-sm">JSON OK · Tools OK</span>
         </div>
         <div id="kpi-spend-sub" class="kpi-sub">Today spend: $0.00 / $2.00 · Cache: 0</div>
+        <div id="kpi-quota-sub" class="kpi-sub kpi-quota-line">Saved: 0 tok · Loops: 0</div>
       </div>
     </section>
 
@@ -125,8 +129,10 @@
           <div class="snippet-tabs">
             <button class="snip-tab active" data-snip="env">OpenAI</button>
             <button class="snip-tab" data-snip="anthropic">Anthropic</button>
+            <button class="snip-tab" data-snip="opencode">OpenCode</button>
+            <button class="snip-tab" data-snip="hermes">Hermes</button>
+            <button class="snip-tab" data-snip="cline">Cline / Roo</button>
             <button class="snip-tab" data-snip="python">Python SDK</button>
-            <button class="snip-tab" data-snip="nocode">Cursor / n8n</button>
           </div>
           <pre id="snippet-box" class="code-box">OPENAI_BASE_URL=http://127.0.0.1:8080/v1</pre>
           <div class="waiting-row">
@@ -286,6 +292,17 @@
           <label class="checkbox-row"><input id="cfg-cache" type="checkbox" /> SQLite Response Cache ($0 repeats)</label>
           <label class="checkbox-row"><input id="cfg-pii" type="checkbox" /> Redact PII before saving</label>
         </div>
+
+        <fieldset class="saver-fieldset">
+          <legend>Token &amp; Quota Savers (OpenCode / Hermes / Cline / Cloud)</legend>
+          <div class="guard-grid">
+            <label>Loop Guard (identical turns, 0=off) <input id="cfg-loop-guard" type="number" step="1" min="0" max="50" /></label>
+            <label>Primary Retry Cache TTL (s, 0=off) <input id="cfg-primary-ttl" type="number" step="15" min="0" max="86400" /></label>
+            <label class="checkbox-row"><input id="cfg-auto-cache" type="checkbox" /> Auto prompt-cache breakpoints (Anthropic/OpenRouter)</label>
+            <label class="checkbox-row"><input id="cfg-aux-offload" type="checkbox" /> Offload zero-tool title/summary calls to Candidate</label>
+            <label class="checkbox-row"><input id="cfg-quota-fallback" type="checkbox" /> Auto-failover Primary 429/529 → Candidate</label>
+          </div>
+        </fieldset>
       </div>
       <div class="modal-foot">
         <button class="btn btn-ghost" data-close="modal-config">Cancel</button>

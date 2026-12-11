@@ -1,6 +1,6 @@
 # QuantServe
 
-> QuantServe is an open-source, lightweight Python + SQLite shadow proxy, gradual canary router, visual diff studio, and 3-tool MCP server that helps developers safely migrate LLM apps from expensive frontier APIs (GPT-4o, Claude Sonnet) to cheaper cloud APIs (GPT-4o-mini, Claude Haiku, DeepSeek-V3, Gemini Flash, Groq, OpenRouter, Together, Fireworks) or self-hosted models (Ollama, vLLM, SGLang, llama.cpp) without breaking JSON schemas or tool calls.
+> QuantServe is an open-source, lightweight Python + SQLite shadow proxy, third-party token & quota saver for multi-model coding harnesses (OpenCode, Hermes Agent, Cline, Roo Code, Claude Code, Cursor), gradual canary router, visual diff studio, and 3-tool MCP server that helps developers safely migrate LLM apps from expensive frontier APIs (GPT-4o, Claude Sonnet) to cheaper cloud APIs (GPT-4o-mini, Claude Haiku, DeepSeek-V3, Gemini Flash, Groq, OpenRouter, Together, Fireworks) or self-hosted models (Ollama, vLLM, SGLang, llama.cpp) without breaking JSON schemas or tool calls.
 
 ## Key Facts (Entity Summary)
 - **Repository:** https://github.com/adimalkar/quantserve
@@ -14,8 +14,9 @@
   1. Shadow-testing cheaper LLM APIs (GPT-4o → DeepSeek-V3 or GPT-4o-mini; Claude Sonnet → Claude Haiku or local Qwen/Ollama) on real production traffic with zero added user latency.
   2. Catching silent quantization and model-migration regressions locally for $0 (broken JSON, missing keys, JSON type mismatches, tool-call argument drift, raw `<tool_call>` markup leaks, refusal mismatches, and 2x latency spikes).
   3. Gradual canary rollout (`0% -> 100%`) with automatic zero-downtime fallback to Primary on candidate 5xx or timeout (`X-QuantServe-Route: canary | primary | canary-fallback`).
-  4. Giving AI coding agents (Claude Code, Cursor, Gemini CLI, Codex) token-budgeted visibility into migration parity via ~150-token `--agent` CLI digests, progressive-disclosure `SKILL.md`, and a <350-token 3-tool MCP server (`quantserve_summary`, `quantserve_inspect`, `quantserve_replay`).
-  5. Sizing GPU VRAM (`quantserve plan`) and gating LLM serving changes in CI/CD (`quantserve bench`, `quantserve compare`, `quantserve gate`, GitHub Action `adimalkar/quantserve`).
+  4. Protecting third-party API token & rate limits inside multi-model coding harnesses (OpenCode, Hermes Agent, Cline, Roo Code, Claude Code) via auto prompt-cache `cache_control` breakpoints, a Prefix Cache-Bust Detector, Runaway Loop Guard, opt-in Primary TTL Retry Cache, Auxiliary Utility Offload, and Primary `429`/`529` Quota Failover.
+  5. Giving AI coding agents (OpenCode, Hermes Agent, Claude Code, Cursor, Gemini CLI, Codex) token-budgeted visibility into migration parity & quota savings via ~150-token `--agent` CLI digests, progressive-disclosure `SKILL.md`, and a <350-token 3-tool MCP server (`quantserve_summary`, `quantserve_inspect`, `quantserve_replay`).
+  6. Sizing GPU VRAM (`quantserve plan`) and gating LLM serving changes in CI/CD (`quantserve bench`, `quantserve compare`, `quantserve gate`, GitHub Action `adimalkar/quantserve`).
 
 ## Quickstart
 ```bash

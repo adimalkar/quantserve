@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="google-site-verification" content="Yb0dahuyK5kx4LAUqFvIctzA7T42Z0ljSCR4iGJTRwc" />
   <title>QuantServe — Open-Source LLM Shadow Proxy, Canary Router &amp; Visual Diff Studio</title>
-  <meta name="description" content="Cut LLM bills 60–90% safely. Drop-in OpenAI &amp; Anthropic shadow proxy, 0–100% canary router with auto-fallback, $0 deterministic JSON/tool-call diff studio UI, 1-line Python SDK, and 3-tool MCP server." />
-  <meta name="keywords" content="LLM shadow testing, OpenAI shadow proxy, Anthropic shadow proxy, LLM canary deployment, migrate GPT-4o to DeepSeek, migrate Claude Sonnet to cheaper model, Ollama, vLLM, SGLang, MCP server, JSON schema diff, tool calling eval" />
+  <meta name="description" content="Cut LLM bills 60–90% safely &amp; stretch third-party API quotas in OpenCode, Hermes Agent, Cline &amp; Claude Code. Drop-in OpenAI &amp; Anthropic shadow proxy, 5 token/quota savers, 0–100% canary router, $0 deterministic JSON/tool-call diff studio UI, and 3-tool MCP server." />
+  <meta name="keywords" content="LLM shadow testing, OpenAI shadow proxy, Anthropic shadow proxy, OpenCode proxy, Hermes Agent proxy, OpenRouter token saver, prompt cache breakpoints, agent loop guard, LLM canary deployment, migrate GPT-4o to DeepSeek, Ollama, vLLM, SGLang, MCP server, JSON schema diff" />
   <link rel="canonical" href="https://adimalkar.github.io/quantserve/" />
   <link rel="alternate" type="text/markdown" href="https://adimalkar.github.io/quantserve/llms.txt" title="LLMs.txt Summary" />
   <meta property="og:type" content="website" />
@@ -27,17 +27,17 @@
     "name": "QuantServe",
     "applicationCategory": "DeveloperApplication",
     "operatingSystem": "Linux, macOS, Windows",
-    "softwareVersion": "2.0.0",
+    "softwareVersion": "2.1.0",
     "license": "https://opensource.org/licenses/MIT",
     "url": "https://adimalkar.github.io/quantserve/",
     "codeRepository": "https://github.com/adimalkar/quantserve",
-    "description": "Open-source Python + SQLite LLM shadow proxy, gradual canary router with automatic fallback, local 3-pane visual diff studio, 1-line SDK, and 3-tool MCP server for safely migrating from expensive APIs (GPT-4o, Claude Sonnet) to cheaper cloud APIs (DeepSeek, Groq, GPT-4o-mini, Claude Haiku, OpenRouter) or self-hosted servers (Ollama, vLLM, SGLang, llama.cpp).",
+    "description": "Open-source Python + SQLite LLM shadow proxy, third-party token and quota saver for multi-model coding harnesses (OpenCode, Hermes Agent, Cline, Roo Code, Claude Code), gradual canary router with automatic fallback, local 3-pane visual diff studio, 1-line SDK, and 3-tool MCP server.",
     "offers": {
       "@type": "Offer",
       "price": "0",
       "priceCurrency": "USD"
     },
-    "keywords": "LLM shadow proxy, canary deployment, OpenAI, Anthropic, DeepSeek, Ollama, vLLM, SGLang, MCP server, JSON diff, tool calling"
+    "keywords": "LLM shadow proxy, OpenCode, Hermes Agent, OpenRouter, prompt caching, loop guard, canary deployment, OpenAI, Anthropic, DeepSeek, Ollama, vLLM, SGLang, MCP server, JSON diff, tool calling"
   }
   </script>
   <script type="application/ld+json">
@@ -83,6 +83,14 @@
         "acceptedAnswer": {
           "@type": "Answer",
           "text": "No. Deterministic JSON, tool-call, refusal, and latency checks run locally for $0. Semantic grading via quantserve judge is strictly opt-in for ambiguous plain-text diffs, a SHA256 SQLite cache deduplicates candidate calls, max_daily_spend_usd caps paid shadow spend, and quantserve mcp exposes only 3 tools (<350-token schema) returning ~150-token digests."
+        }
+      },
+      {
+        "@type": "Question",
+        "name": "How does QuantServe save third-party API tokens and usage limits in OpenCode, Hermes Agent, Cline, or Claude Code?",
+        "acceptedAnswer": {
+          "@type": "Answer",
+          "text": "Point your harness at http://127.0.0.1:8080/v1 (OpenAI) or http://127.0.0.1:8080 (Anthropic). QuantServe automatically injects Anthropic/OpenRouter prompt-cache breakpoints, detects system-prefix cache busting, and halts identical runaway retry loops after 3 turns. Optional controls add Primary TTL retry caching, offloading zero-tool title/summary turns to a cheaper/local model, and automatic failover to a Candidate model on HTTP 429 or 529 rate limits."
         }
       }
     ]
@@ -196,8 +204,12 @@
         <p>Gradually shift live traffic to your candidate model with transparent fallback to Primary if the candidate errors or times out.</p>
       </div>
       <div class="card">
+        <h3>5 Token &amp; Quota Savers for Harnesses</h3>
+        <p>Stretch third-party API limits in <strong>OpenCode, Hermes Agent, Cline &amp; Claude Code</strong> with auto prompt-cache breakpoints, runaway loop guard, prefix-bust alerts, retry TTL cache, aux offload &amp; 429 failover.</p>
+      </div>
+      <div class="card">
         <h3>Zero-Waste Coding Agent Surface</h3>
-        <p>Includes progressive-disclosure <code>SKILL.md</code>, ~150-token <code>--agent</code> digests, and an ultra-thin 3-tool stdio MCP server (<code>&lt;350</code>-token schema).</p>
+        <p>Includes progressive-disclosure <code>SKILL.md</code> (OpenCode, Hermes, Claude, Cursor, Gemini, Codex), ~150-token <code>--agent</code> digests, and an ultra-thin 3-tool stdio MCP server (<code>&lt;350</code>-token schema).</p>
       </div>
     </div>
 
@@ -210,6 +222,9 @@
 
     <h3>How is QuantServe different from LiteLLM Proxy or Promptfoo?</h3>
     <p>QuantServe requires zero Postgres or Redis and combines live OpenAI + Anthropic shadow mirroring, a 3-pane local visual diff &amp; monthly savings studio, $0 structural checks, gradual canary rollout with auto-fallback, and a thin 3-tool MCP server in one lightweight Python package.</p>
+
+    <h3>How does QuantServe save third-party tokens and usage limits in OpenCode, Hermes Agent, or Cline?</h3>
+    <p>Point your harness's OpenAI or Anthropic base URL at QuantServe. It injects Anthropic/OpenRouter prompt-cache breakpoints and halts identical runaway retry loops by default, alerts on system-prefix cache busts, and supports opt-in Primary TTL retry caching, zero-tool auxiliary task offloading, and automatic HTTP <code>429</code>/<code>529</code> failover to a Candidate model.</p>
 
     <footer>
       MIT License · <a href="https://github.com/adimalkar/quantserve">github.com/adimalkar/quantserve</a> · <a href="./llms.txt">llms.txt</a> · <a href="./sitemap.xml">sitemap.xml</a>

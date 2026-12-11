@@ -36,3 +36,19 @@ python benchmarks/run_teardown.py \
   --audit-model qwen3.6-35b \
   --out benchmarks/local_audit.md
 ```
+
+## 3. Single-Key Multi-Model Teardown via OpenRouter (Claude Sonnet vs. Cheap Cloud + Local)
+
+Compare frontier vs. cheap cloud models (plus an optional local GPU model) using just one `OPENROUTER_API_KEY`:
+
+```bash
+python benchmarks/run_teardown.py \
+  --primary-url https://openrouter.ai/api/v1 \
+  --primary-model anthropic/claude-sonnet-4 \
+  --primary-key-env OPENROUTER_API_KEY \
+  --candidate https://openrouter.ai/api/v1::deepseek/deepseek-chat-v3-0324::OPENROUTER_API_KEY \
+  --candidate https://openrouter.ai/api/v1::google/gemini-2.5-flash::OPENROUTER_API_KEY \
+  --candidate https://openrouter.ai/api/v1::openai/gpt-4o-mini::OPENROUTER_API_KEY \
+  --candidate http://127.0.0.1:8081/v1::qwen3.6-35b:: \
+  --out benchmarks/openrouter_teardown.md
+```

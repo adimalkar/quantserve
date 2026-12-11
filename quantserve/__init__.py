@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 __all__ = ["__version__", "shadow_client"]
 
 

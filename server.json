@@ -3,7 +3,7 @@
   "name": "io.github.adimalkar/quantserve",
   "title": "QuantServe MCP Server",
   "description": "3-tool MCP server for LLM shadow-testing parity, JSON/tool-call diff inspection, and replay.",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "websiteUrl": "https://adimalkar.github.io/quantserve/",
   "repository": {
     "url": "https://github.com/adimalkar/quantserve",
@@ -14,7 +14,7 @@
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "quantserve",
-      "version": "2.0.0",
+      "version": "2.1.0",
       "runtimeHint": "uvx",
       "transport": {
         "type": "stdio"

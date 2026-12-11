@@ -39,7 +39,18 @@ from quantserve.shadow.replay import (
     parse_uploaded_logs,
     replay_captures,
 )
-from quantserve.shadow.store import CaptureStore
+from quantserve.shadow.store import CaptureStore, make_cache_key
+from quantserve.shadow.token_saver import (
+    LoopGuard,
+    PrefixStabilityTracker,
+    build_anthropic_message_response,
+    build_anthropic_sse_chunks,
+    build_openai_chat_response,
+    build_openai_sse_chunks,
+    estimate_prompt_tokens,
+    inject_prompt_cache_breakpoints,
+    is_auxiliary_utility_turn,
+)
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 
@@ -93,6 +104,8 @@ class ShadowServerState:
         self.store = store
         self.config_path = config_path
         self.bg_tasks: Set[asyncio.Task[Any]] = set()
+        self.loop_guard = LoopGuard(window_s=120.0)
+        self.prefix_tracker = PrefixStabilityTracker()
 
     def spawn_background(self, coro: Any) -> asyncio.Task[Any]:
         task = asyncio.create_task(coro)
@@ -145,6 +158,87 @@ def create_shadow_app(
                 models_out.append({"id": mid, "object": "model", "owned_by": "quantserve-proxy"})
         return web.json_response({"object": "list", "data": models_out})
 
+    async def _send_sse_chunks(request: web.Request, chunks: List[bytes], route_header: str) -> web.StreamResponse:
+        stream_out = web.StreamResponse(
+            status=200,
+            headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache", "X-QuantServe-Route": route_header},
+        )
+        await stream_out.prepare(request)
+        try:
+            for chunk in chunks:
+                await stream_out.write(chunk)
+        finally:
+            await stream_out.write_eof()
+        return stream_out
+
+    async def _serve_via_candidate(
+        request: web.Request,
+        protocol: str,
+        route_header: str,
+        event_type: str,
+        req_model: str,
+        primary_url: str,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]],
+        temperature: Optional[float],
+        max_tokens: Optional[int],
+        is_stream: bool,
+        system: Any = None,
+        detail: str = "",
+    ) -> Optional[web.StreamResponse]:
+        """Serve a turn via candidates[0] for auxiliary offload or 429/529 quota failover."""
+        cfg = state.config
+        if not cfg.candidates:
+            return None
+        cand = cfg.candidates[0]
+        res = await call_candidate_once(
+            target=cand,
+            messages=messages,
+            store=state.store,
+            tools=tools,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            use_cache=cfg.use_cache,
+            max_daily_spend_usd=cfg.max_daily_spend_usd,
+        )
+        if not res.get("ok"):
+            return None
+        p_tok = int(res.get("prompt_tokens") or estimate_prompt_tokens(messages, tools, system=system))
+        c_tok = int(res.get("completion_tokens") or 0)
+        est_primary_cost = estimate_cost_usd(
+            req_model,
+            primary_url,
+            p_tok,
+            c_tok,
+            cfg.primary.input_price_per_1m,
+            cfg.primary.output_price_per_1m,
+        )
+        saved_cost = max(0.0, est_primary_cost - float(res.get("cost_usd") or 0.0))
+        state.store.record_savings_event(
+            event_type=event_type,
+            tokens_saved=p_tok + c_tok,
+            cost_saved_usd=saved_cost,
+            model=req_model,
+            detail=detail or f"Served via {cand.model}",
+        )
+        content = str(res.get("content") or "")
+        tcalls = res.get("tool_calls") or []
+        if protocol == "anthropic":
+            if is_stream:
+                chunks = build_anthropic_sse_chunks(cand.model, content, tcalls, input_tokens=p_tok, output_tokens=c_tok)
+                return await _send_sse_chunks(request, chunks, route_header)
+            return web.json_response(
+                build_anthropic_message_response(cand.model, content, tcalls, input_tokens=p_tok, output_tokens=c_tok),
+                headers={"X-QuantServe-Route": route_header},
+            )
+        if is_stream:
+            chunks = build_openai_sse_chunks(cand.model, content, tcalls)
+            return await _send_sse_chunks(request, chunks, route_header)
+        return web.json_response(
+            build_openai_chat_response(cand.model, content, tcalls, prompt_tokens=p_tok, completion_tokens=c_tok),
+            headers={"X-QuantServe-Route": route_header},
+        )
+
     async def handle_v1_chat_completions(request: web.Request) -> web.StreamResponse:
         try:
             body = await request.json()
@@ -164,7 +258,98 @@ def create_shadow_app(
         messages = upstream_body.get("messages") or []
         tools = upstream_body.get("tools")
         temperature = upstream_body.get("temperature")
+        max_tokens = upstream_body.get("max_tokens")
         is_stream = bool(upstream_body.get("stream", False))
+
+        # 0. Prefix stability / dynamic timestamp cache-bust check
+        busted, bust_detail = state.prefix_tracker.observe(req_model, messages)
+        if busted and bust_detail:
+            state.store.record_savings_event("prefix_bust_warning", model=req_model, detail=bust_detail)
+
+        # 1. Runaway Loop Guard (halts 3+ identical consecutive multi-turn/tool loops at 0 upstream tokens)
+        if cfg.loop_guard_max_identical > 0:
+            blocked, streak = state.loop_guard.check_and_record(
+                req_model, messages, max_identical=cfg.loop_guard_max_identical, tools=tools
+            )
+            if blocked:
+                est_tok = estimate_prompt_tokens(messages, tools)
+                est_cost = estimate_cost_usd(
+                    req_model, v1_url, est_tok, 0, primary.input_price_per_1m, primary.output_price_per_1m
+                )
+                state.store.record_savings_event(
+                    "loop_blocked",
+                    tokens_saved=est_tok,
+                    cost_saved_usd=est_cost,
+                    model=req_model,
+                    detail=f"Blocked identical turn #{streak} within 120s",
+                )
+                halt_msg = (
+                    f"[QuantServe Loop Guard] Blocked {streak} identical consecutive turns to protect your "
+                    f"'{req_model}' token quota. Change approach, inspect the last tool error, or ask the user."
+                )
+                if is_stream:
+                    return await _send_sse_chunks(request, build_openai_sse_chunks(req_model, halt_msg), "loop-guard-blocked")
+                return web.json_response(
+                    build_openai_chat_response(req_model, halt_msg, prompt_tokens=0, completion_tokens=0),
+                    headers={"X-QuantServe-Route": "loop-guard-blocked"},
+                )
+
+        # 2. Opt-in Primary Exact-Match TTL Cache (0 upstream tokens on deterministic retries)
+        primary_cache_key: Optional[str] = None
+        if cfg.primary_cache_ttl_s > 0 and (temperature is None or float(temperature) <= 0.2):
+            primary_cache_key = make_cache_key(f"primary:openai:{v1_url}", req_model, messages, tools, temperature)
+            cached_primary = state.store.get_cached_response(primary_cache_key, max_age_s=cfg.primary_cache_ttl_s)
+            if cached_primary is not None:
+                c_ptok = int(cached_primary.get("prompt_tokens") or estimate_prompt_tokens(messages, tools))
+                c_ctok = int(cached_primary.get("completion_tokens") or 0)
+                c_cost = estimate_cost_usd(
+                    req_model, v1_url, c_ptok, c_ctok, primary.input_price_per_1m, primary.output_price_per_1m
+                )
+                state.store.record_savings_event(
+                    "primary_cache_hit",
+                    tokens_saved=c_ptok + c_ctok,
+                    cost_saved_usd=c_cost,
+                    model=req_model,
+                )
+                c_content = str(cached_primary.get("content") or "")
+                c_tools = cached_primary.get("tool_calls") or []
+                if is_stream:
+                    return await _send_sse_chunks(
+                        request, build_openai_sse_chunks(req_model, c_content, c_tools), "primary-cache-hit"
+                    )
+                return web.json_response(
+                    build_openai_chat_response(req_model, c_content, c_tools, prompt_tokens=c_ptok, completion_tokens=c_ctok),
+                    headers={"X-QuantServe-Route": "primary-cache-hit"},
+                )
+
+        # 3. Opt-in Auxiliary Utility Offload (zero-tool title/summary calls -> cheap/local candidate)
+        if cfg.offload_auxiliary and cfg.candidates:
+            is_aux, aux_reason = is_auxiliary_utility_turn(messages, tools=tools, max_tokens=max_tokens)
+            if is_aux:
+                aux_resp = await _serve_via_candidate(
+                    request=request,
+                    protocol="openai",
+                    route_header="auxiliary-offload",
+                    event_type="auxiliary_offload",
+                    req_model=req_model,
+                    primary_url=v1_url,
+                    messages=messages,
+                    tools=tools,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    is_stream=is_stream,
+                    detail=aux_reason,
+                )
+                if aux_resp is not None:
+                    return aux_resp
+
+        # 4. Auto Prompt-Cache Breakpoints (for OpenRouter anthropic/* and google/* models)
+        if cfg.auto_prompt_cache:
+            upstream_body, injected = inject_prompt_cache_breakpoints(upstream_body, "openai", v1_url, req_model)
+            if injected > 0:
+                state.store.record_savings_event(
+                    "prompt_cache_injected", tokens_saved=0, model=req_model, detail=f"{injected} OpenRouter breakpoints"
+                )
 
         # Gradual Canary Traffic Split (0.0 = pure Shadow Mode, >0.0 = live canary with auto-fallback)
         use_canary = bool(cfg.candidates) and cfg.canary_weight > 0.0 and (random.random() < cfg.canary_weight)
@@ -252,9 +437,27 @@ def create_shadow_app(
 
             if upstream_resp.status_code != 200:
                 err_bytes = await upstream_resp.aread()
+                status_code = upstream_resp.status_code
                 await req_ctx.__aexit__(None, None, None)
                 await upstream_client.aclose()
-                return web.Response(status=upstream_resp.status_code, body=err_bytes, content_type="application/json")
+                if status_code in {429, 529} and cfg.quota_fallback_to_candidate and cfg.candidates:
+                    fb_resp = await _serve_via_candidate(
+                        request=request,
+                        protocol="openai",
+                        route_header="quota-fallback",
+                        event_type="quota_fallback",
+                        req_model=req_model,
+                        primary_url=v1_url,
+                        messages=messages,
+                        tools=tools,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        is_stream=True,
+                        detail=f"Primary HTTP {status_code} failover",
+                    )
+                    if fb_resp is not None:
+                        return fb_resp
+                return web.Response(status=status_code, body=err_bytes, content_type="application/json")
 
             stream_out = web.StreamResponse(
                 status=200,
@@ -306,6 +509,11 @@ def create_shadow_app(
             full_content = "".join(content_parts)
             full_tools = [tool_acc[k] for k in sorted(tool_acc.keys())]
             p_cost = estimate_cost_usd(req_model, v1_url, prompt_tok, comp_tok, primary.input_price_per_1m, primary.output_price_per_1m)
+            if primary_cache_key:
+                state.store.put_cached_response(
+                    primary_cache_key,
+                    {"content": full_content, "tool_calls": full_tools, "prompt_tokens": prompt_tok, "completion_tokens": comp_tok},
+                )
 
             stored_msgs = redact_payload(messages) if cfg.redact_pii else messages
             stored_content = redact_payload(full_content) if cfg.redact_pii else full_content
@@ -352,6 +560,23 @@ def create_shadow_app(
 
         e2e_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
         if upstream_resp.status_code != 200:
+            if upstream_resp.status_code in {429, 529} and cfg.quota_fallback_to_candidate and cfg.candidates:
+                fb_resp = await _serve_via_candidate(
+                    request=request,
+                    protocol="openai",
+                    route_header="quota-fallback",
+                    event_type="quota_fallback",
+                    req_model=req_model,
+                    primary_url=v1_url,
+                    messages=messages,
+                    tools=tools,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    is_stream=False,
+                    detail=f"Primary HTTP {upstream_resp.status_code} failover",
+                )
+                if fb_resp is not None:
+                    return fb_resp
             return web.Response(status=upstream_resp.status_code, body=upstream_resp.content, content_type="application/json")
 
         data = upstream_resp.json()
@@ -360,11 +585,19 @@ def create_shadow_app(
         usage = data.get("usage") or {}
         prompt_tok = int(usage.get("prompt_tokens") or 0)
         comp_tok = int(usage.get("completion_tokens") or 0)
+        cached_tok = int(((usage.get("prompt_tokens_details") or {}).get("cached_tokens")) or 0)
+        if cached_tok > 0:
+            state.store.record_savings_event("prompt_cache_read", tokens_saved=cached_tok, model=req_model)
         full_content = str((msg or {}).get("content") or "")
         full_tools = (msg or {}).get("tool_calls") or []
         if not isinstance(full_tools, list):
             full_tools = []
         p_cost = estimate_cost_usd(req_model, v1_url, prompt_tok, comp_tok, primary.input_price_per_1m, primary.output_price_per_1m)
+        if primary_cache_key:
+            state.store.put_cached_response(
+                primary_cache_key,
+                {"content": full_content, "tool_calls": full_tools, "prompt_tokens": prompt_tok, "completion_tokens": comp_tok},
+            )
 
         stored_msgs = redact_payload(messages) if cfg.redact_pii else messages
         stored_content = redact_payload(full_content) if cfg.redact_pii else full_content
@@ -441,15 +674,107 @@ def create_shadow_app(
         messages = normalized["messages"]
         tools = normalized["tools"]
         temperature = normalized["temperature"]
+        max_tokens = body.get("max_tokens")
         should_mirror = bool(cfg.candidates) and (random.random() <= cfg.sample_rate)
         route_header = "primary"
         t_start = time.perf_counter()
+
+        # 0. Prefix stability check
+        busted, bust_detail = state.prefix_tracker.observe(req_model, messages, system=body.get("system"))
+        if busted and bust_detail:
+            state.store.record_savings_event("prefix_bust_warning", model=req_model, detail=bust_detail)
+
+        # 1. Runaway Loop Guard (Anthropic wire format)
+        if cfg.loop_guard_max_identical > 0:
+            blocked, streak = state.loop_guard.check_and_record(
+                req_model, messages, max_identical=cfg.loop_guard_max_identical, tools=tools
+            )
+            if blocked:
+                est_tok = estimate_prompt_tokens(messages, tools, system=body.get("system"))
+                est_cost = estimate_cost_usd(
+                    req_model, primary_base, est_tok, 0, primary.input_price_per_1m, primary.output_price_per_1m
+                )
+                state.store.record_savings_event(
+                    "loop_blocked",
+                    tokens_saved=est_tok,
+                    cost_saved_usd=est_cost,
+                    model=req_model,
+                    detail=f"Blocked identical Anthropic turn #{streak} within 120s",
+                )
+                halt_msg = (
+                    f"[QuantServe Loop Guard] Blocked {streak} identical consecutive turns to protect your "
+                    f"'{req_model}' token quota. Change approach, inspect the last tool error, or ask the user."
+                )
+                if is_stream:
+                    return await _send_sse_chunks(request, build_anthropic_sse_chunks(req_model, halt_msg), "loop-guard-blocked")
+                return web.json_response(
+                    build_anthropic_message_response(req_model, halt_msg),
+                    headers={"X-QuantServe-Route": "loop-guard-blocked"},
+                )
+
+        # 2. Opt-in Primary Exact-Match TTL Cache (Anthropic)
+        anth_cache_key: Optional[str] = None
+        if cfg.primary_cache_ttl_s > 0 and (temperature is None or float(temperature) <= 0.2):
+            anth_cache_key = make_cache_key(f"primary:anthropic:{post_url}", req_model, messages, tools, temperature)
+            cached_anth = state.store.get_cached_response(anth_cache_key, max_age_s=cfg.primary_cache_ttl_s)
+            if cached_anth is not None:
+                c_in = int(cached_anth.get("prompt_tokens") or estimate_prompt_tokens(messages, tools, system=body.get("system")))
+                c_out = int(cached_anth.get("completion_tokens") or 0)
+                c_cost = estimate_cost_usd(
+                    req_model, primary_base, c_in, c_out, primary.input_price_per_1m, primary.output_price_per_1m
+                )
+                state.store.record_savings_event(
+                    "primary_cache_hit", tokens_saved=c_in + c_out, cost_saved_usd=c_cost, model=req_model
+                )
+                c_content = str(cached_anth.get("content") or "")
+                c_tools = cached_anth.get("tool_calls") or []
+                if is_stream:
+                    return await _send_sse_chunks(
+                        request, build_anthropic_sse_chunks(req_model, c_content, c_tools, c_in, c_out), "primary-cache-hit"
+                    )
+                return web.json_response(
+                    build_anthropic_message_response(req_model, c_content, c_tools, c_in, c_out),
+                    headers={"X-QuantServe-Route": "primary-cache-hit"},
+                )
+
+        # 3. Opt-in Auxiliary Utility Offload (Anthropic)
+        if cfg.offload_auxiliary and cfg.candidates:
+            is_aux, aux_reason = is_auxiliary_utility_turn(
+                messages, tools=tools, max_tokens=max_tokens, system=body.get("system")
+            )
+            if is_aux:
+                aux_resp = await _serve_via_candidate(
+                    request=request,
+                    protocol="anthropic",
+                    route_header="auxiliary-offload",
+                    event_type="auxiliary_offload",
+                    req_model=req_model,
+                    primary_url=primary_base,
+                    messages=messages,
+                    tools=tools,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    is_stream=is_stream,
+                    system=body.get("system"),
+                    detail=aux_reason,
+                )
+                if aux_resp is not None:
+                    return aux_resp
+
+        # 4. Auto Prompt-Cache Breakpoints (native Anthropic ephemeral cache_control)
+        upstream_anth_body = body
+        if cfg.auto_prompt_cache:
+            upstream_anth_body, injected = inject_prompt_cache_breakpoints(body, "anthropic", primary_base, req_model)
+            if injected > 0:
+                state.store.record_savings_event(
+                    "prompt_cache_injected", tokens_saved=0, model=req_model, detail=f"{injected} Anthropic breakpoints"
+                )
 
         # --- Anthropic SSE Streaming pass-through ---
         if is_stream:
             upstream_client = httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0))
             try:
-                req_ctx = upstream_client.stream("POST", post_url, headers=headers, json=body)
+                req_ctx = upstream_client.stream("POST", post_url, headers=headers, json=upstream_anth_body)
                 upstream_resp = await req_ctx.__aenter__()
             except Exception as exc:
                 await upstream_client.aclose()
@@ -457,9 +782,28 @@ def create_shadow_app(
 
             if upstream_resp.status_code != 200:
                 err_bytes = await upstream_resp.aread()
+                status_code = upstream_resp.status_code
                 await req_ctx.__aexit__(None, None, None)
                 await upstream_client.aclose()
-                return web.Response(status=upstream_resp.status_code, body=err_bytes, content_type="application/json")
+                if status_code in {429, 529} and cfg.quota_fallback_to_candidate and cfg.candidates:
+                    fb_resp = await _serve_via_candidate(
+                        request=request,
+                        protocol="anthropic",
+                        route_header="quota-fallback",
+                        event_type="quota_fallback",
+                        req_model=req_model,
+                        primary_url=primary_base,
+                        messages=messages,
+                        tools=tools,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        is_stream=True,
+                        system=body.get("system"),
+                        detail=f"Anthropic HTTP {status_code} failover",
+                    )
+                    if fb_resp is not None:
+                        return fb_resp
+                return web.Response(status=status_code, body=err_bytes, content_type="application/json")
 
             stream_out = web.StreamResponse(
                 status=200,
@@ -493,6 +837,11 @@ def create_shadow_app(
             ttft_ms = round((first_token_t - t_start) * 1000.0, 2) if first_token_t else e2e_ms
             full_content, full_tools, in_tok, out_tok = acc.finalize()
             p_cost = estimate_cost_usd(req_model, primary_base, in_tok, out_tok, primary.input_price_per_1m, primary.output_price_per_1m)
+            if anth_cache_key:
+                state.store.put_cached_response(
+                    anth_cache_key,
+                    {"content": full_content, "tool_calls": full_tools, "prompt_tokens": in_tok, "completion_tokens": out_tok},
+                )
 
             cid = state.store.insert_capture(
                 session_tag="anthropic",
@@ -530,17 +879,43 @@ def create_shadow_app(
         # --- Anthropic Non-streaming pass-through ---
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0)) as client:
-                upstream_resp = await client.post(post_url, headers=headers, json=body)
+                upstream_resp = await client.post(post_url, headers=headers, json=upstream_anth_body)
         except Exception as exc:
             return web.json_response({"type": "error", "error": {"type": "api_error", "message": f"Upstream Anthropic error: {exc}"}}, status=502)
 
         e2e_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
         if upstream_resp.status_code != 200:
+            if upstream_resp.status_code in {429, 529} and cfg.quota_fallback_to_candidate and cfg.candidates:
+                fb_resp = await _serve_via_candidate(
+                    request=request,
+                    protocol="anthropic",
+                    route_header="quota-fallback",
+                    event_type="quota_fallback",
+                    req_model=req_model,
+                    primary_url=primary_base,
+                    messages=messages,
+                    tools=tools,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    is_stream=False,
+                    system=body.get("system"),
+                    detail=f"Anthropic HTTP {upstream_resp.status_code} failover",
+                )
+                if fb_resp is not None:
+                    return fb_resp
             return web.Response(status=upstream_resp.status_code, body=upstream_resp.content, content_type="application/json")
 
         data = upstream_resp.json()
+        cache_read_in = int(((data.get("usage") or {}).get("cache_read_input_tokens")) or 0)
+        if cache_read_in > 0:
+            state.store.record_savings_event("prompt_cache_read", tokens_saved=cache_read_in, model=req_model)
         full_content, full_tools, in_tok, out_tok = extract_anthropic_response(data)
         p_cost = estimate_cost_usd(req_model, primary_base, in_tok, out_tok, primary.input_price_per_1m, primary.output_price_per_1m)
+        if anth_cache_key:
+            state.store.put_cached_response(
+                anth_cache_key,
+                {"content": full_content, "tool_calls": full_tools, "prompt_tokens": in_tok, "completion_tokens": out_tok},
+            )
 
         cid = state.store.insert_capture(
             session_tag="anthropic",
@@ -650,7 +1025,22 @@ def create_shadow_app(
     async def api_set_config(request: web.Request) -> web.Response:
         body = await request.json()
         merged = state.config.model_dump(mode="json")
-        for key in ("primary", "candidates", "sample_rate", "canary_weight", "canary_fallback_to_primary", "max_daily_spend_usd", "use_cache", "redact_pii", "monthly_request_volume"):
+        for key in (
+            "primary",
+            "candidates",
+            "sample_rate",
+            "canary_weight",
+            "canary_fallback_to_primary",
+            "max_daily_spend_usd",
+            "use_cache",
+            "auto_prompt_cache",
+            "loop_guard_max_identical",
+            "primary_cache_ttl_s",
+            "offload_auxiliary",
+            "quota_fallback_to_candidate",
+            "redact_pii",
+            "monthly_request_volume",
+        ):
             if key in body:
                 merged[key] = body[key]
         new_cfg = ShadowConfig.model_validate(merged)

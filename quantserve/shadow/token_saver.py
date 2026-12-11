@@ -257,8 +257,14 @@ class LoopGuard:
         tools: Optional[List[Dict[str, Any]]] = None,
         now: Optional[float] = None,
     ) -> Tuple[bool, int]:
-        """Record turn fingerprint and return `(is_loop_blocked, seen_count_in_window)`."""
+        """Record turn fingerprint and return `(is_loop_blocked, seen_count_in_window)`.
+
+        Single-message non-tool pings (e.g. healthchecks) are skipped to avoid false positives;
+        real multi-turn or tool-bearing harness loops are tracked strictly.
+        """
         if max_identical <= 0:
+            return False, 0
+        if len(messages or []) < 2 and not tools:
             return False, 0
         ts = time.monotonic() if now is None else float(now)
         cutoff = ts - self.window_s

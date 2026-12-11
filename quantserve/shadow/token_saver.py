@@ -69,6 +69,35 @@ def _extract_system_prefix(messages: List[Dict[str, Any]], system: Any = None, l
     return ""
 
 
+_CACHEABLE_BLOCK_TYPES = frozenset({"text", "tool_use", "tool_result", "document", "image"})
+_TURN_ID_KEYS = frozenset({"id", "tool_call_id", "tool_use_id"})
+
+
+def _last_cacheable_block(blocks: Any) -> Optional[Dict[str, Any]]:
+    """Return the last non-empty cacheable block, skipping thinking/redacted_thinking/empty text."""
+    if not isinstance(blocks, list):
+        return None
+    for blk in reversed(blocks):
+        if not isinstance(blk, dict):
+            continue
+        btype = blk.get("type")
+        if btype not in _CACHEABLE_BLOCK_TYPES:
+            continue
+        if btype == "text" and not str(blk.get("text") or "").strip():
+            continue
+        return blk
+    return None
+
+
+def _strip_turn_ids(obj: Any) -> Any:
+    """Recursively drop per-turn call/tool IDs so stuck retry loops still match."""
+    if isinstance(obj, dict):
+        return {k: _strip_turn_ids(v) for k, v in obj.items() if k not in _TURN_ID_KEYS}
+    if isinstance(obj, list):
+        return [_strip_turn_ids(item) for item in obj]
+    return obj
+
+
 def _has_existing_cache_control(obj: Any) -> bool:
     if isinstance(obj, dict):
         if "cache_control" in obj:
@@ -132,8 +161,9 @@ def inject_prompt_cache_breakpoints(
             added += 1
         elif isinstance(sys_val, list) and sys_val and added < max_breakpoints:
             total_sys = sum(len(str(b.get("text") or "")) for b in sys_val if isinstance(b, dict))
-            if total_sys >= 200 and isinstance(sys_val[-1], dict):
-                sys_val[-1]["cache_control"] = {"type": "ephemeral"}
+            target = _last_cacheable_block(sys_val)
+            if total_sys >= 200 and target is not None:
+                target["cache_control"] = {"type": "ephemeral"}
                 added += 1
 
         # 3. Penultimate conversation message (stabilizes cumulative multi-turn history prefix)
@@ -143,12 +173,14 @@ def inject_prompt_cache_breakpoints(
             penult = msgs[-2]
             if prefix_chars >= 200 and isinstance(penult, dict):
                 content = penult.get("content")
-                if isinstance(content, str) and content:
+                if isinstance(content, str) and content.strip():
                     penult["content"] = [{"type": "text", "text": content, "cache_control": {"type": "ephemeral"}}]
                     added += 1
-                elif isinstance(content, list) and content and isinstance(content[-1], dict):
-                    content[-1]["cache_control"] = {"type": "ephemeral"}
-                    added += 1
+                else:
+                    target = _last_cacheable_block(content)
+                    if target is not None:
+                        target["cache_control"] = {"type": "ephemeral"}
+                        added += 1
 
         return (out, added) if added > 0 else (body, 0)
 
@@ -164,9 +196,10 @@ def inject_prompt_cache_breakpoints(
                 if isinstance(c, str) and len(c.strip()) >= 200:
                     m["content"] = [{"type": "text", "text": c, "cache_control": {"type": "ephemeral"}}]
                     added += 1
-                elif isinstance(c, list) and c and isinstance(c[-1], dict):
-                    if len(json.dumps(c, separators=(",", ":"))) >= 200:
-                        c[-1]["cache_control"] = {"type": "ephemeral"}
+                elif isinstance(c, list) and len(json.dumps(c, separators=(",", ":"))) >= 200:
+                    target = _last_cacheable_block(c)
+                    if target is not None:
+                        target["cache_control"] = {"type": "ephemeral"}
                         added += 1
                 break
 
@@ -176,12 +209,14 @@ def inject_prompt_cache_breakpoints(
             penult = msgs[-2]
             if prefix_chars >= 200 and isinstance(penult, dict) and penult.get("role") in {"user", "assistant"}:
                 c = penult.get("content")
-                if isinstance(c, str) and c:
+                if isinstance(c, str) and c.strip():
                     penult["content"] = [{"type": "text", "text": c, "cache_control": {"type": "ephemeral"}}]
                     added += 1
-                elif isinstance(c, list) and c and isinstance(c[-1], dict):
-                    c[-1]["cache_control"] = {"type": "ephemeral"}
-                    added += 1
+                else:
+                    target = _last_cacheable_block(c)
+                    if target is not None:
+                        target["cache_control"] = {"type": "ephemeral"}
+                        added += 1
 
     return (out, added) if added > 0 else (body, 0)
 
@@ -233,17 +268,24 @@ class LoopGuard:
         self._buckets: OrderedDict[str, List[float]] = OrderedDict()
 
     @staticmethod
-    def _fingerprint(model: str, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]] = None) -> str:
-        # Hash model + last 2 messages + tool-call names/args so genuine progress never collides,
-        # while byte-identical stuck tool-call or retry loops collide every time.
-        tail = messages[-2:] if messages else []
+    def _fingerprint(
+        model: str,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]] = None,
+        system: Any = None,
+    ) -> str:
+        # Hash model + system prefix + normalized last 2 messages + tool names so
+        # rotating call/tool IDs cannot evade loop detection and distinct sessions stay isolated.
+        tail = _strip_turn_ids(messages[-2:] if messages else [])
+        sys_prefix = _extract_system_prefix(messages or [], system=system, limit=512)
+        sys_hash = hashlib.sha256(sys_prefix.encode("utf-8")).hexdigest()[:16] if sys_prefix else ""
         tool_names = [
             ((t.get("function") or {}).get("name") or t.get("name") or "")
             for t in (tools or [])
             if isinstance(t, dict)
         ]
         blob = json.dumps(
-            {"m": (model or "").strip().lower(), "tail": tail, "tn": tool_names},
+            {"m": (model or "").strip().lower(), "sys": sys_hash, "tail": tail, "tn": tool_names},
             sort_keys=True,
             separators=(",", ":"),
         )
@@ -256,19 +298,24 @@ class LoopGuard:
         max_identical: int = 3,
         tools: Optional[List[Dict[str, Any]]] = None,
         now: Optional[float] = None,
+        system: Any = None,
     ) -> Tuple[bool, int]:
         """Record turn fingerprint and return `(is_loop_blocked, seen_count_in_window)`.
 
-        Single-message non-tool pings (e.g. healthchecks) are skipped to avoid false positives;
-        real multi-turn or tool-bearing harness loops are tracked strictly.
+        Requires multi-turn history (>= 3 messages or an assistant/tool turn) so
+        stateless single-turn [system, user] requests are never falsely halted.
         """
         if max_identical <= 0:
             return False, 0
-        if len(messages or []) < 2 and not tools:
+        msgs = messages or []
+        has_turn_history = len(msgs) >= 3 or any(
+            isinstance(m, dict) and m.get("role") in {"assistant", "tool"} for m in msgs
+        )
+        if not has_turn_history:
             return False, 0
         ts = time.monotonic() if now is None else float(now)
         cutoff = ts - self.window_s
-        fp = self._fingerprint(model, messages, tools)
+        fp = self._fingerprint(model, msgs, tools, system=system)
         with self._lock:
             hits = [t for t in self._buckets.get(fp, []) if t >= cutoff]
             hits.append(ts)

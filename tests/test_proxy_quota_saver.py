@@ -223,3 +223,72 @@ async def test_anthropic_proxy_auto_prompt_cache_injection_and_429_failover(tmp_
     finally:
         store.close()
         await runner.cleanup()
+
+
+@pytest.mark.asyncio
+async def test_anthropic_system_prompt_is_not_double_counted_for_aux_offload_or_tokens(tmp_path: Path):
+    runner, port, mock = await _start_mock_upstreams()
+    store = CaptureStore(tmp_path / "quota_anth_sys.db")
+    try:
+        cfg = ShadowConfig(
+            primary=EndpointTarget(
+                label="Claude Sonnet",
+                base_url=f"http://127.0.0.1:{port}/anthropic",
+                model="claude-sonnet-4",
+                protocol="anthropic",
+            ),
+            candidates=[EndpointTarget(label="Local Qwen", base_url=f"http://127.0.0.1:{port}/cand/v1", model="qwen-local")],
+            sample_rate=0.0,
+            offload_auxiliary=True,
+            loop_guard_max_identical=2,
+            db_path=str(tmp_path / "quota_anth_sys.db"),
+        )
+        app = create_shadow_app(config=cfg, store=store)
+
+        async with TestClient(TestServer(app)) as client:
+            # 2500-char system prompt: <4000 chars total, >4000 chars if double-counted!
+            sys_2500 = "Project rules: " + ("x" * 2485)
+            aux_r = await client.post(
+                "/v1/messages",
+                json={
+                    "model": "claude-sonnet-4",
+                    "max_tokens": 64,
+                    "system": sys_2500,
+                    "messages": [{"role": "user", "content": "Generate a concise 3-5 word title for this chat."}],
+                },
+            )
+            assert aux_r.status == 200
+            assert aux_r.headers["X-QuantServe-Route"] == "auxiliary-offload"
+            assert mock["anthropic_calls"] == 0
+            assert mock["candidate_calls"] == 1
+
+            # Loop guard saved tokens on Anthropic path should count system once (~2500 chars -> ~640 tokens, not ~1280)
+            loop_body = {
+                "model": "claude-sonnet-4",
+                "max_tokens": 256,
+                "system": sys_2500,
+                "messages": [
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": "tu_1", "name": "bash", "input": {"cmd": "ls"}}]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "err"}]},
+                ],
+            }
+            r1 = await client.post("/v1/messages", json=loop_body)
+            assert r1.status == 200 and r1.headers["X-QuantServe-Route"] == "primary"
+            loop_body_2 = {
+                **loop_body,
+                "messages": [
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": "tu_2", "name": "bash", "input": {"cmd": "ls"}}]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_2", "content": "err"}]},
+                ],
+            }
+            r2 = await client.post("/v1/messages", json=loop_body_2)
+            assert r2.status == 200 and r2.headers["X-QuantServe-Route"] == "loop-guard-blocked"
+            loop_rows = store._conn.execute(
+                "SELECT tokens_saved FROM savings_ledger WHERE event_type = 'loop_blocked'"
+            ).fetchall()
+            assert len(loop_rows) == 1
+            assert loop_rows[0][0] < 800
+    finally:
+        store.close()
+        await runner.cleanup()
+

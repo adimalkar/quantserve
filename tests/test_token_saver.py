@@ -176,3 +176,93 @@ def test_synthetic_builders_and_sqlite_ttl_cache_and_savings_ledger(tmp_path: Pa
         assert store.get_summary()["quota_saved"]["total_tokens_saved"] == 16500
     finally:
         store.close()
+
+
+def test_prompt_cache_skips_thinking_and_empty_blocks():
+    long_sys = "You are a careful coding assistant working in a large repository. " * 6
+    long_hist = "Context about module structure and edge cases in token_saver.py. " * 6
+
+    body = {
+        "model": "claude-sonnet-4",
+        "system": [
+            {"type": "text", "text": long_sys},
+            {"type": "text", "text": ""},
+        ],
+        "messages": [
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": long_hist},
+                    {"type": "thinking", "thinking": "step by step"},
+                    {"type": "redacted_thinking", "data": "abc"},
+                    {"type": "text", "text": ""},
+                ],
+            },
+            {"role": "user", "content": "Continue."},
+        ],
+    }
+    patched, added = inject_prompt_cache_breakpoints(body, "anthropic", "https://api.anthropic.com", "claude-sonnet-4")
+    assert added == 2
+    assert patched["system"][0]["cache_control"] == {"type": "ephemeral"}
+    assert "cache_control" not in patched["system"][1]
+    penult_blocks = patched["messages"][0]["content"]
+    assert penult_blocks[0]["cache_control"] == {"type": "ephemeral"}
+    assert "cache_control" not in penult_blocks[1]
+    assert "cache_control" not in penult_blocks[2]
+    assert "cache_control" not in penult_blocks[3]
+
+    # Message with only thinking/empty blocks gets no cache_control breakpoint
+    only_thinking = {
+        "model": "claude-sonnet-4",
+        "messages": [
+            {"role": "assistant", "content": [{"type": "thinking", "thinking": "x" * 250}]},
+            {"role": "user", "content": "Go on."},
+        ],
+    }
+    unchanged, none_added = inject_prompt_cache_breakpoints(
+        only_thinking, "anthropic", "https://api.anthropic.com", "claude-sonnet-4"
+    )
+    assert none_added == 0 and unchanged is only_thinking
+
+
+def test_loop_guard_strips_tool_ids_skips_stateless_and_isolates_sessions():
+    guard = LoopGuard(window_s=60.0)
+
+    # 1. Stateless [system, user] requests (even with tools) are never halted
+    stateless = [
+        {"role": "system", "content": "You are a helpful classifier."},
+        {"role": "user", "content": "Classify: hello"},
+    ]
+    tools = [{"type": "function", "function": {"name": "emit"}}]
+    for idx in range(5):
+        blocked, _ = guard.check_and_record("claude-sonnet-4", stateless, max_identical=3, tools=tools, now=10.0 + idx)
+        assert blocked is False
+
+    # 2. Rotating tool_call_id / tool_use_id / id on identical tool loops still triggers LoopGuard
+    for idx in range(3):
+        loop_msgs = [
+            {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [{"id": f"call_{idx}", "function": {"name": "read_file", "arguments": '{"path":"x.py"}'}}],
+            },
+            {"role": "tool", "tool_call_id": f"call_{idx}", "content": "FileNotFoundError"},
+        ]
+        blocked, count = guard.check_and_record("claude-sonnet-4", loop_msgs, max_identical=3, now=20.0 + idx)
+        assert (blocked, count) == (idx == 2, idx + 1)
+
+    # 3. Distinct system prefixes keep separate buckets for the same tail turns
+    sess_a = [
+        {"role": "system", "content": "Session A project instructions"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "a1", "function": {"name": "run", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "a1", "content": "timeout"},
+    ]
+    sess_b = [
+        {"role": "system", "content": "Session B project instructions"},
+        {"role": "assistant", "content": "", "tool_calls": [{"id": "b1", "function": {"name": "run", "arguments": "{}"}}]},
+        {"role": "tool", "tool_call_id": "b1", "content": "timeout"},
+    ]
+    assert guard.check_and_record("claude-sonnet-4", sess_a, max_identical=3, now=50.0) == (False, 1)
+    assert guard.check_and_record("claude-sonnet-4", sess_a, max_identical=3, now=51.0) == (False, 2)
+    assert guard.check_and_record("claude-sonnet-4", sess_b, max_identical=3, now=52.0) == (False, 1)
+

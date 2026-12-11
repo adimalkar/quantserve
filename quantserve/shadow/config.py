@@ -88,6 +88,20 @@ def normalize_v1_url(base_url: str) -> str:
     return url
 
 
+def openrouter_extra_headers(base_url: str) -> Dict[str, str]:
+    """Attach recommended OpenRouter app-attribution headers when targeting openrouter.ai."""
+    try:
+        host = (urlparse(base_url).hostname or "").lower()
+    except ValueError:
+        return {}
+    if host == "openrouter.ai" or host.endswith(".openrouter.ai"):
+        return {
+            "HTTP-Referer": "https://github.com/adimalkar/quantserve",
+            "X-Title": "QuantServe",
+        }
+    return {}
+
+
 def estimate_cost_usd(
     model: str,
     base_url: str,

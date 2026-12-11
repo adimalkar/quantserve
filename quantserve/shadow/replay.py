@@ -23,6 +23,7 @@ from quantserve.shadow.config import (
     estimate_cost_usd,
     is_local_url,
     normalize_v1_url,
+    openrouter_extra_headers,
     redact_payload,
 )
 from quantserve.shadow.diff_engine import compare_outputs
@@ -68,7 +69,7 @@ async def call_candidate_once(
             "from_cache": False,
         }
 
-    headers: Dict[str, str] = {"Content-Type": "application/json"}
+    headers: Dict[str, str] = {"Content-Type": "application/json", **openrouter_extra_headers(target_url)}
     api_key = target.resolved_api_key(fallback_header=fallback_api_key)
     if use_anthropic:
         headers["anthropic-version"] = ANTHROPIC_DEFAULT_VERSION

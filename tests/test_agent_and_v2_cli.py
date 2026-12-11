@@ -69,12 +69,31 @@ async def test_mcp_server_is_ultra_thin_and_functional(tmp_path: Path):
         store.close()
 
 
-def test_skill_installer_creates_valid_skill_md(tmp_path: Path):
+def test_skill_installer_creates_valid_skill_md(tmp_path: Path, monkeypatch):
+    from quantserve.agent.skill import TARGET_PATHS
+    from quantserve.shadow.config import openrouter_extra_headers
+
     installed = install_skill("claude", dest_root=tmp_path)
     assert installed.is_file()
     text = installed.read_text(encoding="utf-8")
     assert text.startswith("---\nname: quantserve\n")
     assert "quantserve status --agent" in text
+
+    # OpenCode project-local skill path
+    oc_installed = install_skill("opencode", dest_root=tmp_path)
+    assert oc_installed == tmp_path / ".opencode/skills/quantserve/SKILL.md"
+    assert oc_installed.is_file()
+
+    # Global OpenCode & Hermes target paths follow verified harness conventions
+    assert TARGET_PATHS["global-opencode"].as_posix().endswith("/.config/opencode/skills/quantserve/SKILL.md")
+    assert TARGET_PATHS["hermes"].as_posix().endswith("/.hermes/skills/quantserve/SKILL.md")
+
+    # OpenRouter attribution headers trigger strictly on openrouter.ai
+    hdrs = openrouter_extra_headers("https://openrouter.ai/api/v1")
+    assert hdrs["X-Title"] == "QuantServe"
+    assert "github.com/adimalkar/quantserve" in hdrs["HTTP-Referer"]
+    assert openrouter_extra_headers("https://api.openai.com/v1") == {}
+    assert openrouter_extra_headers("http://127.0.0.1:8080/v1") == {}
 
 
 def test_v2_cli_init_status_inspect_and_parity_gate(tmp_path: Path, capsys):

@@ -27,6 +27,7 @@ from quantserve.shadow.config import (
     discover_local_servers,
     estimate_cost_usd,
     normalize_v1_url,
+    openrouter_extra_headers,
     redact_payload,
     save_shadow_config,
 )
@@ -125,7 +126,7 @@ def create_shadow_app(
     async def handle_v1_models(request: web.Request) -> web.Response:
         primary = state.config.primary
         v1_url = normalize_v1_url(primary.base_url)
-        headers: Dict[str, str] = {}
+        headers: Dict[str, str] = openrouter_extra_headers(v1_url)
         api_key = primary.resolved_api_key(fallback_header=request.headers.get("Authorization"))
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
@@ -136,9 +137,13 @@ def create_shadow_app(
                 return web.Response(status=200, body=resp.content, content_type="application/json")
         except Exception:
             pass
-        return web.json_response(
-            {"object": "list", "data": [{"id": primary.model, "object": "model", "owned_by": "quantserve-proxy"}]}
-        )
+        seen: Set[str] = set()
+        models_out: List[Dict[str, str]] = []
+        for mid in [primary.model, "quantserve", *(c.model for c in state.config.candidates)]:
+            if mid and mid not in seen:
+                seen.add(mid)
+                models_out.append({"id": mid, "object": "model", "owned_by": "quantserve-proxy"})
+        return web.json_response({"object": "list", "data": models_out})
 
     async def handle_v1_chat_completions(request: web.Request) -> web.StreamResponse:
         try:
@@ -168,7 +173,7 @@ def create_shadow_app(
         if use_canary:
             canary = cfg.candidates[0]
             canary_v1 = normalize_v1_url(canary.base_url)
-            canary_headers: Dict[str, str] = {"Content-Type": "application/json"}
+            canary_headers: Dict[str, str] = {"Content-Type": "application/json", **openrouter_extra_headers(canary_v1)}
             c_key = canary.resolved_api_key(fallback_header=request.headers.get("Authorization"))
             if c_key:
                 canary_headers["Authorization"] = f"Bearer {c_key}"
@@ -227,7 +232,7 @@ def create_shadow_app(
                         return web.json_response({"error": {"message": "Canary candidate unavailable"}}, status=502, headers={"X-QuantServe-Route": "canary"})
                     route_header = "canary-fallback-primary"
 
-        headers: Dict[str, str] = {"Content-Type": "application/json"}
+        headers: Dict[str, str] = {"Content-Type": "application/json", **openrouter_extra_headers(v1_url)}
         api_key = primary.resolved_api_key(fallback_header=request.headers.get("Authorization"))
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"

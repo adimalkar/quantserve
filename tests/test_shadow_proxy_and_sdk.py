@@ -239,3 +239,25 @@ def test_one_line_python_sdk_shadow_wrapper(tmp_path: Path):
     finally:
         c_srv.shutdown()
         c_srv.server_close()
+
+
+@pytest.mark.asyncio
+async def test_v1_models_fallback_exposes_primary_alias_and_candidates(tmp_path: Path):
+    store = CaptureStore(tmp_path / "models.db")
+    cfg = ShadowConfig(
+        primary=EndpointTarget(label="Primary", base_url="http://127.0.0.1:1/v1", model="anthropic/claude-sonnet-4"),
+        candidates=[EndpointTarget(label="DeepSeek", base_url="http://127.0.0.1:1/v1", model="deepseek/deepseek-v3")],
+        db_path=str(tmp_path / "models.db"),
+    )
+    app = create_shadow_app(config=cfg, store=store)
+    try:
+        async with TestClient(TestServer(app)) as client:
+            resp = await client.get("/v1/models")
+            assert resp.status == 200
+            data = await resp.json()
+            ids = [m["id"] for m in data["data"]]
+            assert "anthropic/claude-sonnet-4" in ids
+            assert "quantserve" in ids
+            assert "deepseek/deepseek-v3" in ids
+    finally:
+        store.close()

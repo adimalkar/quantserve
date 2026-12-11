@@ -108,7 +108,11 @@ def build_parser() -> argparse.ArgumentParser:
     # 7. skill
     p_sk = sub.add_parser("skill", help="Install QuantServe's progressive-disclosure SKILL.md for coding agents")
     p_sk.add_argument("action", choices=["install"], help="Action to perform")
-    p_sk.add_argument("--target", choices=["claude", "cursor", "gemini", "codex", "global-claude", "global-gemini"], default="claude")
+    p_sk.add_argument(
+        "--target",
+        choices=["claude", "cursor", "gemini", "codex", "opencode", "global-claude", "global-gemini", "global-opencode", "hermes"],
+        default="claude",
+    )
     p_sk.add_argument("--json", action="store_true")
     p_sk.set_defaults(func=cmd_skill)
 

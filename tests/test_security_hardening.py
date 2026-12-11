@@ -156,3 +156,43 @@ async def test_canary_does_not_leak_primary_auth_header_and_v1_cors_works(tmp_pa
         store.close()
         srv.shutdown()
         srv.server_close()
+
+
+def test_action_yml_has_no_shell_interpolation_of_untrusted_inputs():
+    import yaml
+
+    root = Path(__file__).resolve().parent.parent
+    action = yaml.safe_load((root / "action.yml").read_text(encoding="utf-8"))
+    for step in action["runs"]["steps"]:
+        run_script = step.get("run") or ""
+        assert "${{ inputs." not in run_script, f"Unsafe input interpolation in step {step.get('name')}"
+        assert "${{ steps." not in run_script, f"Unsafe step-output interpolation in step {step.get('name')}"
+        assert "${{ github.event." not in run_script, f"Unsafe event interpolation in step {step.get('name')}"
+
+
+def test_coding_canary_sandbox_scrubs_env_and_cli_requires_allow_code_exec(monkeypatch, capsys):
+    from quantserve.cli.main import main as cli_main
+    from quantserve.probes.coding_canary import _execute_code_isolated
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-secret-must-not-leak-to-probe")
+    monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "aws-secret-must-not-leak")
+
+    ok, err = _execute_code_isolated(
+        "import os\nassert 'OPENAI_API_KEY' not in os.environ\nassert 'AWS_SECRET_ACCESS_KEY' not in os.environ\n",
+        "assert True",
+    )
+    assert ok is True, f"Sandbox leaked host env or failed: {err}"
+
+    # Verify child cwd is an isolated temp dir (not the workspace repo)
+    repo_cwd = str(Path.cwd())
+    ok_cwd, err_cwd = _execute_code_isolated(
+        f"import os\nassert os.getcwd() != {repo_cwd!r}\n",
+        "assert True",
+    )
+    assert ok_cwd is True, f"Sandbox used host cwd: {err_cwd}"
+
+    # CLI must refuse --probes coding_canary without explicit --allow-code-exec
+    rc = cli_main(["bench", "http://127.0.0.1:1", "--probes", "coding_canary"])
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert "--allow-code-exec" in captured.err

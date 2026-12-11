@@ -59,20 +59,27 @@ runs:
     - name: Run QuantServe Gate
       id: run-gate
       shell: bash
+      env:
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_CANDIDATE: ${{ inputs.candidate }}
+        INPUT_POLICY: ${{ inputs.policy }}
+        INPUT_MAX_TTFT: ${{ inputs.max-ttft-increase }}
+        INPUT_MAX_TPOT: ${{ inputs.max-tpot-increase }}
+        INPUT_MAX_QUALITY: ${{ inputs.max-quality-drop }}
       run: |
         MD_PATH="${RUNNER_TEMP}/quantserve-gate.md"
-        ARGS=(gate --baseline "${{ inputs.baseline }}" --candidate "${{ inputs.candidate }}" --markdown "${MD_PATH}")
-        if [ -n "${{ inputs.policy }}" ]; then
-          ARGS+=(--policy "${{ inputs.policy }}")
+        ARGS=(gate --baseline "${INPUT_BASELINE}" --candidate "${INPUT_CANDIDATE}" --markdown "${MD_PATH}")
+        if [ -n "${INPUT_POLICY}" ]; then
+          ARGS+=(--policy "${INPUT_POLICY}")
         fi
-        if [ -n "${{ inputs.max-ttft-increase }}" ]; then
-          ARGS+=(--max-ttft-increase "${{ inputs.max-ttft-increase }}")
+        if [ -n "${INPUT_MAX_TTFT}" ]; then
+          ARGS+=(--max-ttft-increase "${INPUT_MAX_TTFT}")
         fi
-        if [ -n "${{ inputs.max-tpot-increase }}" ]; then
-          ARGS+=(--max-tpot-increase "${{ inputs.max-tpot-increase }}")
+        if [ -n "${INPUT_MAX_TPOT}" ]; then
+          ARGS+=(--max-tpot-increase "${INPUT_MAX_TPOT}")
         fi
-        if [ -n "${{ inputs.max-quality-drop }}" ]; then
-          ARGS+=(--max-quality-drop "${{ inputs.max-quality-drop }}")
+        if [ -n "${INPUT_MAX_QUALITY}" ]; then
+          ARGS+=(--max-quality-drop "${INPUT_MAX_QUALITY}")
         fi
 
         echo "markdown-path=${MD_PATH}" >> "$GITHUB_OUTPUT"
@@ -97,8 +104,9 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
+        MD_PATH: ${{ steps.run-gate.outputs.markdown-path }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
       run: |
-        MD_PATH="${{ steps.run-gate.outputs.markdown-path }}"
         if [ -f "${MD_PATH}" ]; then
-          gh pr comment "${{ github.event.pull_request.number }}" --body-file "${MD_PATH}"
+          gh pr comment "${PR_NUMBER}" --body-file "${MD_PATH}"
         fi

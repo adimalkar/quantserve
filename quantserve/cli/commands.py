@@ -502,8 +502,20 @@ def cmd_plan(args: Any) -> int:
 
 
 def cmd_bench(args: Any) -> int:
+    from quantserve.probes.registry import SAFE_DEFAULT_PROBES, resolve_probe_names
+
     api_key = args.api_key or os.environ.get("OPENAI_API_KEY") or os.environ.get("QUANTSERVE_API_KEY")
-    probe_list: List[str] = args.probes if args.probes is not None else ["all"]
+    allow_code_exec = bool(getattr(args, "allow_code_exec", False))
+    if args.probes is None:
+        probe_list: List[str] = ["all"] if allow_code_exec else list(SAFE_DEFAULT_PROBES)
+    else:
+        probe_list = list(args.probes)
+        resolved = resolve_probe_names(probe_list)
+        if "coding_canary" in resolved and not allow_code_exec:
+            raise ValueError(
+                "The 'coding_canary' probe executes LLM-generated Python in a sandboxed subprocess. "
+                "Re-run with --allow-code-exec to opt in, or omit coding_canary."
+            )
 
     report = asyncio.run(
         run_benchmark(

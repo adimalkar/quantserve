@@ -20,6 +20,7 @@ PROBE_REGISTRY: Dict[str, Type[BaseProbe]] = {
 }
 
 DEFAULT_PROBES: List[str] = ["tool_calling", "json_schema", "long_context", "coding_canary"]
+SAFE_DEFAULT_PROBES: List[str] = ["tool_calling", "json_schema", "long_context"]
 
 
 def resolve_probe_names(requested: List[str]) -> List[str]:

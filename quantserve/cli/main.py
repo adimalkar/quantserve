@@ -171,6 +171,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument("--kv-cache", type=str, default=None)
     p_bench.add_argument("--probes", nargs="*", default=None)
     p_bench.add_argument("--probe-tier", choices=["fast", "standard", "full"], default="fast")
+    p_bench.add_argument(
+        "--allow-code-exec",
+        action="store_true",
+        help="Opt in to executing LLM-generated Python inside the sandboxed coding_canary probe",
+    )
     p_bench.add_argument("--dataset", type=str, default=None)
     p_bench.add_argument("--no-gpu-telemetry", action="store_true")
     p_bench.add_argument("--no-prometheus", action="store_true")

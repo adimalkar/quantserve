@@ -34,5 +34,5 @@ Use QuantServe's `--agent` mode for progressive disclosure so you never dump raw
 
 ## Useful Setup Commands
 - `quantserve` — Start the local 3-pane Web UI + OpenAI/Anthropic Shadow & Quota-Saver Proxy (`http://127.0.0.1:8080/v1`).
-- `quantserve init --auto` — Auto-discover local Ollama/vLLM/SGLang/llama.cpp servers and write `quantserve.yaml`.
+- `quantserve init` — Auto-discover local Ollama/vLLM/SGLang/llama.cpp servers and write `quantserve.yaml`.
 - `quantserve plan <hf-model> --gpu <preset> --json` — Analytical VRAM/KV sizing before deploying.

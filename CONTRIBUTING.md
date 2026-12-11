@@ -1,6 +1,25 @@
 # Contributing to QuantServe
 
-QuantServe is an open-source, zero-PyTorch CLI and GitHub Action for sizing, benchmarking, and gating OpenAI-compatible LLM inference servers (`vLLM`, `SGLang`, `Ollama`, `llama.cpp`).
+QuantServe is an open-source, zero-PyTorch toolkit for moving LLM workloads to cheaper models without breaking them. Since v2 it has two halves:
+
+- **Shadow migration (v2):** a drop-in OpenAI and Anthropic proxy that mirrors traffic to a candidate model in the background, a diff engine, a local 3-pane Web Studio UI, a one-line Python SDK, a thin MCP server and a `SKILL.md` for coding agents, plus the token and quota savers.
+- **Sizing, benchmarking and gating (v1):** the `plan`, `bench`, `compare` and `gate` commands and the GitHub Action for OpenAI-compatible inference servers (`vLLM`, `SGLang`, `Ollama`, `llama.cpp`).
+
+## Where Things Live
+
+| Path | What it holds |
+| :--- | :--- |
+| `quantserve/cli/` | The `quantserve` command: `main.py` builds the parsers, `commands.py` runs them |
+| `quantserve/shadow/` | Shadow and canary proxy (`proxy.py`), Anthropic `/v1/messages` support (`anthropic.py`), diff engine, opt-in AI judge, replay, SQLite store, token and quota savers (`token_saver.py`), pricing and settings (`config.py`), Python SDK (`sdk.py`) |
+| `quantserve/web/` | Web Studio UI: `index.html`, `app.js`, `styles.css`. Plain files, no build step |
+| `quantserve/agent/` | Stdio MCP server (`mcp_server.py`), `SKILL.md` and its installer (`skill.py`) |
+| `quantserve/planner/`, `quantserve/hardware/` | Analytical VRAM sizing, config exporters and the GPU catalog |
+| `quantserve/bench/`, `quantserve/probes/` | Live benchmarks and the tool-calling, JSON-schema, coding and long-context probes |
+| `quantserve/workload/` | Trace parsing, workload fingerprints and drift detection |
+| `quantserve/reporting/`, `quantserve/gate/` | HTML and Markdown comparison reports and the CI regression gate |
+| `tests/` | Unit tests and live-HTTP integration tests against local stub servers; no API keys or GPUs needed |
+
+The package version lives in `quantserve/__init__.py` (`__version__`) and `pyproject.toml`. Read it from `quantserve.__version__` instead of writing a version string into code or reports.
 
 ## Local Setup
 
@@ -12,6 +31,18 @@ source .venv/bin/activate
 python -m pip install -e '.[dev]'
 make test PYTHON=python
 ```
+
+## Checks Before a Pull Request
+
+```bash
+make test PYTHON=python                # full unit + live-HTTP integration suite
+node --check quantserve/web/app.js     # syntax check after editing the Web Studio UI (needs Node.js)
+python -m pip install build && make build PYTHON=python   # sdist and wheel, as the "Build package" job does
+```
+
+To run one test file while you work: `PYTHONPATH=. python -m pytest -v tests/test_shadow_core.py`.
+
+If you change a command or flag, update the places that document it: the CLI reference in `README.md` and `quantserve/agent/SKILL.md`, which coding agents follow literally.
 
 ## Pull Request & Evidence Standards
 

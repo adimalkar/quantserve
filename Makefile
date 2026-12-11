@@ -4,7 +4,7 @@ PYTEST ?= $(PYTHON) -m pytest
 .PHONY: help install test build clean
 
 help:
-	@echo "QuantServe v1 Command Suite:"
+	@echo "QuantServe Command Suite:"
 	@echo "  make install          Install editable package with dev dependencies"
 	@echo "  make test             Run full unit + live-HTTP integration test suite"
 	@echo "  make build            Build sdist and wheel distributions"

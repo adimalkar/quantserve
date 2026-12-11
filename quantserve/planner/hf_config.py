@@ -9,6 +9,7 @@ from typing import Any, Dict, Optional
 
 import httpx
 
+from quantserve import __version__
 from quantserve.schemas import ModelSpec
 
 # Curated fallback specs for widely deployed open-weight models (used when offline or gated without HF_TOKEN)
@@ -274,7 +275,7 @@ def parse_hf_config_dict(
 
 def _fetch_hf_config_json(model_id: str, timeout_s: float = 8.0) -> Optional[Dict[str, Any]]:
     url = f"https://huggingface.co/{model_id}/raw/main/config.json"
-    headers = {"User-Agent": "quantserve/1.0"}
+    headers = {"User-Agent": f"quantserve/{__version__}"}
     token = os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN")
     if token:
         headers["Authorization"] = f"Bearer {token}"

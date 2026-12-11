@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -176,3 +177,16 @@ def test_mcp_registry_server_json_and_readme_marker():
     assert manifest["packages"][0]["registryType"] == "pypi"
     assert manifest["packages"][0]["identifier"] == "quantserve"
     assert manifest["packages"][0]["transport"]["type"] == "stdio"
+
+
+def test_skill_md_init_command_is_accepted_by_the_cli(tmp_path: Path, capsys):
+    """Coding agents run SKILL.md commands literally, so the documented `init` must parse."""
+    import shlex
+
+    from quantserve.agent import skill
+
+    skill_md = (Path(skill.__file__).parent / "SKILL.md").read_text(encoding="utf-8")
+    [documented] = re.findall(r"^- `(quantserve init[^`]*)`", skill_md, flags=re.MULTILINE)
+    args = shlex.split(documented)[1:]
+    assert cli_main([*args, "--config", str(tmp_path / "quantserve.yaml"), "--json"]) == 0
+    assert Path(json.loads(capsys.readouterr().out)["saved"]).is_file()

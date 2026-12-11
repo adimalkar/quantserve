@@ -201,6 +201,12 @@ class ShadowConfig(BaseModel):
     canary_fallback_to_primary: bool = True
     max_daily_spend_usd: float = Field(default=2.0, ge=0.0)
     use_cache: bool = True
+    # Third-party token & usage-quota savers (recommended safe defaults)
+    auto_prompt_cache: bool = True
+    loop_guard_max_identical: int = Field(default=3, ge=0, le=50)
+    primary_cache_ttl_s: int = Field(default=0, ge=0, le=86400)
+    offload_auxiliary: bool = False
+    quota_fallback_to_candidate: bool = False
     redact_pii: bool = False
     monthly_request_volume: int = Field(default=100_000, ge=100)
     db_path: str = ".quantserve/captures.db"

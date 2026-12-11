@@ -123,22 +123,44 @@ class CaptureStore:
                     spend_usd REAL NOT NULL DEFAULT 0.0
                 );
 
+                CREATE TABLE IF NOT EXISTS savings_ledger (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    day TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    tokens_saved INTEGER NOT NULL DEFAULT 0,
+                    cost_saved_usd REAL NOT NULL DEFAULT 0.0,
+                    model TEXT NOT NULL DEFAULT '',
+                    detail TEXT NOT NULL DEFAULT ''
+                );
+
                 CREATE INDEX IF NOT EXISTS idx_captures_created ON captures(created_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_shadow_capture ON shadow_results(capture_id);
                 CREATE INDEX IF NOT EXISTS idx_shadow_status ON shadow_results(diff_status, failure_type);
+                CREATE INDEX IF NOT EXISTS idx_savings_day ON savings_ledger(day, event_type);
                 """
             )
             self._conn.commit()
 
     # --- Content-Addressed Cache ---
-    def get_cached_response(self, cache_key: str) -> Optional[Dict[str, Any]]:
+    def get_cached_response(self, cache_key: str, max_age_s: Optional[float] = None) -> Optional[Dict[str, Any]]:
         with self._lock:
             row = self._conn.execute(
-                "SELECT response_json FROM response_cache WHERE cache_key = ?",
+                "SELECT created_at, response_json FROM response_cache WHERE cache_key = ?",
                 (cache_key,),
             ).fetchone()
             if not row:
                 return None
+            if max_age_s is not None and max_age_s > 0:
+                try:
+                    created = datetime.fromisoformat(str(row["created_at"]))
+                    if created.tzinfo is None:
+                        created = created.replace(tzinfo=timezone.utc)
+                    age_s = (datetime.now(timezone.utc) - created).total_seconds()
+                    if age_s > float(max_age_s):
+                        return None
+                except ValueError:
+                    return None
             return json.loads(row["response_json"])
 
     def put_cached_response(self, cache_key: str, response: Dict[str, Any]) -> None:
@@ -178,6 +200,68 @@ class CaptureStore:
             )
             self._conn.commit()
             return self.get_today_spend_usd()
+
+    # --- Token & Quota Savings Ledger ---
+    def record_savings_event(
+        self,
+        event_type: str,
+        tokens_saved: int = 0,
+        cost_saved_usd: float = 0.0,
+        model: str = "",
+        detail: str = "",
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO savings_ledger (created_at, day, event_type, tokens_saved, cost_saved_usd, model, detail)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    _utc_now_iso(),
+                    _utc_today(),
+                    str(event_type),
+                    max(0, int(tokens_saved)),
+                    max(0.0, float(cost_saved_usd)),
+                    str(model or ""),
+                    str(detail or "")[:240],
+                ),
+            )
+            self._conn.commit()
+
+    def get_savings_summary(self) -> Dict[str, Any]:
+        today = _utc_today()
+        with self._lock:
+            totals = self._conn.execute(
+                "SELECT COALESCE(SUM(tokens_saved), 0) AS t, COALESCE(SUM(cost_saved_usd), 0.0) AS c FROM savings_ledger"
+            ).fetchone()
+            today_row = self._conn.execute(
+                "SELECT COALESCE(SUM(tokens_saved), 0) AS t, COALESCE(SUM(cost_saved_usd), 0.0) AS c FROM savings_ledger WHERE day = ?",
+                (today,),
+            ).fetchone()
+            counts = {
+                str(r["event_type"]): int(r["cnt"])
+                for r in self._conn.execute(
+                    "SELECT event_type, COUNT(*) AS cnt FROM savings_ledger GROUP BY event_type"
+                ).fetchall()
+            }
+            last_bust = self._conn.execute(
+                "SELECT detail FROM savings_ledger WHERE event_type = 'prefix_bust_warning' ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+
+        return {
+            "total_tokens_saved": int(totals["t"] or 0),
+            "total_cost_saved_usd": round(float(totals["c"] or 0.0), 4),
+            "today_tokens_saved": int(today_row["t"] or 0),
+            "today_cost_saved_usd": round(float(today_row["c"] or 0.0), 4),
+            "primary_cache_hits": counts.get("primary_cache_hit", 0),
+            "loops_blocked": counts.get("loop_blocked", 0),
+            "auxiliary_offloads": counts.get("auxiliary_offload", 0),
+            "prompt_cache_injections": counts.get("prompt_cache_injected", 0),
+            "prompt_cache_read_events": counts.get("prompt_cache_read", 0),
+            "quota_fallbacks": counts.get("quota_fallback", 0),
+            "prefix_bust_warnings": counts.get("prefix_bust_warning", 0),
+            "last_prefix_bust_detail": str(last_bust["detail"]) if last_bust else None,
+        }
 
     # --- Captures & Shadow Results ---
     def insert_capture(
@@ -727,6 +811,7 @@ class CaptureStore:
             "today_shadow_spend_usd": round(self.get_today_spend_usd(), 4),
             "failure_clusters": sorted_clusters,
             "structural_issues": {"json_failures": json_total, "tool_failures": tool_total},
+            "quota_saved": self.get_savings_summary(),
         }
 
     def iter_captures_for_replay(

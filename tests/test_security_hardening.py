@@ -196,3 +196,121 @@ def test_coding_canary_sandbox_scrubs_env_and_cli_requires_allow_code_exec(monke
     assert rc == 1
     captured = capsys.readouterr()
     assert "--allow-code-exec" in captured.err
+
+
+@pytest.mark.asyncio
+async def test_pii_redaction_covers_cache_upload_playground_and_cache_key_params(tmp_path: Path):
+    import asyncio
+    import sqlite3
+
+    from quantserve.shadow.proxy import STATE_KEY
+    from quantserve.shadow.store import make_cache_key
+
+    # 1. make_cache_key must distinguish max_tokens, response_format, and tool_choice
+    msgs = [{"role": "user", "content": "hi"}]
+    k_base = make_cache_key("http://x/v1", "m", msgs)
+    k_mt = make_cache_key("http://x/v1", "m", msgs, max_tokens=100)
+    k_rf = make_cache_key("http://x/v1", "m", msgs, response_format={"type": "json_object"})
+    k_tc = make_cache_key("http://x/v1", "m", msgs, tool_choice="required")
+    assert len({k_base, k_mt, k_rf, k_tc}) == 4
+
+    # 2. Spin up a local mock server returning PII in both content and tool_calls
+    pii_email = "alice.secret@example.com"
+    pii_key = "sk-live-secret9876543210abcd"
+
+    class PIIHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            _ = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            raw = json.dumps(
+                {
+                    "id": "cmpl-pii",
+                    "model": "pii-model",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": f"Contact {pii_email} with key {pii_key}",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "send_email",
+                                            "arguments": json.dumps({"to": pii_email, "token": pii_key}),
+                                        },
+                                    }
+                                ],
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 12},
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), PIIHandler)
+    url = f"http://127.0.0.1:{srv.server_address[1]}/v1"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    db_path = tmp_path / "pii.db"
+    store = CaptureStore(db_path)
+    cfg = ShadowConfig(
+        primary=EndpointTarget(label="Primary", base_url=url, model="gpt-4o"),
+        candidates=[EndpointTarget(label="Cand", base_url=url, model="qwen")],
+        db_path=str(db_path),
+        redact_pii=True,
+        use_cache=True,
+        primary_cache_ttl_s=60,
+    )
+    app = create_shadow_app(config=cfg, store=store)
+
+    try:
+        async with TestClient(TestServer(app)) as client:
+            # Live proxy request with PII (primary + shadow mirror + cache enabled)
+            r1 = await client.post(
+                "/v1/chat/completions",
+                json={"model": "gpt-4o", "messages": [{"role": "user", "content": f"Email {pii_email}"}]},
+            )
+            assert r1.status == 200
+            # Live caller still receives uncorrupted primary reply
+            assert pii_email in (await r1.json())["choices"][0]["message"]["content"]
+
+            state = app[STATE_KEY]
+            if state.bg_tasks:
+                await asyncio.gather(*list(state.bg_tasks))
+
+            # Playground + Upload with PII
+            assert (await client.post("/api/playground", json={"prompt": f"Check {pii_email}"})).status == 200
+            jsonl_line = json.dumps(
+                {
+                    "messages": [{"role": "user", "content": f"Hi {pii_email}"}],
+                    "expected_content": f"Reply for {pii_email} ({pii_key})",
+                    "expected_tool_calls": [{"function": {"name": "notify", "arguments": json.dumps({"email": pii_email})}}],
+                }
+            )
+            assert (
+                await client.post("/api/upload", json={"filename": "p.jsonl", "content": jsonl_line, "run_replay": False})
+            ).status == 200
+
+        # Inspect EVERY row across captures, shadow_results, and response_cache directly in SQLite!
+        conn = sqlite3.connect(str(db_path))
+        try:
+            for tbl in ("captures", "shadow_results", "response_cache"):
+                dump = json.dumps(conn.execute(f"SELECT * FROM {tbl}").fetchall())
+                assert pii_email not in dump, f"Raw email leaked into SQLite table '{tbl}'"
+                assert pii_key not in dump, f"Raw API key leaked into SQLite table '{tbl}'"
+        finally:
+            conn.close()
+    finally:
+        store.close()
+        srv.shutdown()
+        srv.server_close()

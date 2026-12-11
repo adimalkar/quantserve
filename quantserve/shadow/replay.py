@@ -41,14 +41,27 @@ async def call_candidate_once(
     max_daily_spend_usd: float = 2.0,
     timeout_s: float = 90.0,
     fallback_api_key: Optional[str] = None,
+    redact_pii: bool = False,
+    cache_ttl_s: Optional[int] = None,
+    response_format: Optional[Any] = None,
+    tool_choice: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """Invoke a candidate OpenAI-compatible or Anthropic endpoint with SQLite caching and spend guard."""
     use_anthropic = is_anthropic_endpoint(target.base_url, target.protocol)
     target_url = anthropic_messages_url(target.base_url) if use_anthropic else normalize_v1_url(target.base_url)
-    cache_key = make_cache_key(target_url, target.model, messages, tools, temperature)
+    cache_key = make_cache_key(
+        target_url,
+        target.model,
+        messages,
+        tools,
+        temperature,
+        max_tokens=max_tokens,
+        response_format=response_format,
+        tool_choice=tool_choice,
+    )
 
     if use_cache:
-        cached = store.get_cached_response(cache_key)
+        cached = store.get_cached_response(cache_key, max_age_s=cache_ttl_s)
         if cached is not None:
             return {**cached, "from_cache": True}
 
@@ -98,6 +111,10 @@ async def call_candidate_once(
             payload["temperature"] = temperature
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
+        if response_format is not None:
+            payload["response_format"] = response_format
+        if tool_choice is not None:
+            payload["tool_choice"] = tool_choice
 
     t0 = time.perf_counter()
     try:
@@ -159,7 +176,16 @@ async def call_candidate_once(
             "from_cache": False,
         }
         if use_cache:
-            store.put_cached_response(cache_key, result)
+            cached_payload = (
+                {
+                    **result,
+                    "content": redact_payload(result["content"]),
+                    "tool_calls": redact_payload(result["tool_calls"]),
+                }
+                if redact_pii
+                else result
+            )
+            store.put_cached_response(cache_key, cached_payload)
         return result
     except Exception as exc:
         e2e_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -204,6 +230,7 @@ async def mirror_capture_to_candidates(
             temperature=temperature,
             use_cache=config.use_cache,
             max_daily_spend_usd=config.max_daily_spend_usd,
+            redact_pii=config.redact_pii,
         )
         content_to_store = redact_payload(res["content"]) if config.redact_pii else res["content"]
         tc_to_store = redact_payload(res["tool_calls"]) if config.redact_pii else res["tool_calls"]

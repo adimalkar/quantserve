@@ -317,6 +317,11 @@ def create_shadow_app(
         if not cfg.candidates:
             return None
         cand = cfg.candidates[0]
+        live_use_cache = (
+            cfg.primary_cache_ttl_s > 0
+            and not cfg.redact_pii
+            and (temperature is None or float(temperature) <= 0.2)
+        )
         res = await call_candidate_once(
             target=cand,
             messages=messages,
@@ -324,8 +329,10 @@ def create_shadow_app(
             tools=tools,
             temperature=temperature,
             max_tokens=max_tokens,
-            use_cache=cfg.use_cache,
+            use_cache=live_use_cache,
+            cache_ttl_s=cfg.primary_cache_ttl_s if live_use_cache else None,
             max_daily_spend_usd=cfg.max_daily_spend_usd,
+            redact_pii=cfg.redact_pii,
         )
         if not res.get("ok"):
             return None
@@ -421,9 +428,19 @@ def create_shadow_app(
                 )
 
         # 2. Opt-in Primary Exact-Match TTL Cache (0 upstream tokens on deterministic retries)
+        # Skip persisting raw primary cache entries when redact_pii=True so unredacted PII never hits SQLite.
         primary_cache_key: Optional[str] = None
-        if cfg.primary_cache_ttl_s > 0 and (temperature is None or float(temperature) <= 0.2):
-            primary_cache_key = make_cache_key(f"primary:openai:{v1_url}", req_model, messages, tools, temperature)
+        if cfg.primary_cache_ttl_s > 0 and not cfg.redact_pii and (temperature is None or float(temperature) <= 0.2):
+            primary_cache_key = make_cache_key(
+                f"primary:openai:{v1_url}",
+                req_model,
+                messages,
+                tools,
+                temperature,
+                max_tokens=max_tokens,
+                response_format=body.get("response_format"),
+                tool_choice=body.get("tool_choice"),
+            )
             cached_primary = state.store.get_cached_response(primary_cache_key, max_age_s=cfg.primary_cache_ttl_s)
             if cached_primary is not None:
                 c_ptok = int(cached_primary.get("prompt_tokens") or estimate_prompt_tokens(messages, tools))
@@ -842,8 +859,16 @@ def create_shadow_app(
 
         # 2. Opt-in Primary Exact-Match TTL Cache (Anthropic)
         anth_cache_key: Optional[str] = None
-        if cfg.primary_cache_ttl_s > 0 and (temperature is None or float(temperature) <= 0.2):
-            anth_cache_key = make_cache_key(f"primary:anthropic:{post_url}", req_model, messages, tools, temperature)
+        if cfg.primary_cache_ttl_s > 0 and not cfg.redact_pii and (temperature is None or float(temperature) <= 0.2):
+            anth_cache_key = make_cache_key(
+                f"primary:anthropic:{post_url}",
+                req_model,
+                messages,
+                tools,
+                temperature,
+                max_tokens=max_tokens,
+                tool_choice=body.get("tool_choice"),
+            )
             cached_anth = state.store.get_cached_response(anth_cache_key, max_age_s=cfg.primary_cache_ttl_s)
             if cached_anth is not None:
                 c_in = int(cached_anth.get("prompt_tokens") or estimate_prompt_tokens(messages, tools, system=body.get("system")))
@@ -1245,7 +1270,7 @@ def create_shadow_app(
             messages=redact_payload(messages) if cfg.redact_pii else messages,
             temperature=temperature,
             primary_content=redact_payload(p_res["content"]) if cfg.redact_pii else p_res["content"],
-            primary_tool_calls=p_res["tool_calls"],
+            primary_tool_calls=redact_payload(p_res["tool_calls"]) if cfg.redact_pii else p_res["tool_calls"],
             primary_ttft_ms=p_res["ttft_ms"],
             primary_e2e_ms=p_res["e2e_ms"],
             primary_prompt_tokens=p_res["prompt_tokens"],
@@ -1284,8 +1309,12 @@ def create_shadow_app(
                 primary_model=row["primary_model"],
                 messages=redact_payload(row["messages"]) if state.config.redact_pii else row["messages"],
                 tools=row.get("tools"),
-                primary_content=row["expected_content"],
-                primary_tool_calls=row.get("expected_tool_calls"),
+                primary_content=redact_payload(row["expected_content"]) if state.config.redact_pii else row["expected_content"],
+                primary_tool_calls=(
+                    redact_payload(row.get("expected_tool_calls"))
+                    if state.config.redact_pii
+                    else row.get("expected_tool_calls")
+                ),
                 primary_e2e_ms=500.0,
                 primary_cost_usd=0.002,
             )

@@ -27,19 +27,25 @@ def make_cache_key(
     messages: List[Dict[str, Any]],
     tools: Optional[List[Dict[str, Any]]] = None,
     temperature: Optional[float] = None,
+    max_tokens: Optional[int] = None,
+    response_format: Optional[Any] = None,
+    tool_choice: Optional[Any] = None,
 ) -> str:
     """Content-addressed SHA256 key for Promptfoo-style zero-cost replay caching."""
-    blob = json.dumps(
-        {
-            "u": base_url.strip().rstrip("/"),
-            "m": model.strip(),
-            "msg": messages,
-            "t": tools or [],
-            "temp": temperature,
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    )
+    payload: Dict[str, Any] = {
+        "u": base_url.strip().rstrip("/"),
+        "m": model.strip(),
+        "msg": messages,
+        "t": tools or [],
+        "temp": temperature,
+    }
+    if max_tokens is not None:
+        payload["max_tokens"] = max_tokens
+    if response_format is not None:
+        payload["response_format"] = response_format
+    if tool_choice is not None:
+        payload["tool_choice"] = tool_choice
+    blob = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 

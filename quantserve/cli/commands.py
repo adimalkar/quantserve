@@ -42,6 +42,7 @@ from quantserve.shadow.config import (
     ShadowConfig,
     discover_local_servers,
     load_shadow_config,
+    redact_payload,
     save_shadow_config,
 )
 from quantserve.shadow.demo_data import load_demo_dataset
@@ -293,10 +294,14 @@ def cmd_replay(args: Any) -> int:
                     primary_label=row["primary_model"],
                     primary_url="uploaded://logs",
                     primary_model=row["primary_model"],
-                    messages=row["messages"],
+                    messages=redact_payload(row["messages"]) if cfg.redact_pii else row["messages"],
                     tools=row.get("tools"),
-                    primary_content=row["expected_content"],
-                    primary_tool_calls=row.get("expected_tool_calls"),
+                    primary_content=redact_payload(row["expected_content"]) if cfg.redact_pii else row["expected_content"],
+                    primary_tool_calls=(
+                        redact_payload(row.get("expected_tool_calls"))
+                        if cfg.redact_pii
+                        else row.get("expected_tool_calls")
+                    ),
                 )
 
         if getattr(args, "candidate_url", None) and getattr(args, "candidate_model", None):

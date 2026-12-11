@@ -16,6 +16,7 @@ for migrating and stretching quotas across **multi-model harnesses** (OpenCode, 
 [![License: MIT](https://img.shields.io/badge/license-MIT-22C55E.svg)](LICENSE)
 [![Zero Infra](https://img.shields.io/badge/infra-SQLite%20only%20%7C%200%20PyTorch-0EA5E9)](#why-quantserve)
 [![Protocols](https://img.shields.io/badge/protocols-OpenAI%20%2B%20Anthropic%20%2B%20MCP-8B5CF6)](#plug-into-any-stack)
+[![Good First Issues](https://img.shields.io/github/issues/adimalkar/quantserve/good%20first%20issue?color=7057ff&label=good%20first%20issues)](https://github.com/adimalkar/quantserve/issues?q=is%3Aopen+is%3Aissue+label%3A%22good+first+issue%22)
 
 [30s Quickstart](#quickstart-30-seconds) •
 [How It Works](#how-it-works) •
@@ -23,6 +24,7 @@ for migrating and stretching quotas across **multi-model harnesses** (OpenCode, 
 [Token & Quota Savers](#built-to-protect-your-api--token-budgets) •
 [Why QuantServe](#why-quantserve) •
 [FAQ](#frequently-asked-questions) •
+[Contribute](#development--contributing) •
 [llms.txt](llms.txt)
 
 <br />
@@ -382,6 +384,12 @@ Point your harness's custom OpenAI or Anthropic base URL at QuantServe (`http://
 
 ## Development & Contributing
 
+**Contributions are warmly welcome!** Whether you want to fix a bug, add a new provider preset or harness integration, polish the Web Studio UI, or suggest an improvement—we would really appreciate your help:
+
+- 🌱 **New to the codebase?** Pick up a scoped [**`good first issue`**](https://github.com/adimalkar/quantserve/issues?q=is%3Aopen+is%3Aissue+label%3A%22good+first+issue%22) (no API keys or GPU required to test locally).
+- 🛠️ **Want to tackle something deeper?** Browse [**all open issues**](https://github.com/adimalkar/quantserve/issues) and drop a quick comment to claim one.
+- 💡 **Have an idea, harness request, or bug report?** [**Open an issue**](https://github.com/adimalkar/quantserve/issues/new/choose) to suggest improvements to the project.
+
 ```bash
 git clone https://github.com/adimalkar/quantserve.git
 cd quantserve
@@ -390,7 +398,6 @@ pip install -e '.[dev]'
 make test PYTHON=python
 ```
 
-Contributions, new provider presets, diff rules, and domain probes are welcome—see [CONTRIBUTING.md](CONTRIBUTING.md).
-If QuantServe saves you time or cuts your LLM bill, consider giving it a **★ Star** on GitHub!
+See [CONTRIBUTING.md](CONTRIBUTING.md) for PR guidelines. If QuantServe saves you time, cuts your LLM bill, or protects your agent quota, consider giving it a **★ Star** on GitHub!
 
 MIT License — see [LICENSE](LICENSE).

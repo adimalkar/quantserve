@@ -2,14 +2,19 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
+import os
 from pathlib import Path
 import random
+import re
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import urlparse
 
 from aiohttp import web
 import httpx
+from pydantic import ValidationError
 
 from quantserve.shadow.anthropic import (
     ANTHROPIC_DEFAULT_BASE_URL,
@@ -53,6 +58,64 @@ from quantserve.shadow.token_saver import (
 )
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+
+_LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_SAFE_API_KEY_ENV_RE = re.compile(r"^[A-Z][A-Z0-9_]*_API_KEY$")
+_V1_CORS_ALLOW_HEADERS = "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta, HTTP-Referer, X-Title"
+
+
+def _is_loopback_host(host: str) -> bool:
+    raw = (host or "").strip().lower()
+    if raw.startswith("["):
+        end = raw.find("]")
+        hostname = raw[1:end] if end != -1 else raw
+    else:
+        hostname = raw.split(":", 1)[0]
+    return hostname in _LOOPBACK_HOSTS
+
+
+def _extract_host_and_port(netloc: str) -> Tuple[str, Optional[int]]:
+    parsed = urlparse(f"http://{netloc}")
+    return (parsed.hostname or "").lower(), parsed.port
+
+
+def _is_same_origin(origin: str, request: web.Request) -> bool:
+    try:
+        o = urlparse(origin.strip())
+    except ValueError:
+        return False
+    if o.scheme not in {"http", "https"} or not o.netloc:
+        return False
+    req_host, req_port = _extract_host_and_port(request.host)
+    orig_host = (o.hostname or "").lower()
+    orig_port = o.port
+    if orig_host == req_host and orig_port == req_port:
+        return True
+    # Allow localhost <-> 127.0.0.1 on identical port during local Studio sessions
+    if orig_host in _LOOPBACK_HOSTS and req_host in _LOOPBACK_HOSTS and orig_port == req_port:
+        return True
+    return False
+
+
+def _validate_api_key_env_name(name: str) -> Optional[str]:
+    cleaned = (name or "").strip()
+    if not cleaned:
+        return None
+    if not _SAFE_API_KEY_ENV_RE.match(cleaned):
+        return (
+            f"Invalid api_key_env '{cleaned}'. For security, environment variable names set via /api/config "
+            "must match *_API_KEY (e.g. OPENAI_API_KEY, OPENROUTER_API_KEY)."
+        )
+    return None
+
+
+def _hosts_match(url_a: str, url_b: str) -> bool:
+    try:
+        ha = (urlparse(url_a).hostname or "").lower()
+        hb = (urlparse(url_b).hostname or "").lower()
+        return bool(ha and hb and ha == hb)
+    except ValueError:
+        return False
 
 
 def _accumulate_stream_tool_calls(acc: Dict[int, Dict[str, Any]], deltas: List[Dict[str, Any]]) -> None:
@@ -124,8 +187,71 @@ def create_shadow_app(
 ) -> web.Application:
     """Build the unified aiohttp app serving Shadow Proxy (/v1/*), REST API (/api/*), and Web UI (/)."""
     state = ShadowServerState(config=config, store=store, config_path=config_path)
-    app = web.Application(client_max_size=16 * 1024 * 1024)
+
+    @web.middleware
+    async def security_and_cors_middleware(request: web.Request, handler: Any) -> web.StreamResponse:
+        path = request.path
+
+        # 1. Drop-in OpenAI/Anthropic proxy (/v1/*): allow browser CORS preflight
+        if path.startswith("/v1/"):
+            if request.method == "OPTIONS":
+                return web.Response(
+                    status=204,
+                    headers={
+                        "Access-Control-Allow-Origin": "*",
+                        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+                        "Access-Control-Allow-Headers": _V1_CORS_ALLOW_HEADERS,
+                        "Access-Control-Max-Age": "600",
+                    },
+                )
+            return await handler(request)
+
+        # 2. Local admin/UI REST API (/api/*): strict same-origin, anti-CSRF, anti-DNS-rebinding & optional token
+        if path.startswith("/api/"):
+            if request.method == "OPTIONS":
+                return web.json_response({"error": "CORS preflight not permitted on /api/*"}, status=403)
+
+            # Anti-DNS-rebinding when bound to loopback
+            if _is_loopback_host(state.config.host) and request.host and not _is_loopback_host(request.host):
+                return web.json_response({"error": "Invalid Host header for loopback admin API"}, status=403)
+
+            # Anti-CSRF: reject cross-site Fetch metadata or cross-origin Origin headers
+            sec_fetch_site = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sec_fetch_site == "cross-site":
+                return web.json_response({"error": "Cross-site request to /api/* blocked"}, status=403)
+
+            origin = request.headers.get("Origin")
+            if origin and not _is_same_origin(origin, request):
+                return web.json_response({"error": "Cross-origin request to /api/* blocked"}, status=403)
+
+            # Enforce strict JSON Content-Type on mutating requests with a body (blocks text/plain no-cors CSRF)
+            if request.method in {"POST", "PUT", "PATCH", "DELETE"} and request.can_read_body:
+                ctype = (request.content_type or "").lower()
+                if ctype != "application/json":
+                    return web.json_response(
+                        {"error": "Content-Type must be application/json for /api/* mutations"},
+                        status=415,
+                    )
+
+            # Optional bearer token protection (recommended whenever binding beyond localhost / Docker)
+            admin_token = os.environ.get("QUANTSERVE_ADMIN_TOKEN", "").strip()
+            if admin_token and path != "/api/health":
+                auth_hdr = request.headers.get("Authorization", "")
+                supplied = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else request.headers.get("X-QuantServe-Token", "").strip()
+                if not supplied or not hmac.compare_digest(supplied, admin_token):
+                    return web.json_response({"error": "Unauthorized: valid QUANTSERVE_ADMIN_TOKEN required"}, status=401)
+
+        return await handler(request)
+
+    app = web.Application(client_max_size=16 * 1024 * 1024, middlewares=[security_and_cors_middleware])
     app[STATE_KEY] = state
+
+    async def _attach_v1_cors(request: web.Request, response: web.StreamResponse) -> None:
+        if request.path.startswith("/v1/"):
+            response.headers.setdefault("Access-Control-Allow-Origin", "*")
+            response.headers.setdefault("Access-Control-Expose-Headers", "X-QuantServe-Capture-Id, X-QuantServe-Route")
+
+    app.on_response_prepare.append(_attach_v1_cors)
 
     async def on_cleanup(_app: web.Application) -> None:
         if state.bg_tasks:
@@ -359,7 +485,9 @@ def create_shadow_app(
             canary = cfg.candidates[0]
             canary_v1 = normalize_v1_url(canary.base_url)
             canary_headers: Dict[str, str] = {"Content-Type": "application/json", **openrouter_extra_headers(canary_v1)}
-            c_key = canary.resolved_api_key(fallback_header=request.headers.get("Authorization"))
+            # Never forward Primary's Authorization token to a different third-party/local host!
+            same_host_fallback = request.headers.get("Authorization") if _hosts_match(canary_v1, v1_url) else None
+            c_key = canary.resolved_api_key(fallback_header=same_host_fallback)
             if c_key:
                 canary_headers["Authorization"] = f"Bearer {c_key}"
             canary_body = {**upstream_body, "model": canary.model}
@@ -1023,7 +1151,27 @@ def create_shadow_app(
         )
 
     async def api_set_config(request: web.Request) -> web.Response:
-        body = await request.json()
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "Config payload must be a JSON object"}, status=400)
+
+        # Restrict api_key_env names set over HTTP to *_API_KEY to prevent arbitrary host env-var exfiltration
+        primary_in = body.get("primary")
+        if isinstance(primary_in, dict) and "api_key_env" in primary_in:
+            err = _validate_api_key_env_name(str(primary_in.get("api_key_env") or ""))
+            if err:
+                return web.json_response({"error": err}, status=400)
+        cands_in = body.get("candidates")
+        if isinstance(cands_in, list):
+            for raw_c in cands_in:
+                if isinstance(raw_c, dict) and "api_key_env" in raw_c:
+                    err = _validate_api_key_env_name(str(raw_c.get("api_key_env") or ""))
+                    if err:
+                        return web.json_response({"error": err}, status=400)
+
         merged = state.config.model_dump(mode="json")
         for key in (
             "primary",
@@ -1043,7 +1191,10 @@ def create_shadow_app(
         ):
             if key in body:
                 merged[key] = body[key]
-        new_cfg = ShadowConfig.model_validate(merged)
+        try:
+            new_cfg = ShadowConfig.model_validate(merged)
+        except ValidationError as exc:
+            return web.json_response({"error": f"Invalid configuration: {exc.errors()[0]['msg']}"}, status=400)
         # Preserve in-memory session API keys if passed cleanly (never saved to YAML/SQLite)
         if isinstance(body.get("primary"), dict) and body["primary"].get("api_key"):
             new_cfg.primary.api_key = str(body["primary"]["api_key"])

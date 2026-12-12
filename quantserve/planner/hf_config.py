@@ -189,6 +189,11 @@ KNOWN_MODELS: Dict[str, ModelSpec] = {
 }
 
 
+def _expert_count(cfg: Dict[str, Any]) -> int:
+    """Return the number of routed experts stored in the weights, not active per token."""
+    return int(cfg.get("num_local_experts") or cfg.get("n_routed_experts") or cfg.get("num_experts") or 1)
+
+
 def _estimate_params_from_config(cfg: Dict[str, Any]) -> float:
     """Compute parameter count (in billions) directly from Transformer architecture dimensions."""
     hidden = int(cfg["hidden_size"])
@@ -209,7 +214,7 @@ def _estimate_params_from_config(cfg: Dict[str, Any]) -> float:
     attn_per_layer = (hidden * q_dim) + (2 * hidden * kv_dim) + (q_dim * hidden)
 
     # FFN (SwiGLU 3 matrices: gate, up, down)
-    num_experts = int(cfg.get("num_local_experts") or cfg.get("n_routed_experts") or 1)
+    num_experts = _expert_count(cfg)
     moe_intermediate = int(cfg.get("moe_intermediate_size") or intermediate)
     if num_experts > 1:
         ffn_per_layer = num_experts * 3 * hidden * moe_intermediate
@@ -243,7 +248,7 @@ def parse_hf_config_dict(
     vocab = int(text_cfg.get("vocab_size", 32000))
     max_pos = int(text_cfg.get("max_position_embeddings", 8192))
 
-    num_experts = int(text_cfg.get("num_local_experts") or text_cfg.get("n_routed_experts") or 1)
+    num_experts = _expert_count(text_cfg)
     active_experts = int(text_cfg.get("num_experts_per_tok") or 1)
     is_moe = num_experts > 1
 

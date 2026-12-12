@@ -139,3 +139,51 @@ def test_exporters_are_valid_and_portable():
     assert container["resources"]["limits"]["nvidia.com/gpu"] == "2"
     assert "readinessProbe" in container
     assert "livenessProbe" in container
+
+
+def test_qwen3_moe_uses_all_experts_for_weights():
+    cfg = {
+        "architectures": ["Qwen3MoeForCausalLM"],
+        "hidden_size": 2048, "intermediate_size": 6144, "moe_intermediate_size": 768,
+        "num_hidden_layers": 48, "num_attention_heads": 32, "head_dim": 128,
+        "num_key_value_heads": 4, "vocab_size": 151936,
+        "num_experts": 128, "num_experts_per_tok": 8,
+    }
+    model = parse_hf_config_dict("Qwen/Qwen3-30B-A3B", cfg)
+    assert model.is_moe and (model.num_experts, model.num_active_experts) == (128, 8)
+    assert model.params_billion == pytest.approx(30.52)
+    nested = parse_hf_config_dict("test/vlm", {"text_config": cfg}, params_override_b=31.0)
+    assert (nested.num_experts, nested.params_billion) == (128, 31.0)
+
+
+def test_plan_uses_smallest_fitting_tp_for_each_precision():
+    model = resolve_model_spec("Qwen/Qwen2.5-7B-Instruct", allow_network=False)
+    node = get_gpu_spec("h100", gpu_count=8)
+    plan = build_plan(model, node, context_len=2048, target_concurrency=4)
+    assert plan.recommended.tensor_parallel_size == 1
+    assert plan.recommended.quantization == "bf16"
+    for cfg in [plan.recommended, *plan.alternatives]:
+        assert cfg.tensor_parallel_size == 1
+        assert cfg.vram_headroom_gb == pytest.approx(
+            node.vram_gb * cfg.gpu_memory_utilization - cfg.total_estimated_vram_gb, abs=0.001
+        )
+
+    # Retain the precision ladder even if a smaller low-precision deployment fits.
+    two_needed = build_plan(model, get_gpu_spec("rtx_3060_12gb", gpu_count=8),
+                            context_len=2048, target_concurrency=4)
+    assert two_needed.recommended.quantization == "bf16"
+    assert two_needed.recommended.tensor_parallel_size == 2
+    assert any(c.quantization == "awq" and c.tensor_parallel_size == 1 for c in two_needed.alternatives)
+
+
+def test_plan_does_not_budget_gpus_that_cannot_join_the_tp_group():
+    model = resolve_model_spec("Qwen/Qwen2.5-32B-Instruct", allow_network=False)
+    node = get_gpu_spec("rtx_3060_12gb", gpu_count=3)
+    # Only TP=1 or 2 can divide the model's heads. A third GPU cannot fund KV cache.
+    cfg = build_plan(model, node, context_len=4096, target_concurrency=16).recommended
+    assert cfg.tensor_parallel_size == 2
+    assert cfg.max_num_seqs < 16
+    assert cfg.vram_headroom_gb == pytest.approx(
+        2 * node.vram_gb * 0.90 - cfg.total_estimated_vram_gb, abs=0.001
+    )
+    assert cfg.fits_hardware

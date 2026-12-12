@@ -116,7 +116,6 @@ def build_plan(
 ) -> PlanResult:
     """Analytically size valid quantization + KV-cache + TP configurations for a model & GPU."""
     effective_ctx = min(context_len, model.max_position_embeddings)
-    usable_vram_gb = hardware.total_vram_gb * gpu_memory_utilization
 
     # Candidate precision ladder ordered by quality preservation (highest precision first)
     quant_candidates = ["bf16" if hardware.supports_bf16 else "fp16"]
@@ -140,7 +139,6 @@ def build_plan(
         tp for tp in _valid_tp_sizes(hardware.gpu_count)
         if tp == 1 or (model.num_kv_heads % tp == 0 and model.num_attention_heads % tp == 0)
     ] or [1]
-    tp_size = max(tp_options)
 
     evaluated: List[PlannedConfig] = []
     for quant in quant_candidates:
@@ -149,15 +147,21 @@ def build_plan(
         for kv_dtype in kv_candidates:
             if kv_dtype == "fp8" and not hardware.supports_fp8:
                 continue
-            weights_gb, kv_gb, act_gb, total_gb = estimate_vram_breakdown(
-                model=model,
-                quantization=quant,
-                kv_cache_dtype=kv_dtype,
-                context_len=effective_ctx,
-                max_num_seqs=target_concurrency,
-                tensor_parallel_size=tp_size,
-            )
-            headroom_gb = round(usable_vram_gb - total_gb, 3)
+            # Try the smallest legal group for this precision first. If none fits,
+            # keep the largest legal group for the reduced-concurrency fallback.
+            for tp_size in tp_options:
+                usable_vram_gb = hardware.vram_gb * tp_size * gpu_memory_utilization
+                weights_gb, kv_gb, act_gb, total_gb = estimate_vram_breakdown(
+                    model=model,
+                    quantization=quant,
+                    kv_cache_dtype=kv_dtype,
+                    context_len=effective_ctx,
+                    max_num_seqs=target_concurrency,
+                    tensor_parallel_size=tp_size,
+                )
+                headroom_gb = round(usable_vram_gb - total_gb, 3)
+                if headroom_gb >= 0.0:
+                    break
             fits = headroom_gb >= 0.0
 
             notes: List[str] = []
@@ -202,6 +206,8 @@ def build_plan(
     else:
         # Nothing fits at target_concurrency: pick lowest-VRAM candidate and compute safe max_num_seqs
         lowest = min(evaluated, key=lambda c: c.total_estimated_vram_gb)
+        tp_size = lowest.tensor_parallel_size
+        usable_vram_gb = hardware.vram_gb * tp_size * gpu_memory_utilization
         kv_per_seq_gb = (kv_bytes_per_token(model, lowest.kv_cache_dtype) * effective_ctx) / (1024.0 ** 3)
         remaining_for_kv = usable_vram_gb - lowest.weight_vram_gb - lowest.activation_overhead_gb
         if remaining_for_kv > 0 and kv_per_seq_gb > 0:

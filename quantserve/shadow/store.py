@@ -49,6 +49,17 @@ def make_cache_key(
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
+def _effective_diff(row: sqlite3.Row) -> tuple[str, str]:
+    """Keep the summary and its capture filters aligned without changing the stored diff."""
+    status = row["diff_status"] or "pending"
+    failure = row["failure_type"] or "pending"
+    if row["human_verdict"] == "acceptable":
+        return "match", "match"
+    if row["human_verdict"] == "regression":
+        return "diverged", "human_regression" if failure == "match" else failure
+    return status, failure
+
+
 class CaptureStore:
     """Thread-safe local SQLite store for shadow captures, diffs, response cache, and spend limits."""
 
@@ -573,12 +584,7 @@ class CaptureStore:
             if not user_preview and msgs:
                 user_preview = str(msgs[-1].get("content", "")).replace("\n", " ").strip()
 
-            eff_status = r["diff_status"] or "pending"
-            if r["human_verdict"] == "acceptable":
-                eff_status = "match"
-            elif r["human_verdict"] == "regression":
-                eff_status = "diverged"
-
+            eff_status, eff_failure = _effective_diff(r)
             item = {
                 "id": cid,
                 "created_at": r["created_at"],
@@ -594,7 +600,7 @@ class CaptureStore:
                 "candidate_cost_usd": r["cand_cost_usd"],
                 "diff_status": eff_status,
                 "raw_diff_status": r["diff_status"] or "pending",
-                "failure_type": r["failure_type"] or "pending",
+                "failure_type": eff_failure,
                 "similarity_score": r["similarity_score"],
                 "human_verdict": r["human_verdict"],
                 "from_cache": bool(r["from_cache"]),
@@ -743,13 +749,7 @@ class CaptureStore:
             p_costs.append(float(r["primary_cost_usd"] or 0.0))
             c_costs.append(float(r["cand_cost_usd"] or 0.0))
 
-            ft = str(r["failure_type"])
-            eff = str(r["diff_status"])
-            if r["human_verdict"] == "acceptable":
-                eff = "match"
-            elif r["human_verdict"] == "regression":
-                eff = "diverged"
-
+            eff, ft = _effective_diff(r)
             if ft in {"broken_json", "missing_json_key", "json_type_mismatch"}:
                 json_total += 1
             if ft in {"wrong_tool_name", "tool_markup_leak", "tool_arg_mismatch"}:

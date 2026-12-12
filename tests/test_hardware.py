@@ -1,6 +1,7 @@
 """Tests for GPU catalog, name matching, and zero-torch hardware probing."""
 from __future__ import annotations
 
+import json
 import subprocess
 from unittest.mock import patch
 
@@ -75,3 +76,80 @@ def test_probe_hardware_cpu_fallback():
     assert spec.source == "cpu-fallback"
     assert spec.vendor == "cpu"
     assert spec.supports_fp8 is False
+
+
+def test_probe_rocm_smi_groups_only_matching_cards():
+    payload = {
+        "system": {"Driver version": "test"},
+        "card0": {"Card Series": "AMD Instinct MI300X", "VRAM Total Memory (B)": str(191 * 1024**3)},
+        "card1": {"Card Series": "AMD Radeon RX 7900 XTX", "VRAM Total Memory (B)": 24 * 1024**3},
+        "card3": {"Card Series": "AMD Instinct MI300X", "VRAM Total Memory (B)": 190 * 1024**3},
+    }
+    proc = subprocess.CompletedProcess([], 0, stdout=json.dumps(payload))
+    with patch("shutil.which", side_effect=lambda cmd: cmd if cmd == "rocm-smi" else None), \
+            patch("subprocess.run", return_value=proc) as run:
+        spec = probe_hardware()
+        run.assert_called_once_with(
+            ["rocm-smi", "--showproductname", "--showmeminfo", "vram", "--json"],
+            capture_output=True, text=True, timeout=3.0, check=False,
+        )
+        assert probe_hardware(gpu_count=1).gpu_count == 1
+        assert probe_hardware(preset="h100").source == "catalog"
+        assert run.call_count == 2
+    assert (spec.vendor, spec.source, spec.key) == ("amd", "rocm-smi", "mi300x")
+    assert spec.supports_fp8 and spec.name == "AMD Instinct MI300X"
+    assert (spec.gpu_count, spec.vram_gb, spec.total_vram_gb) == (2, 190, 380)
+    assert GPU_CATALOG["mi300x"].vram_gb == 192
+
+
+def test_probe_rocm_smi_skips_incomplete_records_without_joining_different_cards():
+    payload = {
+        "card0": {"Card Series": "AMD Instinct MI300X"},
+        "card1": {"VRAM Total Memory (B)": "68719476736"},
+        "card2": {"Card Series": "AMD Radeon RX 7900 XTX", "VRAM Total Memory (B)": "25769803776"},
+    }
+    proc = subprocess.CompletedProcess([], 0, stdout=json.dumps(payload))
+    with patch("shutil.which", side_effect=lambda cmd: cmd if cmd == "rocm-smi" else None), \
+            patch("subprocess.run", return_value=proc):
+        spec = probe_hardware()
+    assert (spec.key, spec.gpu_count, spec.vram_gb) == ("rx_7900_xtx", 1, 24.0)
+    assert not spec.supports_fp8
+
+
+@pytest.mark.parametrize("result", [
+    subprocess.TimeoutExpired("rocm-smi", 3),
+    FileNotFoundError(),
+    subprocess.CompletedProcess([], 1, stdout=""),
+    subprocess.CompletedProcess([], 0, stdout="not JSON"),
+    subprocess.CompletedProcess([], 0, stdout="[]"),
+    subprocess.CompletedProcess([], 0, stdout=json.dumps({
+        "card0": None,
+        "card1": {"Card Series": "AMD Instinct MI300X", "VRAM Total Memory (B)": "N/A"},
+        "card2": {"Card Series": "AMD Instinct MI300X", "VRAM Total Memory (B)": -1},
+        "card3": {"Card Series": "Unknown", "VRAM Total Memory (B)": "8589934592"},
+        "card4": {"Card Series": "NVIDIA L40S", "VRAM Total Memory (B)": "51539607552"},
+    })),
+])
+def test_probe_rocm_smi_failure_falls_back_to_cpu(result):
+    with patch("shutil.which", side_effect=lambda cmd: cmd if cmd == "rocm-smi" else None), \
+            patch("subprocess.run", side_effect=[result]) as run, patch("platform.system", return_value="Linux"):
+        assert probe_hardware().source == "cpu-fallback"
+        run.assert_called_once()
+
+
+def test_plan_cli_respects_detected_count_and_explicit_override(capsys):
+    from quantserve.cli.main import main
+
+    cards = {
+        f"card{i}": {"Card Series": "AMD Instinct MI300X", "VRAM Total Memory (B)": "206158430208"}
+        for i in range(2)
+    }
+    proc = subprocess.CompletedProcess([], 0, stdout=json.dumps(cards))
+    args = ["plan", "Qwen/Qwen2.5-7B-Instruct", "--offline", "--json"]
+    with patch("shutil.which", side_effect=lambda cmd: cmd if cmd == "rocm-smi" else None), \
+            patch("subprocess.run", return_value=proc):
+        assert main(args) == 0
+        hardware = json.loads(capsys.readouterr().out)["hardware"]
+        assert (hardware["source"], hardware["gpu_count"]) == ("rocm-smi", 2)
+        assert main(args + ["--gpu-count", "1"]) == 0
+        assert json.loads(capsys.readouterr().out)["hardware"]["gpu_count"] == 1

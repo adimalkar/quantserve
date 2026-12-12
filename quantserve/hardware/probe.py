@@ -1,6 +1,7 @@
 """Zero-torch hardware probing via nvidia-smi, rocm-smi, and Apple sysctl."""
 from __future__ import annotations
 
+import json
 import platform
 import shutil
 import subprocess
@@ -139,6 +140,51 @@ def _probe_nvidia_smi(timeout_s: float = 3.0) -> Optional[HardwareSpec]:
     )
 
 
+def _probe_rocm_smi(timeout_s: float = 3.0) -> Optional[HardwareSpec]:
+    """Read product and VRAM from the same card, without importing ROCm bindings."""
+    if shutil.which("rocm-smi") is None:
+        return None
+
+    cmd = ["rocm-smi", "--showproductname", "--showmeminfo", "vram", "--json"]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, check=False)
+        if proc.returncode != 0:
+            return None
+        cards = json.loads(proc.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if not isinstance(cards, dict):
+        return None
+
+    # HardwareSpec describes a homogeneous group. Don't pool unlike adapters
+    # or assume every card has as much usable VRAM as the first one.
+    detected = None
+    capacities = []
+    for key, card in cards.items():
+        if not key.startswith("card") or not key[4:].isdigit() or not isinstance(card, dict):
+            continue
+        name = card.get("Card Series")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        try:
+            vram_gb = round(int(card["VRAM Total Memory (B)"]) / 1024**3, 2)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        if vram_gb <= 0:
+            continue
+        matched = match_gpu_name(name, vram_gb=vram_gb)
+        if matched is None or matched.vendor != "amd":
+            continue
+        if detected is None:
+            detected = matched.model_copy(update={"name": name.strip(), "source": "rocm-smi"})
+        if matched.key == detected.key:
+            capacities.append(vram_gb)
+
+    if detected is None:
+        return None
+    return detected.model_copy(update={"vram_gb": min(capacities), "gpu_count": len(capacities)})
+
+
 def _probe_apple_silicon() -> Optional[HardwareSpec]:
     if platform.system() != "Darwin" or platform.machine() != "arm64":
         return None
@@ -175,7 +221,7 @@ def probe_hardware(preset: Optional[str] = None, gpu_count: Optional[int] = None
     if preset and preset.strip().lower() not in {"", "auto"}:
         return get_gpu_spec(preset, gpu_count=gpu_count or 1)
 
-    detected = _probe_nvidia_smi() or _probe_apple_silicon()
+    detected = _probe_nvidia_smi() or _probe_rocm_smi() or _probe_apple_silicon()
     if detected is not None:
         if gpu_count is not None and gpu_count > 0:
             detected = detected.model_copy(update={"gpu_count": gpu_count})

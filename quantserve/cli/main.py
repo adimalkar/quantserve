@@ -131,7 +131,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_jg.set_defaults(func=cmd_judge)
 
     # --- v1 Power Tools (kept intact) ---
-    p_hw = sub.add_parser("hardware", help="Probe local GPU via nvidia-smi/sysctl or inspect GPU catalog")
+    p_hw = sub.add_parser("hardware", help="Probe local GPU via nvidia-smi/rocm-smi/sysctl or inspect GPU catalog")
     p_hw.add_argument("--gpu", type=str, default="auto")
     p_hw.add_argument("--count", type=int, default=None)
     p_hw.add_argument("--list", action="store_true")
@@ -141,7 +141,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan = sub.add_parser("plan", help="Analytically size VRAM & export vLLM/SGLang/Docker/K8s configs")
     p_plan.add_argument("model", type=str)
     p_plan.add_argument("--gpu", type=str, default="auto")
-    p_plan.add_argument("--gpu-count", type=int, default=1)
+    p_plan.add_argument("--gpu-count", type=int, default=None, help="Override the detected GPU count (presets default to 1)")
     p_plan.add_argument("--context", type=int, default=4096)
     p_plan.add_argument("--concurrency", type=int, default=16)
     p_plan.add_argument("--quant", type=str, default=None)

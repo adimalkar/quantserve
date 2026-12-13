@@ -11,6 +11,7 @@
     proxyUrl: `${window.location.origin}/v1`,
     captures: [],
     sessions: [],
+    showSingleSessions: false,
     streamMode: "requests",
     summary: null,
     presets: [],
@@ -111,9 +112,6 @@
     $("empty-state").classList.toggle("hidden", hasData);
     $("workspace").classList.toggle("hidden", !hasData);
     $("mobile-tabs").classList.toggle("hidden", !hasData);
-    if ($("sessions-count-badge")) {
-      $("sessions-count-badge").textContent = sessTotal > 0 ? `(${sessTotal})` : "";
-    }
     const demoBtn = $("btn-demo");
     if (demoBtn) {
       demoBtn.classList.toggle("btn-primary", !hasData);
@@ -446,28 +444,45 @@
     state.sessions = items || [];
     const el = $("session-list");
     if (!el) return;
-    if (!state.sessions.length) {
-      el.innerHTML = `<div class="inspector-empty">No agent sessions recorded yet. Send traffic with Hermes / OpenCode / Cline or set <code>X-QuantServe-Session</code>.</div>`;
+    const isAgentSession = (s) => s.route === "canary" || Number(s.turns || 0) > 1 || Number(s.tool_calls || 0) > 0;
+    const multiCount = state.sessions.filter(isAgentSession).length;
+    const singleCount = state.sessions.length - multiCount;
+    if ($("single-sessions-count")) $("single-sessions-count").textContent = String(singleCount);
+    if ($("sessions-count-badge")) {
+      const shownCount = state.showSingleSessions ? state.sessions.length : multiCount;
+      $("sessions-count-badge").textContent = shownCount > 0 ? `(${shownCount})` : "";
+    }
+    const visible = state.showSingleSessions ? state.sessions : state.sessions.filter(isAgentSession);
+    if (!visible.length) {
+      el.innerHTML = singleCount > 0
+        ? `<div class="inspector-empty">No multi-turn agent or canary sessions yet.<br/>Check <strong>Show single-request calls (${singleCount})</strong> above to view one-shot API requests.</div>`
+        : `<div class="inspector-empty">No agent sessions recorded yet. Send traffic with Hermes / OpenCode / Cline or set <code>X-QuantServe-Session</code>.</div>`;
       return;
     }
-    el.innerHTML = state.sessions.map((s) => {
-      const routeCls = s.route === "canary" ? "ok" : "neutral";
-      const outIcon = s.outcome === "pass" ? "👍 pass" : (s.outcome === "fail" ? "👎 fail" : "unreviewed");
+    el.innerHTML = visible.map((s) => {
+      const isCanary = s.route === "canary";
+      const isSingle = !isCanary && Number(s.turns || 0) <= 1 && Number(s.tool_calls || 0) === 0;
+      const routeCls = isCanary ? "ok" : "neutral";
+      const routeLabel = isCanary ? "canary" : (isSingle ? "single request" : "primary");
+      const outIcon = s.outcome === "pass" ? "👍 task pass" : (s.outcome === "fail" ? "👎 task fail" : (isCanary ? "unreviewed" : "shadow only"));
+      const actionsHtml = isCanary
+        ? `<div class="session-outcome-btns">
+            <button type="button" class="btn btn-sm btn-ok" data-sess-mark="pass" data-sid="${esc(s.session_id)}" title="Mark this canary agent task as succeeded">👍 Task Pass</button>
+            <button type="button" class="btn btn-sm btn-bad" data-sess-mark="fail" data-sid="${esc(s.session_id)}" title="Mark this canary agent task as failed">👎 Task Fail</button>
+          </div>`
+        : `<div class="mono-muted" style="font-size:10.5px; margin-top:2px;">Served by primary (enable Canary Live Split &gt; 0 to grade end-to-end candidate tasks)</div>`;
       return `
         <div class="capture-row session-card" data-sid="${esc(s.session_id)}">
           <div class="row-top">
             <span class="row-id">${esc(s.session_id)}</span>
-            <span class="verdict-pill ${routeCls}">${esc(s.route)}</span>
+            <span class="verdict-pill ${routeCls}">${esc(routeLabel)}</span>
           </div>
           <div class="row-prompt">${esc(s.first_prompt || "(no user prompt)")}</div>
           <div class="row-meta">
             <span>${esc(s.model)} · ${s.turns} turn${s.turns === 1 ? "" : "s"} · ${s.tool_calls} tool${s.tool_calls === 1 ? "" : "s"}</span>
             <span>${esc(outIcon)}</span>
           </div>
-          <div class="session-outcome-btns">
-            <button type="button" class="btn btn-sm btn-ok" data-sess-mark="pass" data-sid="${esc(s.session_id)}">👍 Pass</button>
-            <button type="button" class="btn btn-sm btn-bad" data-sess-mark="fail" data-sid="${esc(s.session_id)}">👎 Fail</button>
-          </div>
+          ${actionsHtml}
         </div>`;
     }).join("");
     el.querySelectorAll("[data-sess-mark]").forEach((btn) => {
@@ -889,11 +904,19 @@
       document.querySelectorAll("[data-stream-mode]").forEach((b) => b.classList.toggle("active", b.dataset.streamMode === state.streamMode));
       const isSess = state.streamMode === "sessions";
       if ($("requests-controls")) $("requests-controls").classList.toggle("hidden", isSess);
+      if ($("sessions-controls")) $("sessions-controls").classList.toggle("hidden", !isSess);
       $("capture-list").classList.toggle("hidden", isSess);
       if ($("session-list")) $("session-list").classList.toggle("hidden", !isSess);
       if (isSess) refreshSessions();
     });
   });
+
+  if ($("chk-show-single-sessions")) {
+    $("chk-show-single-sessions").addEventListener("change", (e) => {
+      state.showSingleSessions = !!e.target.checked;
+      renderSessions(state.sessions);
+    });
+  }
 
   document.querySelectorAll(".filter-pills .pill").forEach((p) => {
     p.addEventListener("click", () => {

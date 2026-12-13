@@ -650,14 +650,23 @@
     const initialModel = keepPrevLocal ? prevModel : (preset.default_model && preset.default_model !== "local-model" ? preset.default_model : (prevModel || ""));
     $(`${pref}-model`).value = initialModel;
     const baseName = shortPresetName(preset.name);
-    $(`${pref}-label`).value = initialModel ? `${baseName} (${initialModel})` : baseName;
+    const lblEl = $(`${pref}-label`);
+    lblEl.value = initialModel ? `${baseName} (${initialModel})` : baseName;
+    lblEl.dataset.autoLabel = "1";
+    lblEl.dataset.providerPrefix = baseName;
+    const inEl = $(`${pref}-in-price`);
+    const outEl = $(`${pref}-out-price`);
     if (isLocal) {
-      $(`${pref}-in-price`).value = "0";
-      $(`${pref}-out-price`).value = "0";
+      inEl.value = "0";
+      outEl.value = "0";
+      inEl.dataset.autoPrice = "1";
+      outEl.dataset.autoPrice = "1";
     } else {
       const rates = lookupCatalogPrice(initialModel || "");
-      $(`${pref}-in-price`).value = rates ? rates[0] : "";
-      $(`${pref}-out-price`).value = rates ? rates[1] : "";
+      inEl.value = rates ? rates[0] : "";
+      outEl.value = rates ? rates[1] : "";
+      inEl.dataset.autoPrice = "1";
+      outEl.dataset.autoPrice = "1";
     }
     showToast(`Applied ${preset.name} preset — checking /v1/models…`);
     // Immediately query /v1/models so local servers (e.g. llama-swap) and configured cloud providers
@@ -737,6 +746,10 @@
       const pCat = lookupCatalogPrice(config.primary.model);
       $("cfg-p-in-price").value = config.primary.input_price_per_1m ?? (pCat ? pCat[0] : "");
       $("cfg-p-out-price").value = config.primary.output_price_per_1m ?? (pCat ? pCat[1] : "");
+      $("cfg-p-label").dataset.autoLabel = /\([^)]+\)\s*$/.test(config.primary.label || "") ? "1" : "0";
+      $("cfg-p-label").dataset.providerPrefix = (config.primary.label || "Primary").replace(/\s*\([^)]*\)\s*$/, "").trim();
+      $("cfg-p-in-price").dataset.autoPrice = config.primary.input_price_per_1m == null ? "1" : "0";
+      $("cfg-p-out-price").dataset.autoPrice = config.primary.output_price_per_1m == null ? "1" : "0";
       const c0 = (config.candidates && config.candidates[0]) || {};
       $("cfg-c-label").value = c0.label || "";
       $("cfg-c-url").value = c0.base_url || "";
@@ -746,6 +759,10 @@
       const cCat = cLocal ? [0, 0] : lookupCatalogPrice(c0.model);
       $("cfg-c-in-price").value = c0.input_price_per_1m ?? (cCat ? cCat[0] : "");
       $("cfg-c-out-price").value = c0.output_price_per_1m ?? (cCat ? cCat[1] : "");
+      $("cfg-c-label").dataset.autoLabel = /\([^)]+\)\s*$/.test(c0.label || "") ? "1" : "0";
+      $("cfg-c-label").dataset.providerPrefix = (c0.label || "Candidate").replace(/\s*\([^)]*\)\s*$/, "").trim();
+      $("cfg-c-in-price").dataset.autoPrice = c0.input_price_per_1m == null ? "1" : "0";
+      $("cfg-c-out-price").dataset.autoPrice = c0.output_price_per_1m == null ? "1" : "0";
       if ($("cfg-c-concurrency")) $("cfg-c-concurrency").value = c0.max_concurrency ?? "";
       $("cfg-sample").value = config.sample_rate;
       if ($("cfg-timeout")) $("cfg-timeout").value = config.candidate_timeout_s ?? 120;
@@ -907,6 +924,32 @@
   $("btn-discover").addEventListener("click", scanLocalServers);
   if ($("cfg-p-preset")) $("cfg-p-preset").addEventListener("change", (e) => applyPreset("primary", e.target.value));
   if ($("cfg-c-preset")) $("cfg-c-preset").addEventListener("change", (e) => applyPreset("candidate", e.target.value));
+  for (const side of ["primary", "candidate"]) {
+    const pref = side === "primary" ? "cfg-p" : "cfg-c";
+    const lblEl = $(`${pref}-label`);
+    const modEl = $(`${pref}-model`);
+    const inEl = $(`${pref}-in-price`);
+    const outEl = $(`${pref}-out-price`);
+    if (lblEl) lblEl.addEventListener("input", () => { lblEl.dataset.autoLabel = "0"; });
+    if (inEl) inEl.addEventListener("input", () => { inEl.dataset.autoPrice = "0"; });
+    if (outEl) outEl.addEventListener("input", () => { outEl.dataset.autoPrice = "0"; });
+    if (modEl) {
+      modEl.addEventListener("input", () => {
+        const m = modEl.value.trim();
+        if (lblEl && lblEl.dataset.autoLabel === "1") {
+          const prefix = lblEl.dataset.providerPrefix || lblEl.value.replace(/\s*\([^)]*\)\s*$/, "").trim() || (side === "primary" ? "Primary" : "Candidate");
+          lblEl.value = m ? `${prefix} (${m})` : prefix;
+        }
+        const urlVal = ($(`${pref}-url`)?.value || "").trim();
+        const isLocal = /^https?:\/\/(127\.0\.0\.1|localhost|0\.0\.0\.0|\[::1\])/i.test(urlVal);
+        if (!isLocal && inEl && outEl && inEl.dataset.autoPrice === "1" && outEl.dataset.autoPrice === "1") {
+          const rates = lookupCatalogPrice(m);
+          inEl.value = rates ? rates[0] : "";
+          outEl.value = rates ? rates[1] : "";
+        }
+      });
+    }
+  }
   if ($("btn-test-primary")) $("btn-test-primary").addEventListener("click", () => testEndpointConnection("primary"));
   if ($("btn-test-candidate")) $("btn-test-candidate").addEventListener("click", () => testEndpointConnection("candidate"));
   const parseOptFloat = (id) => {

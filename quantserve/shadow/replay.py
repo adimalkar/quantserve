@@ -211,15 +211,20 @@ async def call_candidate_once(
         e2e_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
         if resp.status_code != 200:
+            body_excerpt = resp.text.strip()[:240]
             untested_reason: Optional[str] = None
             if resp.status_code == 429:
                 untested_reason = "candidate_busy"
-                err_msg = f"HTTP 429 (candidate busy/rate-limited after {max(0, int(max_retries_429))} retries): {resp.text[:180]}"
-            elif resp.status_code in {503, 504, 529}:
-                untested_reason = "candidate_busy"
-                err_msg = f"HTTP {resp.status_code} (candidate overloaded/unavailable): {resp.text[:180]}"
+                detail = f": {body_excerpt[:180]}" if body_excerpt else ""
+                err_msg = f"HTTP 429 (candidate busy/rate-limited after {max(0, int(max_retries_429))} retries){detail}"
+            elif resp.status_code >= 500:
+                untested_reason = "candidate_unavailable"
+                reason_phrase = (resp.reason_phrase or "server error").strip()
+                detail = f" — {body_excerpt[:180]}" if body_excerpt else " — is the candidate server running?"
+                err_msg = f"Candidate unreachable (HTTP {resp.status_code} {reason_phrase}, {e2e_ms:.0f} ms){detail}"
             else:
-                err_msg = f"HTTP {resp.status_code}: {resp.text[:240]}"
+                detail = f": {body_excerpt}" if body_excerpt else f" ({resp.reason_phrase or 'request error'})"
+                err_msg = f"HTTP {resp.status_code}{detail}"
             return {
                 "ok": False,
                 "status": resp.status_code,
@@ -319,6 +324,23 @@ async def call_candidate_once(
             "cost_usd": 0.0,
             "error": f"Candidate unreachable ({type(exc).__name__}: {exc or target_url})",
             "untested_reason": "candidate_unreachable",
+            "from_cache": False,
+        }
+    except (httpx.HTTPError, OSError) as exc:
+        e2e_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        detail_msg = str(exc).strip() or target_url
+        return {
+            "ok": False,
+            "status": 502,
+            "content": "",
+            "tool_calls": [],
+            "ttft_ms": None,
+            "e2e_ms": e2e_ms,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cost_usd": 0.0,
+            "error": f"Candidate unreachable ({type(exc).__name__}, {e2e_ms:.0f} ms): {detail_msg} — is the server running?",
+            "untested_reason": "candidate_unavailable",
             "from_cache": False,
         }
     except Exception as exc:

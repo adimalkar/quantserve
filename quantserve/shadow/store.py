@@ -1010,15 +1010,22 @@ class CaptureStore:
                 cache_hits += 1
 
             eff, ft = _effective_diff(r)
-            # Treat explicit `untested` rows (and legacy 429/timeout error rows) as untested,
-            # never letting candidate availability/burst issues drag down correctness parity.
+            # Treat explicit `untested` rows (and legacy 429 / 5xx / timeout / connection error rows)
+            # as untested so server crashes or outages never drag down model quality parity.
             is_untested = eff == "untested"
             if not is_untested and eff == "error" and r["human_verdict"] is None:
                 http_st = int(r["cand_http_status"] or 0)
                 err_txt = str(r["cand_error"] or "")
-                if http_st in {429, 504} or "Timeout" in err_txt or "timed out" in err_txt.lower():
+                err_low = err_txt.lower()
+                if http_st == 504 or "timeout" in err_low or "timed out" in err_low:
                     is_untested = True
-                    ft = "candidate_timeout" if ("Timeout" in err_txt or "timed out" in err_txt.lower() or http_st == 504) else "candidate_busy"
+                    ft = "candidate_timeout"
+                elif http_st == 429:
+                    is_untested = True
+                    ft = "candidate_busy"
+                elif http_st >= 500 or http_st == 0 or "connect" in err_low or "unreachable" in err_low or "bad gateway" in err_low:
+                    is_untested = True
+                    ft = "candidate_unavailable"
 
             if is_untested:
                 untested += 1

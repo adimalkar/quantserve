@@ -259,6 +259,31 @@ class ShadowServerState:
         self._shadow_turn_counter = 0
         self.sse_clients: Set[asyncio.Queue[Optional[str]]] = set()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+        self._queued_captures: List[str] = []
+
+    def spawn_shadow(self, capture_id: str, coro: Any) -> asyncio.Task[Any]:
+        """Track a queued/in-flight background shadow task so Studio shows live queue depth."""
+        if capture_id not in self._queued_captures:
+            self._queued_captures.append(capture_id)
+        self.notify_ui("queue")
+
+        async def _wrapped() -> Any:
+            try:
+                return await coro
+            finally:
+                try:
+                    self._queued_captures.remove(capture_id)
+                except ValueError:
+                    pass
+                self.notify_ui("queue")
+
+        return self.spawn_background(_wrapped())
+
+    def queue_position(self, capture_id: str) -> Optional[int]:
+        try:
+            return self._queued_captures.index(capture_id)
+        except ValueError:
+            return None
 
     def notify_ui(self, event_type: str = "update") -> None:
         """Push a lightweight live-refresh signal to all open Studio SSE clients."""
@@ -1060,7 +1085,8 @@ def create_shadow_app(
                     e2e_ms=e2e_ms,
                 )
                 if should_mirror:
-                    state.spawn_background(
+                    state.spawn_shadow(
+                        cid,
                         mirror_capture_to_candidates(
                             store=state.store,
                             config=cfg,
@@ -1073,7 +1099,7 @@ def create_shadow_app(
                             temperature=temperature,
                             extra_params=extra_params,
                             limiter=state.candidate_limiter,
-                        )
+                        ),
                     )
 
             try:
@@ -1210,7 +1236,8 @@ def create_shadow_app(
             e2e_ms=e2e_ms,
         )
         if should_mirror:
-            state.spawn_background(
+            state.spawn_shadow(
+                cid,
                 mirror_capture_to_candidates(
                     store=state.store,
                     config=cfg,
@@ -1223,7 +1250,7 @@ def create_shadow_app(
                     temperature=temperature,
                     extra_params=extra_params,
                     limiter=state.candidate_limiter,
-                )
+                ),
             )
         return web.Response(
             status=200,
@@ -1501,7 +1528,8 @@ def create_shadow_app(
                     e2e_ms=e2e_ms,
                 )
                 if should_mirror:
-                    state.spawn_background(
+                    state.spawn_shadow(
+                        cid,
                         mirror_capture_to_candidates(
                             store=state.store,
                             config=cfg,
@@ -1514,7 +1542,7 @@ def create_shadow_app(
                             temperature=temperature,
                             extra_params=anth_extra_params,
                             limiter=state.candidate_limiter,
-                        )
+                        ),
                     )
 
             try:
@@ -1626,7 +1654,8 @@ def create_shadow_app(
             e2e_ms=e2e_ms,
         )
         if should_mirror:
-            state.spawn_background(
+            state.spawn_shadow(
+                cid,
                 mirror_capture_to_candidates(
                     store=state.store,
                     config=cfg,
@@ -1639,7 +1668,7 @@ def create_shadow_app(
                     temperature=temperature,
                     extra_params=anth_extra_params,
                     limiter=state.candidate_limiter,
-                )
+                ),
             )
         return web.Response(
             status=200,
@@ -1703,6 +1732,8 @@ def create_shadow_app(
         summary["canary_comparison_sample_rate"] = state.config.canary_comparison_sample_rate
         summary["canary_fallback_to_primary"] = state.config.canary_fallback_to_primary
         summary["redact_pii"] = state.config.redact_pii
+        summary["queued_count"] = len(state._queued_captures)
+        summary["queued_ids"] = list(state._queued_captures)
         # Check live configured primary pricing even before traffic arrives (or if custom price now configured)
         _p_rates, p_price_src = lookup_model_pricing(
             state.config.primary.model,

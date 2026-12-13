@@ -121,14 +121,23 @@
     }
 
     // KPI Cards
+    const queuedCnt = Number(s.queued_count || 0);
     $("kpi-parity").textContent = s.compared > 0 ? `${s.parity_pct.toFixed(1)}%` : "—";
     const badge = $("kpi-verdict-badge");
-    badge.textContent = (s.verdict || "NO_DATA").replace(/_/g, " ");
-    badge.className = "verdict-pill " + (
-      s.verdict === "READY_TO_SWITCH" ? "ok" :
-      s.verdict === "REVIEW_DIVERGENCES" ? "warn" :
-      s.verdict === "DO_NOT_SWITCH" ? "bad" : "neutral"
-    );
+    if (queuedCnt > 0) {
+      badge.textContent = `TESTING (${queuedCnt} QUEUED)`;
+      badge.className = "verdict-pill neutral";
+    } else if (s.verdict === "READY_TO_SWITCH" && s.compared > 0 && s.compared < 5) {
+      badge.textContent = `LOW SAMPLE (${s.compared} TESTED)`;
+      badge.className = "verdict-pill warn";
+    } else {
+      badge.textContent = (s.verdict || "NO_DATA").replace(/_/g, " ");
+      badge.className = "verdict-pill " + (
+        s.verdict === "READY_TO_SWITCH" ? "ok" :
+        s.verdict === "REVIEW_DIVERGENCES" ? "warn" :
+        s.verdict === "DO_NOT_SWITCH" ? "bad" : "neutral"
+      );
+    }
     const errLabel = s.errors === 1 ? "1 error" : `${s.errors} errors`;
     const slowPart = s.slow_matches > 0 ? ` (${s.slow_matches} slow)` : "";
     const reasonLabels = {
@@ -146,7 +155,10 @@
       untestedReasonTxt = rEntries.map(([k, v]) => `${v} ${reasonLabels[k] || k.replace(/_/g, " ")}`).join(", ");
     }
     const untestedPart = s.untested > 0 ? ` · ${s.untested} untested (${untestedReasonTxt})` : "";
-    $("kpi-sub-parity").textContent = `${s.matched}/${s.compared} matched${slowPart} · ${s.diverged} diverged · ${errLabel}${untestedPart}`;
+    const queuedPart = queuedCnt > 0 ? ` · ${s.compared} tested · ${queuedCnt} queued` : "";
+    $("kpi-sub-parity").textContent = queuedCnt > 0
+      ? `${s.compared} tested (${s.matched} matched${slowPart}, ${s.diverged} diverged) · ${queuedCnt} queued${untestedPart}`
+      : `${s.matched}/${s.compared} matched${slowPart} · ${s.diverged} diverged · ${errLabel}${untestedPart}${queuedPart}`;
 
     $("volume-label").textContent = fmtVol(state.monthlyVolume);
     const priceActionEl = $("kpi-pricing-action");

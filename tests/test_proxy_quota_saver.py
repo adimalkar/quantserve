@@ -116,7 +116,8 @@ async def test_openai_proxy_loop_guard_primary_cache_aux_offload_and_429_failove
             assert "primary-answer" in await r2.text()
             assert mock["primary_calls"] == 1  # Primary was NOT called a second time!
 
-            # 3. Runaway Loop Guard blocks 3rd identical stuck multi-turn tool loop cleanly
+            # 3. Runaway Loop Guard returns HTTP 429 error on 3rd identical stuck multi-turn loop
+            # AND never counts failed HTTP 400 upstream responses toward the streak (#55).
             stuck_payload = {
                 "model": "gpt-4o",
                 "temperature": 0.7,  # bypass primary cache to exercise loop guard
@@ -125,14 +126,23 @@ async def test_openai_proxy_loop_guard_primary_cache_aux_offload_and_429_failove
                     {"role": "tool", "tool_call_id": "t1", "content": "SyntaxError line 42"},
                 ],
             }
+            mock["primary_status"] = 400
+            for _ in range(3):
+                err_r = await client.post("/v1/chat/completions", json=stuck_payload)
+                assert err_r.status == 400  # failed retries must NEVER trip Loop Guard!
+            mock["primary_status"] = 200
+
             for _ in range(2):
                 ok_r = await client.post("/v1/chat/completions", json=stuck_payload)
                 assert ok_r.status == 200 and ok_r.headers["X-QuantServe-Route"] == "primary"
             calls_before_block = mock["primary_calls"]
             blocked_r = await client.post("/v1/chat/completions", json=stuck_payload)
-            assert blocked_r.status == 200
+            assert blocked_r.status == 429
             assert blocked_r.headers["X-QuantServe-Route"] == "loop-guard-blocked"
-            assert "Loop Guard" in (await blocked_r.json())["choices"][0]["message"]["content"]
+            assert blocked_r.headers["X-QuantServe-Loop-Guard"] == "blocked"
+            blocked_body = await blocked_r.json()
+            assert blocked_body["error"]["type"] == "loop_guard_blocked"
+            assert "Loop Guard" in blocked_body["error"]["message"]
             assert mock["primary_calls"] == calls_before_block  # 0 upstream tokens burned!
 
             # 4. Primary HTTP 429 quota hit seamlessly fails over to candidate (both JSON & streaming)
@@ -284,7 +294,8 @@ async def test_anthropic_system_prompt_is_not_double_counted_for_aux_offload_or_
                 ],
             }
             r2 = await client.post("/v1/messages", json=loop_body_2)
-            assert r2.status == 200 and r2.headers["X-QuantServe-Route"] == "loop-guard-blocked"
+            assert r2.status == 429 and r2.headers["X-QuantServe-Route"] == "loop-guard-blocked"
+            assert (await r2.json())["error"]["type"] == "loop_guard_blocked"
             loop_rows = store._conn.execute(
                 "SELECT tokens_saved FROM savings_ledger WHERE event_type = 'loop_blocked'"
             ).fetchall()

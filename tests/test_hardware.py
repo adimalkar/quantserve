@@ -32,6 +32,10 @@ def test_catalog_has_broad_coverage_and_aliases():
 def test_unknown_preset_raises_helpful_error():
     with pytest.raises(ValueError, match="Unknown GPU preset"):
         get_gpu_spec("nonexistent_gpu_999")
+    # Shorthand rtx4050 resolves directly, and close typos suggest the right preset (#61)
+    assert get_gpu_spec("rtx4050").key == "rtx_4050_laptop"
+    with pytest.raises(ValueError, match="Did you mean:.*rtx_4050_laptop"):
+        get_gpu_spec("rtx_4050_mob")
 
 
 def test_gpu_name_boundary_matching():

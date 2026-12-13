@@ -170,12 +170,16 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                     "minLength": 1,
                     "description": "Capture ID to inspect (from quantserve_summary failure_clusters[].sample_ids, e.g. 'demo_001' or 'req_abcd1234').",
                 },
+                "id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "Optional alias for capture_id.",
+                },
                 "candidate": {
                     "type": "string",
                     "description": "Optional candidate label from quantserve_summary.all_candidates (defaults to the first candidate stored for this capture).",
                 },
             },
-            "required": ["capture_id"],
         },
         "outputSchema": {
             "type": "object",
@@ -524,10 +528,10 @@ class QuantServeMCPServer:
             return format_compact_summary(raw)
 
         if name == "quantserve_inspect":
-            _check_allowed_keys(args, {"capture_id", "candidate"}, name)
-            raw_cid = args.get("capture_id")
+            _check_allowed_keys(args, {"capture_id", "id", "candidate"}, name)
+            raw_cid = args.get("capture_id") if args.get("capture_id") is not None else args.get("id")
             if not isinstance(raw_cid, str) or not raw_cid.strip():
-                raise _InvalidParamsError("capture_id must be a non-empty string")
+                raise _InvalidParamsError("capture_id (or id) must be a non-empty string")
             cid = raw_cid.strip()
             cand_label = args.get("candidate")
             if cand_label is not None and not isinstance(cand_label, str):

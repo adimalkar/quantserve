@@ -91,6 +91,18 @@ async def test_mcp_server_is_ultra_thin_and_functional(tmp_path: Path):
         insp_data = json.loads(insp_resp["result"]["content"][0]["text"])
         assert insp_data["failure_type"] == "missing_json_key"
         assert "discount" in insp_data["json_diff"]["missing_keys"]
+
+        # Friendly alias `id` works alongside `capture_id` (#52)
+        insp_alias = await server.handle_request(
+            {
+                "jsonrpc": "2.0",
+                "id": 41,
+                "method": "tools/call",
+                "params": {"name": "quantserve_inspect", "arguments": {"id": "demo_001", "candidate": "Qwen2.5-32B AWQ (4-bit)"}},
+            }
+        )
+        assert insp_alias["result"]["isError"] is False
+        assert json.loads(insp_alias["result"]["content"][0]["text"])["id"] == "demo_001"
     finally:
         store.close()
 
@@ -190,3 +202,23 @@ def test_skill_md_init_command_is_accepted_by_the_cli(tmp_path: Path, capsys):
     args = shlex.split(documented)[1:]
     assert cli_main([*args, "--config", str(tmp_path / "quantserve.yaml"), "--json"]) == 0
     assert Path(json.loads(capsys.readouterr().out)["saved"]).is_file()
+
+
+def test_init_auto_detects_provider_env_key_and_warns_when_missing(tmp_path: Path, monkeypatch, capsys):
+    # Clear common provider keys first, then set only DEEPSEEK_API_KEY (#2)
+    for k in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "DEEPSEEK_API_KEY", "OPENROUTER_API_KEY", "GROQ_API_KEY", "TOGETHER_API_KEY", "FIREWORKS_API_KEY"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-deepseek")
+    cfg1 = tmp_path / "ds.yaml"
+    assert cli_main(["init", "--config", str(cfg1), "--json"]) == 0
+    out1 = json.loads(capsys.readouterr().out)
+    assert out1["config"]["primary"]["api_key_env"] == "DEEPSEEK_API_KEY"
+    assert "api.deepseek.com" in out1["config"]["primary"]["base_url"]
+    assert out1["warnings"] == []
+
+    # When NO key is set, warn clearly that the primary API key env var is unset
+    monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
+    cfg2 = tmp_path / "nokey.yaml"
+    assert cli_main(["init", "--config", str(cfg2), "--json"]) == 0
+    out2 = json.loads(capsys.readouterr().out)
+    assert any("OPENAI_API_KEY" in w and "not set" in w for w in out2["warnings"])

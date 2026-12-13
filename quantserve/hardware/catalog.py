@@ -1,6 +1,7 @@
 """Curated specification catalog for 35+ datacenter, workstation, consumer, and Apple Silicon GPUs."""
 from __future__ import annotations
 
+import difflib
 import re
 from typing import Dict, List, Optional, Pattern, Tuple
 
@@ -529,9 +530,26 @@ _ALIASES: Dict[str, str] = {
     "a100_80": "a100_80gb",
     "a100_40": "a100_40gb",
     "4090": "rtx_4090",
+    "rtx4090": "rtx_4090",
     "5090": "rtx_5090",
+    "rtx5090": "rtx_5090",
+    "5080": "rtx_5080",
+    "rtx5080": "rtx_5080",
+    "4080": "rtx_4080",
+    "rtx4080": "rtx_4080",
+    "4070": "rtx_4070_ti_super",
+    "rtx4070": "rtx_4070_ti_super",
+    "4060": "rtx_4060",
+    "rtx4060": "rtx_4060",
     "3090": "rtx_3090",
+    "rtx3090": "rtx_3090",
+    "3080": "rtx_3080_12gb",
+    "rtx3080": "rtx_3080_12gb",
+    "3060": "rtx_3060_12gb",
+    "rtx3060": "rtx_3060_12gb",
     "4050": "rtx_4050_laptop",
+    "rtx4050": "rtx_4050_laptop",
+    "rtx_4050": "rtx_4050_laptop",
     "ada_4050": "rtx_4050_laptop",
     "v100": "v100_32gb",
 }
@@ -584,8 +602,22 @@ def get_gpu_spec(key: str, gpu_count: int = 1) -> HardwareSpec:
     normalized = key.strip().lower().replace("-", "_").replace(" ", "_")
     canonical = _ALIASES.get(normalized, normalized)
     if canonical not in GPU_CATALOG:
-        valid = ", ".join(list_gpu_keys())
-        raise ValueError(f"Unknown GPU preset '{key}'. Valid presets: {valid}")
+        all_keys = list_gpu_keys()
+        digits = re.findall(r"\d{3,4}", normalized)
+        substr_matches = [k for k in all_keys if normalized in k or any(d in k for d in digits)]
+        fuzzy = difflib.get_close_matches(normalized, all_keys, n=5, cutoff=0.45)
+        suggestions: List[str] = []
+        for s in [*substr_matches, *fuzzy]:
+            if s not in suggestions:
+                suggestions.append(s)
+        if suggestions:
+            raise ValueError(
+                f"Unknown GPU preset '{key}'. Did you mean: {', '.join(suggestions[:5])}? "
+                f"Run `quantserve hardware --list` to see all {len(all_keys)} presets."
+            )
+        raise ValueError(
+            f"Unknown GPU preset '{key}'. Run `quantserve hardware --list` to see all {len(all_keys)} presets."
+        )
     return GPU_CATALOG[canonical].model_copy(update={"gpu_count": gpu_count, "source": "catalog"})
 
 

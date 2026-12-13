@@ -4,7 +4,13 @@ from __future__ import annotations
 import math
 from typing import Dict, List, Optional, Tuple
 
-from quantserve.planner.exporters import export_sglang_command, export_vllm_command
+from quantserve.hardware.catalog import GPU_CATALOG
+from quantserve.planner.exporters import (
+    export_llamacpp_command,
+    export_ollama_command,
+    export_sglang_command,
+    export_vllm_command,
+)
 from quantserve.schemas import HardwareSpec, ModelSpec, PlannedConfig, PlanResult
 
 # Effective storage bytes per parameter including quantization metadata (scales/zeros)
@@ -231,7 +237,67 @@ def build_plan(
                 }
             )
         else:
-            recommended = lowest
+            # Even 1 sequence doesn't fit at requested context: clamp max_num_seqs=1 so the plan
+            # never shows an absurd 16-sequence KV footprint on a GPU that can't hold the weights.
+            w_gb, kv_gb, act_gb, tot_gb = estimate_vram_breakdown(
+                model, lowest.quantization, lowest.kv_cache_dtype, effective_ctx, 1, tp_size
+            )
+            recommended = lowest.model_copy(
+                update={
+                    "max_num_seqs": 1,
+                    "weight_vram_gb": w_gb,
+                    "kv_cache_vram_gb": kv_gb,
+                    "activation_overhead_gb": act_gb,
+                    "total_estimated_vram_gb": tot_gb,
+                    "vram_headroom_gb": round(usable_vram_gb - tot_gb, 3),
+                    "fits_hardware": (usable_vram_gb - tot_gb) >= 0.0,
+                    "notes": [
+                        f"Even at max_num_seqs=1, 4-bit weights ({w_gb:.2f} GB) + KV ({kv_gb:.2f} GB) exceed usable VRAM ({usable_vram_gb:.1f} GB).",
+                        *lowest.notes[:1],
+                    ],
+                }
+            )
+
+    fit_suggestions: List[str] = []
+    gpu_layers_for_llamacpp: Optional[int] = None
+    if not recommended.fits_hardware:
+        usable_vram_gb = hardware.vram_gb * recommended.tensor_parallel_size * gpu_memory_utilization
+        # 1. Check if reducing context length at max_num_seqs=1 makes it fit
+        kv_per_tok_gb = kv_bytes_per_token(model, recommended.kv_cache_dtype) / (1024.0 ** 3)
+        rem_for_ctx = usable_vram_gb - recommended.weight_vram_gb - recommended.activation_overhead_gb
+        if rem_for_ctx > 0 and kv_per_tok_gb > 0:
+            max_fit_ctx = int(rem_for_ctx / kv_per_tok_gb)
+            if max_fit_ctx >= 512:
+                fit_suggestions.append(
+                    f"Lower context length to --context {max_fit_ctx} with --concurrency 1 (fits fully in {usable_vram_gb:.1f} GB VRAM)."
+                )
+        # 2. Estimate partial CPU+GPU offload layers for llama.cpp GGUF
+        if recommended.weight_vram_gb > 0 and model.num_layers > 0:
+            avail_for_weights = max(0.0, usable_vram_gb - recommended.kv_cache_vram_gb - 0.8)
+            frac = min(0.95, avail_for_weights / recommended.weight_vram_gb)
+            gpu_layers_for_llamacpp = max(0, int(math.floor(model.num_layers * frac)))
+            fit_suggestions.append(
+                f"Partial CPU+GPU offload via llama.cpp (GGUF Q4_K_M): offload ~{gpu_layers_for_llamacpp}/{model.num_layers} layers to GPU (-ngl {gpu_layers_for_llamacpp}) and keep the rest in system RAM."
+            )
+        # 3. Max 4-bit model size that fits completely on this GPU
+        avail_4bit_gb = max(0.0, usable_vram_gb - 1.2)
+        max_params_b = (avail_4bit_gb * (1024.0 ** 3)) / (0.58 * 1e9)
+        if max_params_b >= 1.0:
+            fit_suggestions.append(
+                f"Largest model that fits 100% on {hardware.name} at 4-bit (ctx={effective_ctx}, seqs=1): ~{max_params_b:.1f}B total params."
+            )
+        # 4. Suggest smallest single GPU in catalog that fits this model at 4-bit (seqs=1)
+        w4, kv4, act4, tot4 = estimate_vram_breakdown(model, "awq", "auto", effective_ctx, 1, 1)
+        min_vram_needed = tot4 / gpu_memory_utilization
+        fitting_gpus = sorted(
+            (spec for spec in GPU_CATALOG.values() if spec.vram_gb >= min_vram_needed and spec.vendor in {"nvidia", "amd", "apple"}),
+            key=lambda s: (s.vram_gb, s.hourly_rate_usd),
+        )
+        if fitting_gpus:
+            g = fitting_gpus[0]
+            fit_suggestions.append(
+                f"Smallest single GPU that fits fully at 4-bit: {g.name} ({g.vram_gb:.0f} GB VRAM, preset `--gpu {g.key}`)."
+            )
 
     alternatives = [c for c in evaluated if c != recommended]
 
@@ -244,4 +310,7 @@ def build_plan(
         alternatives=alternatives,
         vllm_command=export_vllm_command(model.model_id, recommended),
         sglang_command=export_sglang_command(model.model_id, recommended),
+        llamacpp_command=export_llamacpp_command(model.model_id, recommended, gpu_layers=gpu_layers_for_llamacpp),
+        ollama_command=export_ollama_command(model.model_id, recommended),
+        fit_suggestions=fit_suggestions,
     )

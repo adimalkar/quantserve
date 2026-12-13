@@ -145,10 +145,10 @@ class CodingCanaryProbe(BaseProbe):
             resp = await client.chat_complete(
                 model=model,
                 messages=[
-                    {"role": "system", "content": "Return clean, self-contained Python 3 code with no external libraries."},
+                    {"role": "system", "content": "Return concise, self-contained Python 3 code with no external libraries or long prose."},
                     {"role": "user", "content": task.prompt},
                 ],
-                max_tokens=400,
+                max_tokens=1024,
                 temperature=0.0,
             )
             if not resp.ok:
@@ -166,6 +166,8 @@ class CodingCanaryProbe(BaseProbe):
 
             code = extract_python_code(resp.content)
             passed, err = await asyncio.to_thread(_execute_code_isolated, code, task.test_harness)
+            if not passed and resp.finish_reason == "length":
+                err = f"Output truncated (hit max_tokens=1024; finish_reason=length): {err}"
             results.append(
                 ProbeCaseResult(
                     case_id=task.case_id,

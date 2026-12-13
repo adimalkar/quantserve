@@ -28,6 +28,8 @@ from quantserve.hardware.probe import probe_hardware
 from quantserve.planner.exporters import (
     export_docker_compose,
     export_kubernetes_manifest,
+    export_llamacpp_command,
+    export_ollama_modelfile,
     export_sglang_command,
     export_vllm_yaml,
 )
@@ -38,9 +40,11 @@ from quantserve.reporting.html_report import render_html_report
 from quantserve.reporting.markdown import render_compare_markdown, render_gate_markdown
 from quantserve.shadow.config import (
     DEFAULT_CONFIG_PATH,
+    PROVIDER_PRESETS,
     EndpointTarget,
     ShadowConfig,
     discover_local_servers,
+    is_private_or_local_url,
     load_shadow_config,
     redact_payload,
     save_shadow_config,
@@ -117,10 +121,34 @@ def cmd_ui(args: Any) -> int:
 
 
 def cmd_init(args: Any) -> int:
-    """Quick setup wizard: auto-discovers local LLM servers and writes quantserve.yaml."""
+    """Quick setup wizard: auto-detects provider API keys & local LLM servers and writes quantserve.yaml."""
+    from urllib.parse import urlparse
+
     cfg_path = Path(args.config) if getattr(args, "config", None) else DEFAULT_CONFIG_PATH
+    existed = cfg_path.is_file()
     cfg = load_shadow_config(cfg_path)
     found = asyncio.run(discover_local_servers())
+    warnings: List[str] = []
+
+    # Auto-select Primary provider based on API keys actually present in the environment
+    # when starting fresh and user did not pass explicit --primary-url / --primary-model.
+    explicit_primary = bool(getattr(args, "primary_url", None) or getattr(args, "primary_model", None))
+    detected_provider: str | None = None
+    if not existed and not explicit_primary:
+        cur_env = (cfg.primary.api_key_env or "").strip()
+        if not (cur_env and os.environ.get(cur_env, "").strip()):
+            for preset in PROVIDER_PRESETS:
+                env_name = (preset.get("api_key_env") or "").strip()
+                if env_name and os.environ.get(env_name, "").strip():
+                    cfg.primary = EndpointTarget(
+                        label=f"Primary ({preset['name']})",
+                        base_url=preset["base_url"],
+                        model=preset["default_model"],
+                        api_key_env=env_name,
+                        protocol="anthropic" if preset["name"].startswith("Anthropic") else "openai",
+                    )
+                    detected_provider = f"{preset['name']} ({env_name})"
+                    break
 
     if found:
         first = found[0]
@@ -136,6 +164,16 @@ def cmd_init(args: Any) -> int:
 
     if getattr(args, "primary_url", None):
         cfg.primary.base_url = args.primary_url
+        if is_private_or_local_url(args.primary_url):
+            cfg.primary.api_key_env = ""
+        else:
+            p_host = (urlparse(args.primary_url).hostname or "").lower()
+            for preset in PROVIDER_PRESETS:
+                if (urlparse(preset["base_url"]).hostname or "").lower() == p_host:
+                    cfg.primary.api_key_env = preset["api_key_env"]
+                    if preset["name"].startswith("Anthropic"):
+                        cfg.primary.protocol = "anthropic"
+                    break
     if getattr(args, "primary_model", None):
         cfg.primary.model = args.primary_model
         cfg.primary.label = f"Primary ({args.primary_model})"
@@ -151,19 +189,50 @@ def cmd_init(args: Any) -> int:
         ]
     elif getattr(args, "candidate_model", None) and cfg.candidates:
         cfg.candidates[0].model = args.candidate_model
-        cfg.candidates[0].label = f"Candidate ({args.candidate_model})"
+        base_lbl = found[0]["name"] if found else "Candidate"
+        cfg.candidates[0].label = f"{base_lbl} ({args.candidate_model})"
+
+    # Warn if the configured Primary API key env var is unset in this shell
+    p_env = (cfg.primary.api_key_env or "").strip()
+    if p_env and not is_private_or_local_url(cfg.primary.base_url) and not os.environ.get(p_env, "").strip():
+        warnings.append(
+            f"Primary API key env var '{p_env}' is not set in this shell — export {p_env}=... or switch provider in Web Studio Configure."
+        )
 
     saved = save_shadow_config(cfg, cfg_path)
     if getattr(args, "json", False):
-        print(json.dumps({"saved": str(saved), "discovered_local": found, "config": cfg.model_dump(mode="json")}, indent=2))
+        print(
+            json.dumps(
+                {
+                    "saved": str(saved),
+                    "detected_primary_provider": detected_provider,
+                    "discovered_local": found,
+                    "warnings": warnings,
+                    "config": cfg.model_dump(mode="json"),
+                },
+                indent=2,
+            )
+        )
         return 0
 
     console.print(f"[bold green]Wrote {saved}[/bold green]")
+    if detected_provider:
+        console.print(f"Auto-selected Primary from environment: [cyan]{detected_provider}[/cyan] -> {cfg.primary.model}")
+    else:
+        console.print(f"Primary: [cyan]{cfg.primary.label}[/cyan] ({cfg.primary.model} @ {cfg.primary.base_url})")
     if found:
         names = ", ".join(f"{s['name']} ({s['base_url']})" for s in found)
         console.print(f"Auto-detected local servers: [cyan]{names}[/cyan]")
+        first_models = found[0].get("models") or []
+        if len(first_models) > 1 and not getattr(args, "candidate_model", None):
+            console.print(
+                f"[dim]{found[0]['name']} serves {len(first_models)} models ({', '.join(first_models[:8])}). "
+                f"Selected '{cfg.candidates[0].model}'; switch anytime with --candidate-model <id> or Web Studio Configure.[/dim]"
+            )
     else:
         console.print("[dim]No local Ollama/vLLM/SGLang/llama.cpp servers detected right now (you can configure them anytime in the Web UI).[/dim]")
+    for w in warnings:
+        console.print(f"[bold yellow]Warning:[/bold yellow] {w}")
     console.print("Next step: run [bold]quantserve[/bold] (or [bold]quantserve --demo[/bold] to explore immediately).")
     return 0
 
@@ -588,6 +657,10 @@ def cmd_plan(args: Any) -> int:
             content = export_kubernetes_manifest(model.model_id, plan.recommended)
         elif fmt == "sglang":
             content = export_sglang_command(model.model_id, plan.recommended) + "\n"
+        elif fmt == "llamacpp":
+            content = (plan.llamacpp_command or export_llamacpp_command(model.model_id, plan.recommended)) + "\n"
+        elif fmt == "ollama":
+            content = export_ollama_modelfile(model.model_id, plan.recommended)
         else:
             content = plan.model_dump_json(indent=2) + "\n"
         out_path.write_text(content, encoding="utf-8")
@@ -610,9 +683,22 @@ def cmd_plan(args: Any) -> int:
         f"Weights {rec.weight_vram_gb:.2f} GB + KV {rec.kv_cache_vram_gb:.2f} GB + Overhead {rec.activation_overhead_gb:.2f} GB = "
         f"[bold]{rec.total_estimated_vram_gb:.2f} GB[/bold] (headroom: {rec.vram_headroom_gb:+.2f} GB)",
     )
-    console.print(Panel(info, title="QuantServe Analytical Plan (Estimate — Verify Live)", border_style="cyan"))
-    console.print(f"[bold]vLLM command:[/bold]\n  {plan.vllm_command}\n")
-    console.print(f"[bold]SGLang command:[/bold]\n  {plan.sglang_command}\n")
+    console.print(Panel(info, title="QuantServe Analytical Plan (Estimate — Verify Live)", border_style="cyan" if rec.fits_hardware else "red"))
+    if rec.fits_hardware:
+        console.print(f"[bold]vLLM command:[/bold]\n  {plan.vllm_command}\n")
+        console.print(f"[bold]SGLang command:[/bold]\n  {plan.sglang_command}\n")
+        if plan.llamacpp_command:
+            console.print(f"[bold]llama.cpp command:[/bold]\n  {plan.llamacpp_command}\n")
+        if plan.ollama_command:
+            console.print(f"[bold]Ollama command:[/bold]\n  {plan.ollama_command}\n")
+    else:
+        if plan.fit_suggestions:
+            bullets = "\n".join(f"• {s}" for s in plan.fit_suggestions)
+            console.print(Panel(bullets, title="What WOULD Fit on This Hardware", border_style="yellow"))
+        if plan.llamacpp_command:
+            console.print(f"[bold]llama.cpp partial-offload command:[/bold]\n  {plan.llamacpp_command}\n")
+        if plan.ollama_command:
+            console.print(f"[bold]Ollama command (uses automatic partial GPU offload):[/bold]\n  {plan.ollama_command}\n")
     if args.export_output:
         console.print(f"[green]Exported {args.export_format} artifact to {args.export_output}[/green]")
     return 0
@@ -680,7 +766,10 @@ def cmd_bench(args: Any) -> int:
     table.add_row("TTFT (P50 / P95 / P99)", f"{srv.ttft_p50_ms} / {srv.ttft_p95_ms} / {srv.ttft_p99_ms} ms")
     table.add_row("TPOT (P50 / P95 / P99)", f"{srv.tpot_p50_ms} / {srv.tpot_p95_ms} / {srv.tpot_p99_ms} ms")
     table.add_row("Throughput", f"{srv.output_tokens_per_s:.1f} out tok/s · {srv.request_throughput_rps:.2f} req/s")
-    table.add_row("SLO Goodput", f"{srv.slo_goodput_rps:.2f} req/s ({srv.slo_compliance_pct:.1f}%)")
+    table.add_row(
+        "SLO Goodput",
+        f"{srv.slo_goodput_rps:.2f} req/s ({srv.slo_compliance_pct:.1f}% · targets: TTFT≤{srv.slo_ttft_ms:.0f}ms, TPOT≤{srv.slo_tpot_ms:.0f}ms)",
+    )
     if srv.cost_per_1m_output_tokens_usd is not None:
         table.add_row("Cost / 1M Output Tok", f"${srv.cost_per_1m_output_tokens_usd:.4f}")
     if tel.peak_vram_gb is not None:
@@ -688,6 +777,16 @@ def cmd_bench(args: Any) -> int:
     if tel.kv_cache_usage_peak_pct is not None:
         table.add_row("Server KV Cache Peak", f"{tel.kv_cache_usage_peak_pct:.1f}%")
     console.print(Panel(table, border_style="green" if srv.failed_requests == 0 else "yellow"))
+    if (
+        srv.successful_requests > 0
+        and srv.slo_compliance_pct < 50.0
+        and args.slo_ttft is None
+        and args.slo_tpot is None
+    ):
+        console.print(
+            "[dim]Tip: Default SLO targets are tuned for datacenter GPUs. "
+            "For local GPUs, pass e.g. --slo-ttft 5000 --slo-tpot 100.[/dim]"
+        )
 
     if report.quality is not None:
         q_table = Table(title=f"Quantization Canary Quality ({report.quality.overall_pass_rate * 100:.1f}% overall)")

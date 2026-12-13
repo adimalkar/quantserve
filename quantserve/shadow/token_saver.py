@@ -298,6 +298,69 @@ class LoopGuard:
         )
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
+    @staticmethod
+    def _has_turn_history(messages: List[Dict[str, Any]]) -> bool:
+        return len(messages) >= 3 or any(
+            isinstance(m, dict) and m.get("role") in {"assistant", "tool"} for m in messages
+        )
+
+    def check_only(
+        self,
+        model: str,
+        messages: List[Dict[str, Any]],
+        max_identical: int = 3,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        now: Optional[float] = None,
+        system: Any = None,
+        session_id: Optional[str] = None,
+    ) -> Tuple[bool, int]:
+        """Check whether sending this turn would hit the loop limit WITHOUT recording it yet.
+
+        Call `record()` only after upstream returns HTTP 200 so failed HTTP 4xx/5xx retries
+        never falsely increment the loop streak.
+        """
+        if max_identical <= 0:
+            return False, 0
+        msgs = messages or []
+        if not self._has_turn_history(msgs):
+            return False, 0
+        ts = time.monotonic() if now is None else float(now)
+        cutoff = ts - self.window_s
+        fp = self._fingerprint(model, msgs, tools, system=system, session_id=session_id)
+        with self._lock:
+            hits = [t for t in self._buckets.get(fp, []) if t >= cutoff]
+            if hits:
+                self._buckets[fp] = hits
+            elif fp in self._buckets:
+                del self._buckets[fp]
+            projected = len(hits) + 1
+            return projected >= max_identical, projected
+
+    def record(
+        self,
+        model: str,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]] = None,
+        now: Optional[float] = None,
+        system: Any = None,
+        session_id: Optional[str] = None,
+    ) -> int:
+        """Record a successful (HTTP 200) multi-turn request in the sliding window."""
+        msgs = messages or []
+        if not self._has_turn_history(msgs):
+            return 0
+        ts = time.monotonic() if now is None else float(now)
+        cutoff = ts - self.window_s
+        fp = self._fingerprint(model, msgs, tools, system=system, session_id=session_id)
+        with self._lock:
+            hits = [t for t in self._buckets.get(fp, []) if t >= cutoff]
+            hits.append(ts)
+            self._buckets[fp] = hits
+            self._buckets.move_to_end(fp)
+            while len(self._buckets) > self.max_entries:
+                self._buckets.popitem(last=False)
+            return len(hits)
+
     def check_and_record(
         self,
         model: str,
@@ -316,23 +379,10 @@ class LoopGuard:
         if max_identical <= 0:
             return False, 0
         msgs = messages or []
-        has_turn_history = len(msgs) >= 3 or any(
-            isinstance(m, dict) and m.get("role") in {"assistant", "tool"} for m in msgs
-        )
-        if not has_turn_history:
+        if not self._has_turn_history(msgs):
             return False, 0
-        ts = time.monotonic() if now is None else float(now)
-        cutoff = ts - self.window_s
-        fp = self._fingerprint(model, msgs, tools, system=system, session_id=session_id)
-        with self._lock:
-            hits = [t for t in self._buckets.get(fp, []) if t >= cutoff]
-            hits.append(ts)
-            self._buckets[fp] = hits
-            self._buckets.move_to_end(fp)
-            while len(self._buckets) > self.max_entries:
-                self._buckets.popitem(last=False)
-            count = len(hits)
-            return count >= max_identical, count
+        count = self.record(model, msgs, tools=tools, now=now, system=system, session_id=session_id)
+        return count >= max_identical, count
 
 
 def is_auxiliary_utility_turn(

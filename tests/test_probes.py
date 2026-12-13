@@ -58,3 +58,26 @@ def test_custom_probe_assertions():
     assert evaluate_custom_assertions(json.dumps({"service": "api", "healthy": True}), json_row) is None
     assert evaluate_custom_assertions(json.dumps({"service": "api"}), json_row) is not None
     assert evaluate_custom_assertions("not json", json_row) is not None
+
+
+@pytest.mark.asyncio
+async def test_coding_canary_uses_1024_tokens_and_labels_length_truncation():
+    from quantserve.bench.client import ChatResponse
+    from quantserve.probes.coding_canary import CodingCanaryProbe
+
+    seen_max_tokens = []
+
+    class FakeClient:
+        async def chat_complete(self, **kwargs):
+            seen_max_tokens.append(kwargs.get("max_tokens"))
+            return ChatResponse(
+                ok=True,
+                content="def merge_intervals(intervals):\n    '''Long docstring...",
+                finish_reason="length",
+                latency_ms=50.0,
+            )
+
+    res = await CodingCanaryProbe().run(FakeClient(), model="qwen4-35b", tier="fast")
+    assert all(m == 1024 for m in seen_max_tokens)
+    assert res.passed_cases == 0
+    assert all("Output truncated" in (c.failure_reason or "") and "finish_reason=length" in (c.failure_reason or "") for c in res.cases)

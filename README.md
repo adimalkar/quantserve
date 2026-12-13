@@ -158,7 +158,7 @@ Designed so AI coding agents can debug and iterate on model migrations **without
 # Install progressive-disclosure SKILL.md (loads ~40 tokens until invoked)
 quantserve skill install --target opencode   # or: global-opencode | hermes | claude | cursor | gemini | codex | global-claude | global-gemini
 
-# Or run the ultra-thin 3-tool stdio MCP server (<350-token total tool schema)
+# Or run the compact 3-tool stdio MCP server (~1.3K-token annotated schema, ~150-token digests)
 uvx quantserve mcp   # or: quantserve mcp
 ```
 
@@ -291,7 +291,7 @@ Configure all 5 directly in the Web UI (**Configure → Token & Quota Savers**) 
 | **SHA256 SQLite Cache** | Content-addressed `response_cache` serves repeated candidate prompts instantly at **`$0` / 0 tokens**. |
 | **`$0` Deterministic Diffs** | Catches broken JSON, missing keys, type mismatches, raw `<tool_call>` leaks, wrong tool names/args, refusal mismatches, and 2× latency spikes locally. |
 | **Daily Spend Circuit-Breaker** | `max_daily_spend_usd` auto-pauses paid cloud shadow/judge calls when hit, while keeping `$0` local Ollama/vLLM mirroring unlimited. |
-| **3-Tool Thin MCP (`<350` tok)** | Exposes only `quantserve_summary`, `quantserve_inspect`, and `quantserve_replay`—eliminating 10k-token MCP tool-schema bloat. |
+| **3-Tool Thin MCP (~1.3K tok)** | Exposes only `quantserve_summary`, `quantserve_inspect`, and `quantserve_replay` with full annotations & `outputSchema`—10x–30x smaller than typical 30–50 tool MCP servers. |
 
 ---
 
@@ -377,7 +377,7 @@ LiteLLM is an API gateway focused on routing across providers (requiring Postgre
 No. Core QuantServe installs in seconds using pure Python (`aiohttp`, `httpx`, `pydantic`, `pyyaml`, `rich`) and stores everything in a single local SQLite file (`.quantserve/captures.db`). An optional `Dockerfile` is included if you prefer running it in a container.
 
 ### Does QuantServe burn extra tokens on LLM-as-a-judge or coding agent tool schemas?
-No. Structural diffs (JSON validity, missing keys, type mismatches, tool-call names/args, `<tool_call>` leaks, refusals, latency spikes) run locally for `$0`. Semantic grading (`quantserve judge`) is strictly opt-in for ambiguous plain-text diffs, `response_cache` deduplicates candidate calls in SQLite, `max_daily_spend_usd` caps paid shadow spend, and `quantserve mcp` exposes only 3 tools (<350-token schema) returning ~150-token digests.
+No. Structural diffs (JSON validity, missing keys, type mismatches, tool-call names/args, `<tool_call>` leaks, refusals, latency warnings) run locally for `$0`. Semantic grading (`quantserve judge`) is strictly opt-in for ambiguous plain-text diffs, `response_cache` deduplicates candidate calls in SQLite, `max_daily_spend_usd` caps paid shadow spend, and `quantserve mcp` exposes only 3 annotated tools (~1.3K-token schema) returning ~150-token digests.
 
 ### How does QuantServe save third-party API tokens and usage limits in OpenCode, Hermes Agent, Cline, or Claude Code?
 Point your harness's custom OpenAI or Anthropic base URL at QuantServe (`http://127.0.0.1:8080/v1` or `http://127.0.0.1:8080`). By default, QuantServe injects Anthropic/OpenRouter `cache_control` prompt-cache breakpoints on static system/tool/history blocks, alerts you if a dynamic system prompt busts provider caching, and halts identical runaway retry loops after 3 turns. You can also opt in to Primary retry TTL caching (`primary_cache_ttl_s`), offloading zero-tool title/summary turns to a cheap/local model (`offload_auxiliary`), and automatic failover to a Candidate model on HTTP `429`/`529` rate limits (`quota_fallback_to_candidate`).

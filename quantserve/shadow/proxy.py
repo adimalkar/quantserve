@@ -516,8 +516,10 @@ def create_shadow_app(
             state.store.record_savings_event("prefix_bust_warning", model=req_model, detail=bust_detail)
 
         # 1. Runaway Loop Guard (halts 3+ identical consecutive multi-turn/tool loops at 0 upstream tokens)
+        # Check-only here; we record ONLY after upstream returns HTTP 200 so HTTP 4xx/5xx retries
+        # never falsely trigger loop blocking.
         if cfg.loop_guard_max_identical > 0:
-            blocked, streak = state.loop_guard.check_and_record(
+            blocked, streak = state.loop_guard.check_only(
                 req_model,
                 messages,
                 max_identical=cfg.loop_guard_max_identical,
@@ -548,13 +550,21 @@ def create_shadow_app(
                     f"[QuantServe Loop Guard] Blocked {streak} identical consecutive turns to protect your "
                     f"'{req_model}' token quota. Change approach, inspect the last tool error, or ask the user."
                 )
-                if is_stream:
-                    return await _send_sse_chunks(
-                        request, build_openai_sse_chunks(req_model, halt_msg), "loop-guard-blocked", session_id=session_id
-                    )
                 return web.json_response(
-                    build_openai_chat_response(req_model, halt_msg, prompt_tokens=0, completion_tokens=0),
-                    headers={"X-QuantServe-Route": "loop-guard-blocked", "X-QuantServe-Session": session_id},
+                    {
+                        "error": {
+                            "message": halt_msg,
+                            "type": "loop_guard_blocked",
+                            "code": "loop_guard",
+                            "param": None,
+                        }
+                    },
+                    status=429,
+                    headers={
+                        "X-QuantServe-Route": "loop-guard-blocked",
+                        "X-QuantServe-Loop-Guard": "blocked",
+                        "X-QuantServe-Session": session_id,
+                    },
                 )
 
         # 2. Opt-in Primary Exact-Match TTL Cache (0 upstream tokens on deterministic retries)
@@ -724,6 +734,8 @@ def create_shadow_app(
                     c_ctx = c_client.stream("POST", f"{canary_v1}/chat/completions", headers=canary_headers, json=canary_body)
                     c_resp = await c_ctx.__aenter__()
                     if c_resp.status_code == 200:
+                        if cfg.loop_guard_max_identical > 0:
+                            state.loop_guard.record(req_model, messages, tools=tools, session_id=session_id)
                         stream_out = web.StreamResponse(
                             status=200,
                             headers={
@@ -817,6 +829,8 @@ def create_shadow_app(
                         c_resp = await c_client.post(f"{canary_v1}/chat/completions", headers=canary_headers, json=canary_body)
                     c_e2e_ms = round((time.perf_counter() - t_canary_start) * 1000.0, 2)
                     if c_resp.status_code == 200:
+                        if cfg.loop_guard_max_identical > 0:
+                            state.loop_guard.record(req_model, messages, tools=tools, session_id=session_id)
                         c_content = ""
                         c_tools: List[Dict[str, Any]] = []
                         try:
@@ -909,6 +923,9 @@ def create_shadow_app(
                     if fb_resp is not None:
                         return fb_resp
                 return web.Response(status=status_code, body=err_bytes, content_type="application/json")
+
+            if cfg.loop_guard_max_identical > 0:
+                state.loop_guard.record(req_model, messages, tools=tools, session_id=session_id)
 
             stream_out = web.StreamResponse(
                 status=200,
@@ -1071,6 +1088,8 @@ def create_shadow_app(
                     return fb_resp
             return web.Response(status=upstream_resp.status_code, body=upstream_resp.content, content_type="application/json")
 
+        if cfg.loop_guard_max_identical > 0:
+            state.loop_guard.record(req_model, messages, tools=tools, session_id=session_id)
         data = upstream_resp.json()
         choices = data.get("choices") or []
         msg = choices[0].get("message") if choices and isinstance(choices[0], dict) else {}
@@ -1204,9 +1223,9 @@ def create_shadow_app(
         if busted and bust_detail:
             state.store.record_savings_event("prefix_bust_warning", model=req_model, detail=bust_detail)
 
-        # 1. Runaway Loop Guard (Anthropic wire format)
+        # 1. Runaway Loop Guard (Anthropic wire format; records only on HTTP 200)
         if cfg.loop_guard_max_identical > 0:
-            blocked, streak = state.loop_guard.check_and_record(
+            blocked, streak = state.loop_guard.check_only(
                 req_model,
                 messages,
                 max_identical=cfg.loop_guard_max_identical,
@@ -1238,13 +1257,14 @@ def create_shadow_app(
                     f"[QuantServe Loop Guard] Blocked {streak} identical consecutive turns to protect your "
                     f"'{req_model}' token quota. Change approach, inspect the last tool error, or ask the user."
                 )
-                if is_stream:
-                    return await _send_sse_chunks(
-                        request, build_anthropic_sse_chunks(req_model, halt_msg), "loop-guard-blocked", session_id=session_id
-                    )
                 return web.json_response(
-                    build_anthropic_message_response(req_model, halt_msg),
-                    headers={"X-QuantServe-Route": "loop-guard-blocked", "X-QuantServe-Session": session_id},
+                    {"type": "error", "error": {"type": "loop_guard_blocked", "message": halt_msg}},
+                    status=429,
+                    headers={
+                        "X-QuantServe-Route": "loop-guard-blocked",
+                        "X-QuantServe-Loop-Guard": "blocked",
+                        "X-QuantServe-Session": session_id,
+                    },
                 )
 
         # 2. Opt-in Primary Exact-Match TTL Cache (Anthropic)
@@ -1351,6 +1371,10 @@ def create_shadow_app(
                         return fb_resp
                 return web.Response(status=status_code, body=err_bytes, content_type="application/json")
 
+            if cfg.loop_guard_max_identical > 0:
+                state.loop_guard.record(
+                    req_model, messages, tools=tools, system=body.get("system"), session_id=session_id
+                )
             stream_out = web.StreamResponse(
                 status=200,
                 headers={
@@ -1490,6 +1514,10 @@ def create_shadow_app(
                     return fb_resp
             return web.Response(status=upstream_resp.status_code, body=upstream_resp.content, content_type="application/json")
 
+        if cfg.loop_guard_max_identical > 0:
+            state.loop_guard.record(
+                req_model, messages, tools=tools, system=body.get("system"), session_id=session_id
+            )
         data = upstream_resp.json()
         cache_read_in = int(((data.get("usage") or {}).get("cache_read_input_tokens")) or 0)
         if cache_read_in > 0:

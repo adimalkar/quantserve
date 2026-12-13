@@ -82,7 +82,7 @@
         "name": "Does QuantServe burn extra tokens on LLM-as-a-judge or coding agent tool schemas?",
         "acceptedAnswer": {
           "@type": "Answer",
-          "text": "No. Deterministic JSON, tool-call, refusal, and latency checks run locally for $0. Semantic grading via quantserve judge is strictly opt-in for ambiguous plain-text diffs, a SHA256 SQLite cache deduplicates candidate calls, max_daily_spend_usd caps paid shadow spend, and quantserve mcp exposes only 3 tools (<350-token schema) returning ~150-token digests."
+          "text": "No. Deterministic JSON, tool-call, refusal, and latency checks run locally for $0. Semantic grading via quantserve judge is strictly opt-in for ambiguous plain-text diffs, a SHA256 SQLite cache deduplicates candidate calls, max_daily_spend_usd caps paid shadow spend, and quantserve mcp exposes only 3 annotated tools (~1.3K-token schema) returning ~150-token digests."
         }
       },
       {
@@ -209,7 +209,7 @@
       </div>
       <div class="card">
         <h3>Zero-Waste Coding Agent Surface</h3>
-        <p>Includes progressive-disclosure <code>SKILL.md</code> (OpenCode, Hermes, Claude, Cursor, Gemini, Codex), ~150-token <code>--agent</code> digests, and an ultra-thin 3-tool stdio MCP server (<code>&lt;350</code>-token schema).</p>
+        <p>Includes progressive-disclosure <code>SKILL.md</code> (OpenCode, Hermes, Claude, Cursor, Gemini, Codex), ~150-token <code>--agent</code> digests, and a compact 3-tool stdio MCP server (~1.3K-token annotated schema).</p>
       </div>
     </div>
 

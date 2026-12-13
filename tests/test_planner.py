@@ -207,3 +207,25 @@ def test_plan_does_not_budget_gpus_that_cannot_join_the_tp_group():
         2 * node.vram_gb * 0.90 - cfg.total_estimated_vram_gb, abs=0.001
     )
     assert cfg.fits_hardware
+
+
+def test_plan_quant_q4_flag_llamacpp_ollama_and_oom_fit_suggestions():
+    from quantserve.planner.exporters import export_llamacpp_command, export_ollama_modelfile
+
+    # 1. --quant q4 emits real quantization flags in vLLM/SGLang (#48)
+    model_7b = resolve_model_spec("Qwen/Qwen2.5-7B-Instruct", allow_network=False)
+    plan_q4 = build_plan(model_7b, get_gpu_spec("rtx_4060"), context_len=4096, target_concurrency=1, preferred_quant="q4")
+    assert "--quantization bitsandbytes" in plan_q4.vllm_command
+    assert "--quantization bitsandbytes" in plan_q4.sglang_command
+    assert "llama-server" in plan_q4.llamacpp_command
+    assert "ollama run" in plan_q4.ollama_command
+    assert "FROM hf.co/" in export_ollama_modelfile(model_7b.model_id, plan_q4.recommended)
+
+    # 2. OOM 32B model on 6 GB laptop clamps max_seqs=1 and gives concrete 'What WOULD fit' guidance (#46, #47)
+    model_32b = resolve_model_spec("Qwen/Qwen2.5-32B-Instruct", allow_network=False)
+    plan_oom = build_plan(model_32b, get_gpu_spec("rtx4050"), context_len=4096, target_concurrency=16)
+    assert plan_oom.recommended.fits_hardware is False
+    assert plan_oom.recommended.max_num_seqs == 1
+    assert any("llama.cpp" in s and "-ngl" in s for s in plan_oom.fit_suggestions)
+    assert any("Smallest single GPU" in s for s in plan_oom.fit_suggestions)
+    assert "-ngl" in export_llamacpp_command(model_32b.model_id, plan_oom.recommended, gpu_layers=12)

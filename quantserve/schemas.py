@@ -100,6 +100,9 @@ class PlanResult(BaseModel):
     alternatives: List[PlannedConfig] = Field(default_factory=list)
     vllm_command: str
     sglang_command: str
+    llamacpp_command: str = ""
+    ollama_command: str = ""
+    fit_suggestions: List[str] = Field(default_factory=list)
 
 
 class RequestTelemetry(BaseModel):

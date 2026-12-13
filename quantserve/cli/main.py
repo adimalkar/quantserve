@@ -54,6 +54,12 @@ def build_parser() -> argparse.ArgumentParser:
     # 2. init
     p_init = sub.add_parser("init", help="Auto-detect provider keys & local LLM servers to generate quantserve.yaml")
     p_init.add_argument("--config", type=str, default=None, help="Output path for quantserve.yaml")
+    p_init.add_argument(
+        "--primary-preset",
+        choices=["deepseek", "groq", "openai", "anthropic", "together", "fireworks", "openrouter"],
+        default=None,
+        help="Select Primary cloud provider by preset name (e.g. deepseek, openai, anthropic, openrouter)",
+    )
     p_init.add_argument("--primary-url", type=str, default=None, help="Primary provider base URL override")
     p_init.add_argument("--primary-model", type=str, default=None, help="Primary model ID override")
     p_init.add_argument("--candidate-url", type=str, default=None, help="Candidate endpoint base URL override")

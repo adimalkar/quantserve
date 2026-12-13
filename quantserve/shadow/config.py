@@ -76,15 +76,19 @@ PROVIDER_PRESETS: List[Dict[str, str]] = [
 ]
 
 # Static cloud provider metadata & constant warning strings (used by `quantserve init`)
-_CLOUD_PROVIDER_ENV_TABLE: Tuple[Tuple[str, str, str, str, str], ...] = (
-    ("OpenAI", "https://api.openai.com/v1", "gpt-4o", "OPENAI_API_KEY", "openai"),
-    ("Anthropic (Claude)", "https://api.anthropic.com", "claude-sonnet-4-5", "ANTHROPIC_API_KEY", "anthropic"),
-    ("OpenRouter", "https://openrouter.ai/api/v1", "anthropic/claude-sonnet-4", "OPENROUTER_API_KEY", "openai"),
-    ("DeepSeek", "https://api.deepseek.com/v1", "deepseek-flash", "DEEPSEEK_API_KEY", "openai"),
-    ("Groq", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile", "GROQ_API_KEY", "openai"),
-    ("Together AI", "https://api.together.xyz/v1", "meta-llama/Llama-3.3-70B-Instruct-Turbo", "TOGETHER_API_KEY", "openai"),
-    ("Fireworks AI", "https://api.fireworks.ai/inference/v1", "accounts/fireworks/models/deepseek-v3", "FIREWORKS_API_KEY", "openai"),
+# Ordered with direct/lower-cost providers before multi-provider aggregators (OpenRouter) so
+# non-interactive auto-detection does not silently pick an expensive default when multiple keys exist.
+_CLOUD_PROVIDER_ENV_TABLE: Tuple[Tuple[str, str, str, str, str, str], ...] = (
+    ("deepseek", "DeepSeek", "https://api.deepseek.com/v1", "deepseek-flash", "DEEPSEEK_API_KEY", "openai"),
+    ("groq", "Groq", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile", "GROQ_API_KEY", "openai"),
+    ("openai", "OpenAI", "https://api.openai.com/v1", "gpt-4o", "OPENAI_API_KEY", "openai"),
+    ("anthropic", "Anthropic (Claude)", "https://api.anthropic.com", "claude-sonnet-4-5", "ANTHROPIC_API_KEY", "anthropic"),
+    ("together", "Together AI", "https://api.together.xyz/v1", "meta-llama/Llama-3.3-70B-Instruct-Turbo", "TOGETHER_API_KEY", "openai"),
+    ("fireworks", "Fireworks AI", "https://api.fireworks.ai/inference/v1", "accounts/fireworks/models/deepseek-v3", "FIREWORKS_API_KEY", "openai"),
+    ("openrouter", "OpenRouter", "https://openrouter.ai/api/v1", "anthropic/claude-sonnet-4", "OPENROUTER_API_KEY", "openai"),
 )
+
+CLOUD_PRESET_SLUGS: Tuple[str, ...] = tuple(row[0] for row in _CLOUD_PROVIDER_ENV_TABLE)
 
 _MISSING_ENV_WARNINGS: Dict[str, str] = {
     "OPENAI_API_KEY": "OPENAI_API_KEY is not set in this shell — export it or switch provider in Web Studio Configure.",
@@ -97,10 +101,11 @@ _MISSING_ENV_WARNINGS: Dict[str, str] = {
 }
 
 
-def detect_primary_from_env() -> Optional[Tuple[str, "EndpointTarget"]]:
-    """Return `(provider_name, EndpointTarget)` for the first cloud provider whose env var is set."""
-    for name, base_url, default_model, env_var, proto in _CLOUD_PROVIDER_ENV_TABLE:
-        if os.environ.get(env_var, "").strip():
+def get_cloud_provider_preset(slug: str) -> Optional[Tuple[str, "EndpointTarget"]]:
+    """Resolve a `--primary-preset` slug (e.g. 'deepseek', 'openrouter', 'openai') to an EndpointTarget."""
+    key = (slug or "").strip().lower()
+    for p_slug, name, base_url, default_model, env_var, proto in _CLOUD_PROVIDER_ENV_TABLE:
+        if key == p_slug or key == name.lower():
             return (
                 name,
                 EndpointTarget(
@@ -114,10 +119,40 @@ def detect_primary_from_env() -> Optional[Tuple[str, "EndpointTarget"]]:
     return None
 
 
+def detect_all_primaries_from_env() -> List[Tuple[str, str, "EndpointTarget"]]:
+    """Return all `(slug, provider_name, EndpointTarget)` whose provider env var is set."""
+    found: List[Tuple[str, str, EndpointTarget]] = []
+    for p_slug, name, base_url, default_model, env_var, proto in _CLOUD_PROVIDER_ENV_TABLE:
+        if os.environ.get(env_var, "").strip():
+            found.append(
+                (
+                    p_slug,
+                    name,
+                    EndpointTarget(
+                        label=f"Primary ({name})",
+                        base_url=base_url,
+                        model=default_model,
+                        api_key_env=env_var,
+                        protocol=proto,  # type: ignore[arg-type]
+                    ),
+                )
+            )
+    return found
+
+
+def detect_primary_from_env() -> Optional[Tuple[str, "EndpointTarget"]]:
+    """Return `(provider_name, EndpointTarget)` for the highest-priority cloud provider whose env var is set."""
+    all_found = detect_all_primaries_from_env()
+    if not all_found:
+        return None
+    _slug, name, target = all_found[0]
+    return name, target
+
+
 def infer_provider_env_for_url(base_url: str) -> Tuple[Optional[str], Optional[str]]:
     """Return `(env_var_name, protocol)` matching a known cloud provider hostname, if any."""
     host = (urlparse(base_url).hostname or "").lower()
-    for _name, p_url, _model, env_var, proto in _CLOUD_PROVIDER_ENV_TABLE:
+    for _slug, _name, p_url, _model, env_var, proto in _CLOUD_PROVIDER_ENV_TABLE:
         if (urlparse(p_url).hostname or "").lower() == host:
             return env_var, proto
     return None, None

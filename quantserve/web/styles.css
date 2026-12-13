@@ -180,7 +180,7 @@ html, body {
 .dropdown-menu hr { border: 0; border-top: 1px solid var(--border); margin: 6px 0; }
 .dropdown-section-label { font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); padding: 2px 10px 4px; font-weight: 700; }
 .dropdown-menu .danger-item { color: var(--red); }
-.price-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.price-row { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; min-width: 0; }
 .test-conn-row { display: flex; align-items: center; gap: 8px; margin-top: 6px; flex-wrap: wrap; }
 .conn-status { font-size: 11.5px; font-family: var(--mono); color: var(--muted); }
 .link-btn { background: none; border: 0; padding: 0; color: var(--accent); text-decoration: underline; cursor: pointer; font: inherit; }
@@ -597,7 +597,7 @@ html, body {
 }
 .modal-card {
   width: 100%;
-  max-width: 720px;
+  max-width: 860px;
   max-height: 90vh;
   background: var(--surface);
   border: 1px solid var(--border);
@@ -615,7 +615,7 @@ html, body {
 }
 .modal-head h2 { margin: 0; font-size: 16px; }
 .modal-close { background: transparent; border: 0; color: var(--muted); font-size: 18px; cursor: pointer; }
-.modal-body { padding: 16px 18px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
+.modal-body { padding: 16px 18px; overflow-y: auto; overflow-x: hidden; display: flex; flex-direction: column; gap: 14px; }
 .modal-foot {
   display: flex;
   justify-content: flex-end;
@@ -664,11 +664,14 @@ html, body {
   color: #e0f2fe;
 }
 
-.form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.form-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 14px; }
 fieldset {
   border: 1px solid var(--border);
   border-radius: 9px;
   padding: 12px;
+  margin: 0;
+  min-width: 0;
+  max-width: 100%;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -680,8 +683,12 @@ fieldset label, .guard-grid label, .field-block {
   gap: 4px;
   font-size: 12px;
   color: var(--muted);
+  min-width: 0;
 }
 input[type="text"], input[type="number"], textarea {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
   background: var(--bg);
   border: 1px solid var(--border);
   border-radius: 7px;
@@ -690,8 +697,14 @@ input[type="text"], input[type="number"], textarea {
   font-size: 13px;
   font-family: var(--sans);
 }
+fieldset .select-input {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  text-overflow: ellipsis;
+}
 textarea { resize: vertical; font-family: var(--mono); }
-.guard-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; align-items: center; }
+.guard-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 10px; align-items: center; }
 .saver-fieldset { margin: 0; }
 .checkbox-row { flex-direction: row !important; align-items: center; gap: 8px !important; color: var(--text) !important; cursor: pointer; }
 

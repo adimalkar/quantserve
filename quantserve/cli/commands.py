@@ -198,8 +198,13 @@ def cmd_status(args: Any) -> int:
     table = Table(title=f"QuantServe Shadow Status ({summary['active_candidate'] or 'No candidate'})", show_header=False, box=None)
     table.add_column("Metric", style="bold cyan")
     table.add_column("Value")
-    table.add_row("Verdict", f"[bold]{summary['verdict']}[/bold] ({summary['parity_pct']}% parity across {summary['compared']} reqs)")
-    breakdown = f"matched={summary['matched']} · diverged={summary['diverged']} · errors={summary['errors']}"
+    verdict_detail = summary.get("verdict_summary") or f"{summary['parity_pct']}% parity across {summary['compared']} reqs"
+    verdict_line = f"[bold]{summary['verdict']}[/bold] ({verdict_detail})"
+    table.add_row("Verdict", verdict_line)
+    breakdown = f"matched={summary['matched']}"
+    if summary.get("slow_matches", 0) > 0:
+        breakdown += f" ({summary['slow_matches']} slow)"
+    breakdown += f" · diverged={summary['diverged']} · errors={summary['errors']}"
     if summary.get("untested", 0) > 0:
         reasons = ", ".join(f"{k}:{v}" for k, v in (summary.get("untested_reasons") or {}).items())
         breakdown += f" · untested={summary['untested']} ({reasons or 'candidate busy'})"
@@ -209,7 +214,12 @@ def cmd_status(args: Any) -> int:
         "Est. Monthly Savings",
         f"${summary['est_monthly_savings_usd']:,.2f}/mo ({summary['savings_pct']}% at {summary['monthly_request_volume']:,} req/mo)",
     )
-    if summary.get("speedup_x"):
+    if summary.get("latency_summary"):
+        table.add_row(
+            "P95 Latency",
+            f"{summary['primary_p95_ms']} ms → {summary['candidate_p95_ms']} ms ({summary['latency_summary']})",
+        )
+    elif summary.get("speedup_x"):
         table.add_row("P95 Latency", f"{summary['primary_p95_ms']} ms → {summary['candidate_p95_ms']} ms ({summary['speedup_x']}x)")
     table.add_row("Today Shadow Spend", f"${summary['today_shadow_spend_usd']:.4f}")
     qs = summary.get("quota_saved") or {}
@@ -232,13 +242,15 @@ def cmd_status(args: Any) -> int:
             table.add_row("Prefix Cache Warning", f"[bold yellow]{qs['prefix_bust_warnings']}x — {detail}[/bold yellow]")
     console.print(Panel(table, border_style="green" if summary["verdict"] == "READY_TO_SWITCH" else "yellow"))
 
-    if summary["failure_clusters"]:
-        ft = Table(title="Failure Clusters (inspect with `quantserve inspect <id>`)")
-        ft.add_column("Failure Type", style="bold red")
+    if summary["failure_clusters"] or summary.get("slow_matches", 0) > 0:
+        ft = Table(title="Failure Clusters & Notes (inspect with `quantserve inspect <id>`)")
+        ft.add_column("Type", style="bold red")
         ft.add_column("Count", justify="right")
         ft.add_column("Sample IDs")
         for c in summary["failure_clusters"]:
             ft.add_row(c["type"], str(c["count"]), ", ".join(c["sample_ids"]))
+        if summary.get("slow_matches", 0) > 0:
+            ft.add_row("[yellow]correct_but_slow (info)[/yellow]", str(summary["slow_matches"]), "—")
         console.print(ft)
     return exit_code
 
@@ -256,7 +268,11 @@ def cmd_inspect(args: Any) -> int:
         print(f"Error: Capture '{args.capture_id}' not found. Run `quantserve status` to list sample IDs.", file=os.sys.stderr)
         return 1
 
-    compact = format_compact_inspect(detail, candidate_label=getattr(args, "candidate", None))
+    compact = format_compact_inspect(
+        detail,
+        candidate_label=getattr(args, "candidate", None),
+        full=bool(getattr(args, "full", False)),
+    )
     if getattr(args, "agent", False):
         print(json.dumps(compact, separators=(",", ":")))
         return 0
@@ -436,6 +452,8 @@ def cmd_judge(args: Any) -> int:
         f"[bold]AI Judge complete:[/bold] judged={res['judged']} · acceptable={res['acceptable']} · "
         f"regressions={res['regressions']} · errors={res['errors']} · cache_hits={res['cache_hits']}"
     )
+    if res["judged"] == 0 and res.get("reason"):
+        console.print(f"[dim]{res['reason']}[/dim]")
     return 0 if res["regressions"] == 0 else 1
 
 

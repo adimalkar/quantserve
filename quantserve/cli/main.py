@@ -75,11 +75,12 @@ def build_parser() -> argparse.ArgumentParser:
     # 4. inspect
     p_in = sub.add_parser("inspect", help="Inspect one captured request diff (--agent for ~200-tok output)")
     p_in.add_argument("capture_id", type=str, help="Capture ID from `quantserve status`")
-    p_in.add_argument("--candidate", type=str, default=None)
-    p_in.add_argument("--db", type=str, default=None)
-    p_in.add_argument("--config", type=str, default=None)
+    p_in.add_argument("--candidate", type=str, default=None, help="Candidate label to inspect")
+    p_in.add_argument("--full", action="store_true", help="Print complete untruncated prompt and outputs")
+    p_in.add_argument("--db", type=str, default=None, help="SQLite capture database path")
+    p_in.add_argument("--config", type=str, default=None, help="Path to quantserve.yaml")
     p_in.add_argument("--agent", action="store_true", help="Compact ~200-token JSON diff for coding agents")
-    p_in.add_argument("--json", action="store_true")
+    p_in.add_argument("--json", action="store_true", help="Emit full JSON detail")
     p_in.set_defaults(func=cmd_inspect)
 
     # 5. replay

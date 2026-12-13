@@ -113,8 +113,9 @@
       s.verdict === "DO_NOT_SWITCH" ? "bad" : "neutral"
     );
     const errLabel = s.errors === 1 ? "1 error" : `${s.errors} errors`;
+    const slowPart = s.slow_matches > 0 ? ` (${s.slow_matches} slow)` : "";
     const untestedPart = s.untested > 0 ? ` · ${s.untested} untested (candidate busy/timeout)` : "";
-    $("kpi-sub-parity").textContent = `${s.matched}/${s.compared} matched · ${s.diverged} diverged · ${errLabel}${untestedPart}`;
+    $("kpi-sub-parity").textContent = `${s.matched}/${s.compared} matched${slowPart} · ${s.diverged} diverged · ${errLabel}${untestedPart}`;
 
     $("volume-label").textContent = fmtVol(state.monthlyVolume);
     if (s.compared > 0) {
@@ -126,11 +127,19 @@
       $("kpi-savings-pct").textContent = "";
     }
 
-    if (s.speedup_x) {
-      $("kpi-speedup").textContent = `${s.speedup_x}x ${s.speedup_x >= 1 ? "faster" : "slower"}`;
+    if (s.latency_summary) {
+      $("kpi-speedup").textContent = s.latency_summary.replace(" P95", "");
+      $("kpi-speedup").className = "kpi-value " + (s.slowdown_x && s.slowdown_x > 2.0 ? "accent-amber" : "");
+      $("kpi-latency-sub").textContent = `P95: ${s.primary_p95_ms} ms → ${s.candidate_p95_ms} ms`;
+    } else if (s.speedup_x) {
+      const faster = s.speedup_x >= 1;
+      const factor = faster ? s.speedup_x : Number((1 / s.speedup_x).toFixed(1));
+      $("kpi-speedup").textContent = `${factor}x ${faster ? "faster" : "slower"}`;
+      $("kpi-speedup").className = "kpi-value " + (!faster && factor > 2.0 ? "accent-amber" : "");
       $("kpi-latency-sub").textContent = `P95: ${s.primary_p95_ms} ms → ${s.candidate_p95_ms} ms`;
     } else {
       $("kpi-speedup").textContent = "—";
+      $("kpi-speedup").className = "kpi-value";
       $("kpi-latency-sub").textContent = "Primary vs Candidate P95";
     }
 
@@ -301,7 +310,10 @@
     $("insp-p-ms").textContent = pMs ? `${Math.round(pMs)} ms` : "—";
     $("insp-c-ms").textContent = cMs ? `${Math.round(cMs)} ms` : "—";
     $("bar-p-ms").style.width = `${Math.min(100, (pMs / maxMs) * 100)}%`;
-    $("bar-c-ms").style.width = `${Math.min(100, (cMs / maxMs) * 100)}%`;
+    const cBar = $("bar-c-ms");
+    cBar.style.width = `${Math.min(100, (cMs / maxMs) * 100)}%`;
+    const ratio = pMs > 0 && cMs > 0 ? cMs / pMs : 1.0;
+    cBar.className = "bar-fill " + (ratio > 3.0 ? "bar-bad" : (ratio > 1.5 ? "bar-warn" : "bar-cand"));
 
     $("insp-p-cost").textContent = fmtUsd(detail.primary.cost_usd);
     $("insp-c-cost").textContent = cand ? fmtUsd(cand.cost_usd) : "—";

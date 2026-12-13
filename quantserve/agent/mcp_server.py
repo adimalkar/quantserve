@@ -90,12 +90,16 @@ _SUMMARY_OUTPUT_SCHEMA: Dict[str, Any] = {
         "candidate": {"type": ["string", "null"]},
         "all_candidates": {"type": "array", "items": {"type": "string"}},
         "verdict": {"type": "string"},
+        "verdict_summary": {"type": "string"},
         "compared": {"type": "integer"},
         "untested": {"type": "integer"},
+        "slow_matches": {"type": "integer"},
         "parity_pct": {"type": "number"},
         "est_monthly_savings_usd": {"type": "number"},
         "savings_pct": {"type": "number"},
         "speedup_x": {"type": ["number", "null"]},
+        "slowdown_x": {"type": ["number", "null"]},
+        "latency_summary": {"type": ["string", "null"]},
         "today_spend_usd": {"type": "number"},
         "quota_saved": {"type": "object"},
         "failure_clusters": {"type": "array", "items": {"type": "object"}},
@@ -177,11 +181,15 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "prompt": {"type": "string"},
                 "primary_model": {"type": "string"},
                 "primary_output": {"type": "string"},
+                "primary_tool_calls": {"type": "array", "items": {"type": "object"}},
                 "candidate": {"type": ["string", "null"]},
                 "candidate_output": {"type": ["string", "null"]},
+                "candidate_tool_calls": {"type": "array", "items": {"type": "object"}},
                 "failure_type": {"type": "string"},
+                "latency_warning": {"type": "boolean"},
                 "diff_details": {"type": "array", "items": {"type": "string"}},
                 "json_diff": {"type": "object"},
+                "tool_diff": {"type": "object"},
                 "cost_delta_usd": {"type": "number"},
                 "human_verdict": {"type": ["string", "null"]},
             },
@@ -250,12 +258,16 @@ def format_compact_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
         "candidate": summary.get("active_candidate"),
         "all_candidates": summary.get("candidate_labels", []),
         "verdict": summary.get("verdict"),
+        "verdict_summary": summary.get("verdict_summary", ""),
         "compared": summary.get("compared", 0),
         "untested": summary.get("untested", 0),
+        "slow_matches": summary.get("slow_matches", 0),
         "parity_pct": summary.get("parity_pct", 0.0),
         "est_monthly_savings_usd": summary.get("est_monthly_savings_usd", 0.0),
         "savings_pct": summary.get("savings_pct", 0.0),
         "speedup_x": summary.get("speedup_x"),
+        "slowdown_x": summary.get("slowdown_x"),
+        "latency_summary": summary.get("latency_summary"),
         "today_spend_usd": summary.get("today_shadow_spend_usd", summary.get("today_spend_usd", 0.0)),
         "quota_saved": {
             "tokens": int(qs.get("total_tokens_saved", 0)),
@@ -268,22 +280,50 @@ def format_compact_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def format_compact_inspect(detail: Dict[str, Any], candidate_label: Optional[str] = None) -> Dict[str, Any]:
+def _truncate_text(text: str, limit: int, *, full: bool = False) -> str:
+    if full or len(text) <= limit:
+        return text
+    return text[: max(0, limit - 1)].rstrip() + "… (truncated; pass --full to view complete output)"
+
+
+def _format_output_with_tools(content: str, tool_calls: Optional[List[Dict[str, Any]]], *, limit: int = 400, full: bool = False) -> str:
+    parts: List[str] = []
+    text = (content or "").strip()
+    if text:
+        parts.append(text)
+    if tool_calls:
+        parts.append(f"[tool_calls: {json.dumps(tool_calls, separators=(',', ':'))}]")
+    combined = "\n".join(parts)
+    return _truncate_text(combined, limit, full=full)
+
+
+def format_compact_inspect(detail: Dict[str, Any], candidate_label: Optional[str] = None, *, full: bool = False) -> Dict[str, Any]:
     """Return a concise ~200-token diff for one capture so agents never drown in huge payloads."""
     cands = detail.get("candidates") or []
     chosen = next((c for c in cands if c["label"] == candidate_label), cands[0] if cands else None)
     msgs = (detail.get("request") or {}).get("messages") or []
     user_msg = next((m.get("content", "") for m in reversed(msgs) if m.get("role") == "user"), "")
+    p_tools = detail["primary"].get("tool_calls") or []
+    c_tools = (chosen.get("tool_calls") or []) if chosen else []
+    diff_details_obj = (chosen.get("diff_details") or {}) if chosen else {}
     return {
         "id": detail["id"],
-        "prompt": str(user_msg)[:300],
+        "prompt": _truncate_text(str(user_msg), 300, full=full),
         "primary_model": detail["primary"]["model"],
-        "primary_output": (detail["primary"]["content"] or json.dumps(detail["primary"]["tool_calls"]))[:400],
+        "primary_output": _format_output_with_tools(detail["primary"].get("content") or "", p_tools, limit=400, full=full),
+        "primary_tool_calls": p_tools,
         "candidate": chosen["label"] if chosen else None,
-        "candidate_output": ((chosen["content"] or json.dumps(chosen["tool_calls"]))[:400] if chosen else None),
+        "candidate_output": (
+            _format_output_with_tools(chosen.get("content") or "", c_tools, limit=400, full=full)
+            if chosen
+            else None
+        ),
+        "candidate_tool_calls": c_tools,
         "failure_type": chosen["failure_type"] if chosen else "pending",
-        "diff_details": (chosen.get("diff_details") or {}).get("details", []) if chosen else [],
-        "json_diff": (chosen.get("diff_details") or {}).get("json_diff", {}) if chosen else {},
+        "latency_warning": bool(diff_details_obj.get("latency_warning", False)),
+        "diff_details": diff_details_obj.get("details", []),
+        "json_diff": diff_details_obj.get("json_diff", {}),
+        "tool_diff": diff_details_obj.get("tool_diff", {}),
         "cost_delta_usd": round(
             float(detail["primary"].get("cost_usd") or 0.0) - float((chosen or {}).get("cost_usd") or 0.0), 6
         ),

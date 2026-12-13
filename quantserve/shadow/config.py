@@ -236,6 +236,11 @@ class ShadowConfig(BaseModel):
     sample_rate: float = Field(default=1.0, ge=0.0, le=1.0)
     shadow_every_n: int = Field(default=1, ge=1, le=1000)
     candidate_timeout_s: float = Field(default=120.0, ge=0.1, le=3600.0)
+    # Latency is reported separately from correctness by default so local GPUs are not marked broken.
+    latency_ratio_warn: float = Field(default=2.0, ge=0.0, le=100.0)
+    latency_slo_ms: Optional[float] = Field(default=None, ge=1.0)
+    fail_on_latency: bool = False
+    strict_json_values: bool = False
     canary_weight: float = Field(default=0.0, ge=0.0, le=1.0)
     canary_fallback_to_primary: bool = True
     max_daily_spend_usd: float = Field(default=2.0, ge=0.0)

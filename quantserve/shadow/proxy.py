@@ -169,7 +169,11 @@ def _render_shadow_markdown(summary: Dict[str, Any], primary_label: str) -> str:
         f"**${summary['est_monthly_savings_usd']:,.2f}/mo** ({summary['savings_pct']}% reduction: "
         f"${summary['est_primary_monthly_usd']:,.2f} → ${summary['est_candidate_monthly_usd']:,.2f})",
     ]
-    if summary.get("speedup_x"):
+    if summary.get("latency_summary"):
+        lines.append(
+            f"- **P95 Latency:** {summary['primary_p95_ms']} ms → {summary['candidate_p95_ms']} ms (**{summary['latency_summary']}**)"
+        )
+    elif summary.get("speedup_x"):
         lines.append(
             f"- **P95 Latency:** {summary['primary_p95_ms']} ms → {summary['candidate_p95_ms']} ms (**{summary['speedup_x']}x**)"
         )
@@ -1313,6 +1317,10 @@ def create_shadow_app(
             "sample_rate",
             "shadow_every_n",
             "candidate_timeout_s",
+            "latency_ratio_warn",
+            "latency_slo_ms",
+            "fail_on_latency",
+            "strict_json_values",
             "canary_weight",
             "canary_fallback_to_primary",
             "max_daily_spend_usd",

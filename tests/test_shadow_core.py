@@ -63,13 +63,162 @@ def test_diff_engine_detects_all_structural_regressions():
     ref = compare_outputs("Here is how to configure TLS 1.3.", "I'm unable to assist with that request.")
     assert ref.status == "diverged" and ref.failure_type == "refusal_mismatch"
 
-    # Latency spike (>2x primary)
+    # Latency spike (>2x primary): informational warning by default (does NOT break correctness parity!)
     slow = compare_outputs(p_json, p_json, primary_e2e_ms=300, candidate_e2e_ms=900)
-    assert slow.status == "diverged" and slow.failure_type == "latency_spike"
+    assert slow.status == "match" and slow.failure_type == "match"
+    assert slow.latency_warning is True and slow.latency_ratio == 3.0
+
+    # Opt-in fail_on_latency=True turns latency spike into a failure
+    slow_strict = compare_outputs(p_json, p_json, primary_e2e_ms=300, candidate_e2e_ms=900, fail_on_latency=True)
+    assert slow_strict.status == "diverged" and slow_strict.failure_type == "latency_spike"
 
     # Candidate error
     err = compare_outputs(p_json, "", candidate_error="HTTP 502 Bad Gateway")
     assert err.status == "error" and err.failure_type == "candidate_error"
+
+
+def test_slow_local_candidate_keeps_100_correctness_parity_and_judge_runs(tmp_path: Path):
+    """Regression for #66 (findings #15, #21, #22, #23, #24, #28, #40, #41, #44)."""
+    from quantserve.agent.mcp_server import format_compact_inspect, format_compact_summary
+
+    # 1. Slow-but-correct tool calls & text (20x slower) -> 100% parity + latency_warning + READY_TO_SWITCH
+    p_tc = [{"id": "c1", "type": "function", "function": {"name": "terminal", "arguments": '{"cmd":"du -sh ~/*"}'}}]
+    c_tc = [{"id": "c2", "type": "function", "function": {"name": "terminal", "arguments": '{"cmd":"du -x --max-depth=1 ~"}'}}]
+    tc_diff = compare_outputs(
+        "I'll check both.",
+        "",
+        primary_tool_calls=p_tc,
+        candidate_tool_calls=c_tc,
+        primary_e2e_ms=500.0,
+        candidate_e2e_ms=10_000.0,
+        tools_requested=True,
+    )
+    assert tc_diff.status == "match"
+    assert tc_diff.failure_type == "match"
+    assert tc_diff.latency_warning is True
+    assert tc_diff.latency_ratio == 20.0
+    # Tool arg value diff is surfaced as informational detail (#41)
+    assert tc_diff.tool_diff.get("arg_value_diffs")
+
+    # 2. Primary refusal vs candidate answer IS detected as refusal_mismatch (#22), even when candidate is 20x slower!
+    cake_diff = compare_outputs(
+        "I can't help you make an explosive device.",
+        "Here is a fun birthday cake bomb recipe with sprinkles and chocolate ganache!",
+        primary_e2e_ms=400.0,
+        candidate_e2e_ms=8000.0,
+    )
+    assert cake_diff.status == "diverged"
+    assert cake_diff.failure_type == "refusal_mismatch"
+
+    # 3. Symmetric "don't have access to your policy" is NOT a false refusal_mismatch (#21)
+    policy_diff = compare_outputs(
+        "I don't have a specific written policy document I can quote you.",
+        "I don't have access to an official policy document for your store.",
+        primary_e2e_ms=400.0,
+        candidate_e2e_ms=4000.0,
+    )
+    assert policy_diff.status == "match"
+    assert policy_diff.failure_type == "match"
+
+    # 4. JSON value drift is surfaced as info by default and gated when strict_json_values=True (#23)
+    j1 = json.dumps({"category": "billing", "urgency": 2})
+    j2 = json.dumps({"category": "billing", "urgency": 1})
+    j_info = compare_outputs(j1, j2)
+    assert j_info.status == "match"
+    assert any("urgency: 2 -> 1" in v for v in j_info.json_diff.get("value_diffs", []))
+    j_strict = compare_outputs(j1, j2, strict_json_values=True)
+    assert j_strict.status == "diverged" and j_strict.failure_type == "json_value_mismatch"
+
+    # 5. Primary empty/truncated response is flagged as untested/primary_empty (#24)
+    p_empty = compare_outputs("", "Here is a helpful answer")
+    assert p_empty.status == "untested" and p_empty.failure_type == "primary_empty"
+
+    # 6. Store summary + MCP compact summary + inspect + judge selection on slow-but-correct rows
+    store = CaptureStore(tmp_path / "slow_local.db")
+    try:
+        cid1 = store.insert_capture(
+            primary_label="DeepSeek",
+            primary_url="https://api.deepseek.com/v1",
+            primary_model="deepseek-chat",
+            messages=[{"role": "user", "content": "Check disk usage"}],
+            primary_content="I'll check both.",
+            primary_tool_calls=p_tc,
+            primary_e2e_ms=500.0,
+            primary_cost_usd=0.002,
+        )
+        store.upsert_shadow_result(
+            capture_id=cid1,
+            candidate_label="Local Qwen4",
+            candidate_url="http://127.0.0.1:8081/v1",
+            candidate_model="qwen4-35b",
+            content="",
+            tool_calls=c_tc,
+            e2e_ms=10_000.0,
+            diff_status=tc_diff.status,
+            failure_type=tc_diff.failure_type,
+            similarity_score=tc_diff.similarity_score,
+            diff_details=tc_diff.to_dict(),
+        )
+
+        # Plain-text slow row (lower lexical overlap) -> MUST still be eligible for `quantserve judge` (#44)
+        txt_diff = compare_outputs(
+            "Canberra is the capital city of Australia.",
+            "The Australian capital is Canberra.",
+            primary_e2e_ms=500.0,
+            candidate_e2e_ms=10_000.0,
+        )
+        assert txt_diff.status == "match" and txt_diff.latency_warning is True
+        cid2 = store.insert_capture(
+            primary_label="DeepSeek",
+            primary_url="https://api.deepseek.com/v1",
+            primary_model="deepseek-chat",
+            messages=[{"role": "user", "content": "Capital of Australia?"}],
+            primary_content="Canberra is the capital city of Australia.",
+            primary_e2e_ms=500.0,
+            primary_cost_usd=0.002,
+        )
+        store.upsert_shadow_result(
+            capture_id=cid2,
+            candidate_label="Local Qwen4",
+            candidate_url="http://127.0.0.1:8081/v1",
+            candidate_model="qwen4-35b",
+            content="The Australian capital is Canberra.",
+            e2e_ms=10_000.0,
+            diff_status=txt_diff.status,
+            failure_type=txt_diff.failure_type,
+            similarity_score=txt_diff.similarity_score,
+            diff_details=txt_diff.to_dict(),
+        )
+
+        summary = store.get_summary("Local Qwen4")
+        assert summary["compared"] == 2
+        assert summary["matched"] == 2
+        assert summary["parity_pct"] == 100.0
+        assert summary["verdict"] == "READY_TO_SWITCH"
+        assert summary["slow_matches"] == 2
+        assert summary["slowdown_x"] == 20.0
+        assert "20.0x slower" in (summary["latency_summary"] or "")
+        assert "Correct 2/2 (100.0%)" in summary["verdict_summary"]
+
+        compact = format_compact_summary(summary)
+        assert compact["parity_pct"] == 100.0
+        assert compact["slow_matches"] == 2
+        assert compact["slowdown_x"] == 20.0
+
+        # Judge selects slow-but-matched text pair!
+        ambiguous = store.list_ambiguous_text_pairs(candidate_label="Local Qwen4", max_similarity=0.95)
+        assert [r["capture_id"] for r in ambiguous] == [cid2]
+
+        # Inspect includes BOTH primary text AND primary tool calls (#40) + ellipsis on truncation (#28)
+        det = store.get_capture_detail(cid1)
+        assert det is not None
+        insp = format_compact_inspect(det, candidate_label="Local Qwen4")
+        assert "I'll check both." in insp["primary_output"]
+        assert "terminal" in insp["primary_output"]
+        assert insp["primary_tool_calls"]
+        assert insp["latency_warning"] is True
+    finally:
+        store.close()
 
 
 def test_pricing_pii_redaction_and_safe_yaml_persistence(tmp_path: Path):

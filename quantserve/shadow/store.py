@@ -507,7 +507,7 @@ class CaptureStore:
                     s.failure_type, s.similarity_score, s.diff_details_json, s.human_verdict
                 FROM shadow_results s
                 JOIN captures c ON c.id = s.capture_id
-                WHERE s.failure_type IN ('match', 'text_divergence')
+                WHERE s.failure_type IN ('match', 'text_divergence', 'latency_spike')
                   AND s.human_verdict IS NULL
                   AND s.similarity_score <= ?
                   AND (? IS NULL OR s.candidate_label = ?)
@@ -766,7 +766,8 @@ class CaptureStore:
                         c.id AS capture_id, c.primary_model, c.primary_e2e_ms, c.primary_cost_usd,
                         s.candidate_label, s.candidate_model, s.e2e_ms AS cand_e2e_ms,
                         s.cost_usd AS cand_cost_usd, s.diff_status, s.failure_type,
-                        s.human_verdict, s.from_cache, s.status AS cand_http_status, s.error AS cand_error
+                        s.diff_details_json, s.human_verdict, s.from_cache,
+                        s.status AS cand_http_status, s.error AS cand_error
                     FROM shadow_results s
                     JOIN captures c ON c.id = s.capture_id
                     WHERE s.candidate_label = ?
@@ -778,6 +779,7 @@ class CaptureStore:
                 rows = []
 
         matched = 0
+        slow_matches = 0
         diverged = 0
         errors = 0
         untested = 0
@@ -819,13 +821,24 @@ class CaptureStore:
             p_costs.append(float(r["primary_cost_usd"] or 0.0))
             c_costs.append(float(r["cand_cost_usd"] or 0.0))
 
-            if ft in {"broken_json", "missing_json_key", "json_type_mismatch"}:
+            if ft in {"broken_json", "missing_json_key", "json_type_mismatch", "json_value_mismatch"}:
                 json_total += 1
             if ft in {"wrong_tool_name", "tool_markup_leak", "tool_arg_mismatch"}:
                 tool_total += 1
 
             if eff == "match":
                 matched += 1
+                try:
+                    dd = json.loads(r["diff_details_json"] or "{}")
+                except json.JSONDecodeError:
+                    dd = {}
+                if dd.get("latency_warning") or (
+                    r["primary_e2e_ms"]
+                    and r["cand_e2e_ms"]
+                    and float(r["primary_e2e_ms"]) >= 50.0
+                    and float(r["cand_e2e_ms"]) > float(r["primary_e2e_ms"]) * 2.0
+                ):
+                    slow_matches += 1
             elif eff == "error":
                 errors += 1
             else:
@@ -853,6 +866,15 @@ class CaptureStore:
         p_p95 = round(percentile(p_e2es, 95), 1) if p_e2es else None
         c_p95 = round(percentile(c_e2es, 95), 1) if c_e2es else None
         speedup = round(p_p95 / c_p95, 2) if (p_p95 and c_p95 and c_p95 > 0) else None
+        slowdown = round(c_p95 / p_p95, 1) if (p_p95 and c_p95 and p_p95 > 0 and c_p95 > p_p95) else None
+        latency_summary: Optional[str] = None
+        if p_p95 and c_p95 and p_p95 > 0 and c_p95 > 0:
+            if c_p95 > p_p95 * 1.05:
+                latency_summary = f"{c_p95 / p_p95:.1f}x slower P95"
+            elif p_p95 > c_p95 * 1.05:
+                latency_summary = f"{p_p95 / c_p95:.1f}x faster P95"
+            else:
+                latency_summary = "~1.0x P95"
 
         if compared == 0:
             verdict = "NO_DATA"
@@ -863,6 +885,20 @@ class CaptureStore:
         else:
             verdict = "DO_NOT_SWITCH"
 
+        verdict_parts: List[str] = []
+        if compared > 0:
+            verdict_parts.append(f"Correct {matched}/{compared} ({parity_pct:.1f}%)")
+            if latency_summary:
+                verdict_parts.append(latency_summary)
+            if est_primary_monthly > 0:
+                if est_monthly_savings >= 0:
+                    verdict_parts.append(f"saves ${est_monthly_savings:,.2f}/mo")
+                else:
+                    verdict_parts.append(f"+${abs(est_monthly_savings):,.2f}/mo")
+        else:
+            verdict_parts.append("No compared captures yet")
+        verdict_summary = " · ".join(verdict_parts)
+
         sorted_clusters = sorted(clusters.values(), key=lambda x: x["count"], reverse=True)
 
         return {
@@ -871,6 +907,7 @@ class CaptureStore:
             "candidate_labels": labels,
             "compared": compared,
             "matched": matched,
+            "slow_matches": slow_matches,
             "diverged": diverged,
             "errors": errors,
             "untested": untested,
@@ -878,9 +915,12 @@ class CaptureStore:
             "cache_hits": cache_hits,
             "parity_pct": parity_pct,
             "verdict": verdict,
+            "verdict_summary": verdict_summary,
             "primary_p95_ms": p_p95,
             "candidate_p95_ms": c_p95,
             "speedup_x": speedup,
+            "slowdown_x": slowdown,
+            "latency_summary": latency_summary,
             "monthly_request_volume": monthly_volume,
             "est_primary_monthly_usd": est_primary_monthly,
             "est_candidate_monthly_usd": est_candidate_monthly,

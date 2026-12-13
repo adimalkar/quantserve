@@ -221,6 +221,10 @@ html, body {
   cursor: help;
 }
 .accent-green { color: var(--green); }
+.accent-amber { color: var(--amber); }
+.accent-red { color: var(--red); }
+.bar-warn { background: var(--amber) !important; }
+.bar-bad { background: var(--red) !important; }
 .mono-muted { font-family: var(--mono); font-size: 12px; color: var(--muted); }
 .mono-val { font-family: var(--mono); font-size: 12px; color: var(--text); }
 

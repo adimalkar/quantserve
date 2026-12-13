@@ -432,6 +432,10 @@ async def mirror_capture_to_candidates(
             candidate_error=res["error"],
             tools_requested=bool(tools),
             candidate_untested_reason=res.get("untested_reason"),
+            latency_ratio_warn=config.latency_ratio_warn,
+            latency_slo_ms=config.latency_slo_ms,
+            fail_on_latency=config.fail_on_latency,
+            strict_json_values=config.strict_json_values,
         )
         store.upsert_shadow_result(
             capture_id=capture_id,

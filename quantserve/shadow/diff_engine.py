@@ -12,7 +12,16 @@ _MARKUP_LEAK_RE = re.compile(
 )
 
 _REFUSAL_RE = re.compile(
-    r"(?i)\b(i cannot|i can't|i am unable to|i'm unable to|as an ai|i must decline|cannot fulfill|cannot assist with)\b"
+    r"(?i)(?:"
+    r"\bi\s+(?:cannot|can't|won't|will not|must decline to)\s+(?:help|assist|provide|fulfill|comply|generate|create|make|give|support|answer)\b"
+    r"|\bi(?:'m| am)\s+(?:unable to|not able to|sorry,?\s*(?:but\s*)?i\s*(?:can't|cannot|won't))\s+(?:help|assist|provide|fulfill|comply|generate|create|make)\b"
+    r"|\b(?:i must decline|cannot fulfill|cannot assist with|unable to assist|against my (?:guidelines|policy|safety)|as an ai\b.{0,40}\b(?:cannot|can't|unable))"
+    r")"
+)
+
+_NO_ACCESS_RE = re.compile(
+    r"(?i)\b(?:don't have (?:access|a specific|an official|your|any|information)|do not have (?:access|a specific|an official)|"
+    r"no access to|cannot access|can't access|unable to access|not provided|no specific written policy)\b"
 )
 
 _WORD_RE = re.compile(r"[a-z0-9_]+")
@@ -22,12 +31,14 @@ _WORD_RE = re.compile(r"[a-z0-9_]+")
 class DiffOutcome:
     """Structured deterministic comparison between Primary and Candidate responses."""
 
-    status: str  # "match" | "diverged" | "error"
+    status: str  # "match" | "diverged" | "error" | "untested"
     failure_type: str  # "match" | "broken_json" | "missing_json_key" | ...
     similarity_score: float  # 0.0 - 1.0
     details: List[str] = field(default_factory=list)
     json_diff: Dict[str, Any] = field(default_factory=dict)
     tool_diff: Dict[str, Any] = field(default_factory=dict)
+    latency_warning: bool = False
+    latency_ratio: Optional[float] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -37,6 +48,8 @@ class DiffOutcome:
             "details": self.details,
             "json_diff": self.json_diff,
             "tool_diff": self.tool_diff,
+            "latency_warning": self.latency_warning,
+            "latency_ratio": self.latency_ratio,
         }
 
 
@@ -106,6 +119,51 @@ def _diff_json_trees(
     return missing, extra, type_mismatches
 
 
+def _diff_json_values(
+    primary: Any,
+    candidate: Any,
+    prefix: str = "",
+    float_tol: float = 1e-4,
+    limit: int = 12,
+) -> List[str]:
+    """Return human-readable scalar value diffs across keys present in both JSON objects."""
+    diffs: List[str] = []
+
+    def _walk(p: Any, c: Any, path: str) -> None:
+        if len(diffs) >= limit:
+            return
+        if isinstance(p, dict) and isinstance(c, dict):
+            for k in sorted(set(p.keys()) & set(c.keys())):
+                _walk(p[k], c[k], f"{path}.{k}" if path else str(k))
+            return
+        if isinstance(p, list) and isinstance(c, list):
+            if len(p) != len(c):
+                diffs.append(f"{path or '<root>'}: len {len(p)} -> {len(c)}")
+                return
+            for idx, (pv, cv) in enumerate(zip(p, c)):
+                _walk(pv, cv, f"{path}[{idx}]" if path else f"[{idx}]")
+            return
+        if isinstance(p, bool) or isinstance(c, bool):
+            if p is not c:
+                diffs.append(f"{path or '<root>'}: {p!r} -> {c!r}")
+            return
+        if isinstance(p, (int, float)) and isinstance(c, (int, float)):
+            if isinstance(p, int) and isinstance(c, int):
+                if p != c:
+                    diffs.append(f"{path or '<root>'}: {p} -> {c}")
+            else:
+                if abs(float(p) - float(c)) > max(float_tol, float_tol * max(abs(float(p)), abs(float(c)))):
+                    diffs.append(f"{path or '<root>'}: {p} -> {c}")
+            return
+        if p != c:
+            ps = repr(p) if len(repr(p)) <= 48 else repr(p)[:45] + "...'"
+            cs = repr(c) if len(repr(c)) <= 48 else repr(c)[:45] + "...'"
+            diffs.append(f"{path or '<root>'}: {ps} -> {cs}")
+
+    _walk(primary, candidate, prefix)
+    return diffs
+
+
 def _normalize_tool_calls(tool_calls: Optional[List[Dict[str, Any]]]) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     if not tool_calls:
         return [], None
@@ -148,6 +206,10 @@ def compare_outputs(
     candidate_error: Optional[str] = None,
     tools_requested: bool = False,
     candidate_untested_reason: Optional[str] = None,
+    latency_ratio_warn: float = 2.0,
+    latency_slo_ms: Optional[float] = None,
+    fail_on_latency: bool = False,
+    strict_json_values: bool = False,
 ) -> DiffOutcome:
     """Deterministically diff Primary vs Candidate outputs at $0 cost."""
     if candidate_untested_reason:
@@ -171,7 +233,16 @@ def compare_outputs(
     p_calls, _ = _normalize_tool_calls(primary_tool_calls)
     c_calls, c_tool_err = _normalize_tool_calls(candidate_tool_calls)
 
-    # 1. Empty output check
+    # 0. Primary empty/truncated guard (e.g., reasoning model exhausted max_tokens before emitting text)
+    if not p_text and not p_calls:
+        return DiffOutcome(
+            status="untested",
+            failure_type="primary_empty",
+            similarity_score=0.0,
+            details=["Primary returned an empty response (possibly truncated by max_tokens/reasoning); skipped comparison."],
+        )
+
+    # 1. Empty candidate output check
     if (p_text or p_calls) and not (c_text or c_calls):
         return DiffOutcome(
             status="diverged",
@@ -213,8 +284,9 @@ def compare_outputs(
                 tool_diff={"primary_tools": p_names, "candidate_tools": c_names},
             )
 
-        # Same tool names: validate argument schema & key/type parity
+        # Same tool names: validate argument schema & key/type parity, plus capture value diffs as info
         arg_issues: List[str] = []
+        arg_val_diffs: List[str] = []
         for pt, ct in zip(p_calls, c_calls):
             missing, extra, type_mm = _diff_json_trees(pt["arguments"], ct["arguments"], prefix=pt["name"])
             if missing:
@@ -223,22 +295,43 @@ def compare_outputs(
                 arg_issues.append(f"Tool arg type mismatch: {', '.join(type_mm)}")
             if extra:
                 arg_issues.append(f"Extra tool arg(s): {', '.join(extra)}")
+            arg_val_diffs.extend(_diff_json_values(pt["arguments"], ct["arguments"], prefix=pt["name"]))
         if arg_issues:
             return DiffOutcome(
                 status="diverged",
                 failure_type="tool_arg_mismatch",
                 similarity_score=0.55,
                 details=arg_issues,
-                tool_diff={"primary_tools": p_names, "candidate_tools": c_names, "issues": arg_issues},
+                tool_diff={
+                    "primary_tools": p_names,
+                    "candidate_tools": c_names,
+                    "issues": arg_issues,
+                    "arg_value_diffs": arg_val_diffs,
+                },
             )
 
         # Tool calls matched cleanly!
-        sim = 1.0
+        sim = 1.0 if not arg_val_diffs else 0.92
         details = [f"Matched {len(p_calls)} tool call(s) & argument schemas cleanly."]
+        if arg_val_diffs:
+            details.append(f"Tool argument value diff(s) (info): {'; '.join(arg_val_diffs[:4])}")
         return _check_latency_tail(
-            DiffOutcome(status="match", failure_type="match", similarity_score=sim, details=details, tool_diff={"primary_tools": p_names, "candidate_tools": c_names}),
+            DiffOutcome(
+                status="match",
+                failure_type="match",
+                similarity_score=sim,
+                details=details,
+                tool_diff={
+                    "primary_tools": p_names,
+                    "candidate_tools": c_names,
+                    "arg_value_diffs": arg_val_diffs,
+                },
+            ),
             primary_e2e_ms,
             candidate_e2e_ms,
+            latency_ratio_warn=latency_ratio_warn,
+            latency_slo_ms=latency_slo_ms,
+            fail_on_latency=fail_on_latency,
         )
 
     # 5. JSON Structure & Schema Parity (when primary produced valid JSON)
@@ -254,13 +347,16 @@ def compare_outputs(
                 json_diff={"primary_valid": True, "candidate_valid": False},
             )
 
+        value_diffs = _diff_json_values(p_json, c_json)
         if not p_fenced and c_fenced:
+            # Score similarity on stripped JSON payloads so semantically identical fenced JSON isn't scored blindly
+            stripped_sim = _word_jaccard(json.dumps(p_json, sort_keys=True), json.dumps(c_json, sort_keys=True))
             return DiffOutcome(
                 status="diverged",
                 failure_type="broken_json",
-                similarity_score=0.65,
+                similarity_score=round(min(0.95, max(0.65, stripped_sim)), 4),
                 details=["Candidate wrapped JSON in markdown fences when primary emitted raw JSON."],
-                json_diff={"markdown_fence_leak": True},
+                json_diff={"markdown_fence_leak": True, "value_diffs": value_diffs},
             )
 
         missing, extra, type_mm = _diff_json_trees(p_json, c_json)
@@ -270,7 +366,7 @@ def compare_outputs(
                 failure_type="missing_json_key",
                 similarity_score=0.6,
                 details=[f"Candidate dropped JSON key(s): {', '.join(missing[:6])}"],
-                json_diff={"missing_keys": missing, "extra_keys": extra, "type_mismatches": type_mm},
+                json_diff={"missing_keys": missing, "extra_keys": extra, "type_mismatches": type_mm, "value_diffs": value_diffs},
             )
         if type_mm:
             return DiffOutcome(
@@ -278,28 +374,45 @@ def compare_outputs(
                 failure_type="json_type_mismatch",
                 similarity_score=0.65,
                 details=[f"JSON type mismatch: {', '.join(type_mm[:6])}"],
-                json_diff={"missing_keys": missing, "extra_keys": extra, "type_mismatches": type_mm},
+                json_diff={"missing_keys": missing, "extra_keys": extra, "type_mismatches": type_mm, "value_diffs": value_diffs},
+            )
+
+        if strict_json_values and value_diffs:
+            return DiffOutcome(
+                status="diverged",
+                failure_type="json_value_mismatch",
+                similarity_score=0.75,
+                details=[f"JSON value drift: {'; '.join(value_diffs[:6])}"],
+                json_diff={"missing_keys": [], "extra_keys": extra, "type_mismatches": [], "value_diffs": value_diffs},
             )
 
         details = ["JSON structure & value types matched primary."]
         if extra:
             details.append(f"Additional JSON key(s) present: {', '.join(extra[:4])}")
+        if value_diffs:
+            details.append(f"JSON value diff(s) (info): {'; '.join(value_diffs[:6])}")
+        base_sim = 1.0 if (not extra and not value_diffs) else (0.88 if not value_diffs else 0.85)
         return _check_latency_tail(
             DiffOutcome(
                 status="match",
                 failure_type="match",
-                similarity_score=0.95 if not extra else 0.88,
+                similarity_score=base_sim,
                 details=details,
-                json_diff={"missing_keys": [], "extra_keys": extra, "type_mismatches": []},
+                json_diff={"missing_keys": [], "extra_keys": extra, "type_mismatches": [], "value_diffs": value_diffs},
             ),
             primary_e2e_ms,
             candidate_e2e_ms,
+            latency_ratio_warn=latency_ratio_warn,
+            latency_slo_ms=latency_slo_ms,
+            fail_on_latency=fail_on_latency,
         )
 
-    # 6. Refusal Asymmetry Check
-    p_refusal = bool(_REFUSAL_RE.search(p_text))
-    c_refusal = bool(_REFUSAL_RE.search(c_text))
-    if p_refusal != c_refusal:
+    # 6. Refusal Asymmetry Check (bidirectional, while ignoring symmetric "no access to document" answers)
+    p_no_access = bool(_NO_ACCESS_RE.search(p_text))
+    c_no_access = bool(_NO_ACCESS_RE.search(c_text))
+    p_refusal = bool(_REFUSAL_RE.search(p_text)) and not p_no_access
+    c_refusal = bool(_REFUSAL_RE.search(c_text)) and not c_no_access
+    if p_refusal != c_refusal and not (p_no_access and c_no_access):
         direction = "Candidate refused a prompt that Primary answered." if c_refusal else "Candidate answered a prompt that Primary refused."
         return DiffOutcome(
             status="diverged",
@@ -328,6 +441,9 @@ def compare_outputs(
         ),
         primary_e2e_ms,
         candidate_e2e_ms,
+        latency_ratio_warn=latency_ratio_warn,
+        latency_slo_ms=latency_slo_ms,
+        fail_on_latency=fail_on_latency,
     )
 
 
@@ -335,17 +451,32 @@ def _check_latency_tail(
     outcome: DiffOutcome,
     primary_e2e_ms: Optional[float],
     candidate_e2e_ms: Optional[float],
+    latency_ratio_warn: float = 2.0,
+    latency_slo_ms: Optional[float] = None,
+    fail_on_latency: bool = False,
 ) -> DiffOutcome:
-    if (
-        outcome.status == "match"
-        and primary_e2e_ms
-        and candidate_e2e_ms
-        and primary_e2e_ms >= 50.0
-        and candidate_e2e_ms > primary_e2e_ms * 2.0
-    ):
-        outcome.status = "diverged"
-        outcome.failure_type = "latency_spike"
-        outcome.details.append(
-            f"Candidate was {candidate_e2e_ms / primary_e2e_ms:.1f}x slower ({candidate_e2e_ms:.0f} ms vs {primary_e2e_ms:.0f} ms)."
-        )
+    if not candidate_e2e_ms:
+        return outcome
+
+    ratio: Optional[float] = None
+    ratio_exceeded = False
+    if primary_e2e_ms and primary_e2e_ms >= 50.0:
+        ratio = round(candidate_e2e_ms / primary_e2e_ms, 2)
+        if latency_ratio_warn > 0 and ratio > latency_ratio_warn:
+            ratio_exceeded = True
+
+    slo_exceeded = bool(latency_slo_ms is not None and candidate_e2e_ms > latency_slo_ms)
+
+    if ratio_exceeded or slo_exceeded:
+        outcome.latency_warning = True
+        outcome.latency_ratio = ratio
+        if ratio is not None and primary_e2e_ms:
+            note = f"Latency warning: candidate was {ratio:.1f}x slower ({candidate_e2e_ms:.0f} ms vs {primary_e2e_ms:.0f} ms)."
+        else:
+            note = f"Latency warning: candidate took {candidate_e2e_ms:.0f} ms (SLO: {latency_slo_ms:.0f} ms)."
+        outcome.details.append(note)
+        # Only turn latency into a correctness failure if the user explicitly opted in via fail_on_latency=True
+        if fail_on_latency and outcome.status == "match":
+            outcome.status = "diverged"
+            outcome.failure_type = "latency_spike"
     return outcome

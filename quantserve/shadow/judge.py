@@ -58,6 +58,10 @@ async def run_judge_on_ambiguous(
             "regressions": 0,
             "errors": 0,
             "cache_hits": 0,
+            "reason": (
+                f"No unreviewed plain-text pairs with similarity <= {max_similarity} "
+                "(JSON/tool rows are diffed deterministically; raise --max-similarity up to 1.0 to judge higher-overlap text)."
+            ),
             "results": [],
         }
 

@@ -173,7 +173,24 @@ def cmd_init(args: Any) -> int:
 
     if found:
         first = found[0]
-        model = first["models"][0] if first["models"] else "local-model"
+        local_models = first.get("models") or []
+        model = local_models[0] if local_models else "local-model"
+        if (
+            len(local_models) > 1
+            and not getattr(args, "candidate_model", None)
+            and not getattr(args, "candidate_url", None)
+            and not getattr(args, "json", False)
+            and os.sys.stdin.isatty()
+        ):
+            console.print(f"[bold]{first['name']} ({first['base_url']}) serves {len(local_models)} models:[/bold]")
+            for idx, m_id in enumerate(local_models[:12], start=1):
+                console.print(f"  [{idx}] {m_id}")
+            try:
+                raw_m = input(f"Choose Candidate model [1-{min(12, len(local_models))}, default 1]: ").strip()
+                if raw_m.isdigit() and 1 <= int(raw_m) <= min(12, len(local_models)):
+                    model = local_models[int(raw_m) - 1]
+            except (EOFError, KeyboardInterrupt):
+                pass
         cfg.candidates = [
             EndpointTarget(
                 label=f"{first['name']} ({model})",

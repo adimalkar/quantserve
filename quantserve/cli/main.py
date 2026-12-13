@@ -64,6 +64,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--primary-model", type=str, default=None, help="Primary model ID override")
     p_init.add_argument("--candidate-url", type=str, default=None, help="Candidate endpoint base URL override")
     p_init.add_argument("--candidate-model", type=str, default=None, help="Candidate model ID override")
+    p_init.add_argument("-y", "--force", action="store_true", help="Overwrite existing quantserve.yaml without confirmation (still writes .bak backup)")
     p_init.add_argument("--json", action="store_true", help="Emit JSON summary")
     p_init.set_defaults(func=cmd_init)
 

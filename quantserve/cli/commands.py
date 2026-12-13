@@ -5,6 +5,7 @@ import asyncio
 import json
 import os
 from pathlib import Path
+import shutil
 import threading
 import time
 from typing import Any, List
@@ -127,6 +128,16 @@ def cmd_init(args: Any) -> int:
     """Quick setup wizard: auto-detects provider API keys & local LLM servers and writes quantserve.yaml."""
     cfg_path = Path(args.config) if getattr(args, "config", None) else DEFAULT_CONFIG_PATH
     existed = cfg_path.is_file()
+    backup_path: Path | None = None
+    if existed:
+        if not getattr(args, "json", False) and not getattr(args, "force", False) and os.sys.stdin.isatty():
+            try:
+                ans = input(f"{cfg_path} already exists. Overwrite (backup will be saved to {cfg_path}.bak)? [y/N]: ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                ans = ""
+            if ans not in {"y", "yes"}:
+                console.print(f"[yellow]Kept existing {cfg_path} unchanged.[/yellow]")
+                return 0
     cfg = load_shadow_config(cfg_path)
     found = asyncio.run(discover_local_servers())
     warnings: List[str] = []
@@ -204,12 +215,17 @@ def cmd_init(args: Any) -> int:
     if env_warn:
         warnings.append(env_warn)
 
+    if existed:
+        backup_path = cfg_path.with_name(f"{cfg_path.name}.bak")
+        shutil.copy2(cfg_path, backup_path)
+
     saved = save_shadow_config(cfg, cfg_path)
     if getattr(args, "json", False):
         print(
             json.dumps(
                 {
                     "saved": str(saved),
+                    "backup": str(backup_path) if backup_path else None,
                     "detected_primary_provider": detected_provider,
                     "available_env_providers": available_env_providers,
                     "discovered_local": found,
@@ -221,6 +237,8 @@ def cmd_init(args: Any) -> int:
         )
         return 0
 
+    if backup_path:
+        console.print(f"[dim]Backed up previous config to {backup_path}[/dim]")
     console.print(f"[bold green]Wrote {saved}[/bold green]")
     if detected_provider:
         console.print(f"Primary: [cyan]{detected_provider}[/cyan] -> {cfg.primary.model}")

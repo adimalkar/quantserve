@@ -237,3 +237,10 @@ def test_init_auto_detects_provider_env_key_and_warns_when_missing(tmp_path: Pat
     assert cli_main(["init", "--config", str(cfg2), "--json"]) == 0
     out2 = json.loads(capsys.readouterr().out)
     assert any("OPENAI_API_KEY" in w and "not set" in w for w in out2["warnings"])
+
+    # Re-running init on an existing config writes a .bak backup before overwriting (QA-13)
+    cfg2.write_text("# custom user edit\nport: 9090\n", encoding="utf-8")
+    assert cli_main(["init", "--config", str(cfg2), "--json"]) == 0
+    out_bak = json.loads(capsys.readouterr().out)
+    bak_file = Path(out_bak["backup"])
+    assert bak_file.is_file() and "# custom user edit" in bak_file.read_text(encoding="utf-8")

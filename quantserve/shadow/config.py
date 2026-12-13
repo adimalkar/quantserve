@@ -120,9 +120,13 @@ def estimate_cost_usd(
         return 0.0
 
     m_lower = model.strip().lower()
-    # Match longest prefix/substring first so gpt-4o-mini beats gpt-4o
+    # Longest key first so gpt-4o-mini beats gpt-4o. A key counts only as a
+    # whole segment (o1 matches openai/o1 and o1-2024-12-17, not demo1), while
+    # keys ending in a numeric version segment also allow dotted suffixes like
+    # anthropic/claude-sonnet-4.5.
     for key in sorted(MODEL_PRICING_PER_1M.keys(), key=len, reverse=True):
-        if key in m_lower:
+        version_suffix = r"(?:\.\d+)*" if re.search(r"[-_]\d+(?:\.\d+)*$", key) else ""
+        if re.search(rf"(?:^|[/:\-_]){re.escape(key)}{version_suffix}(?:$|[/:\-_])", m_lower):
             in_p, out_p = MODEL_PRICING_PER_1M[key]
             return round((prompt_tokens * in_p + completion_tokens * out_p) / 1_000_000.0, 6)
 

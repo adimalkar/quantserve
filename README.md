@@ -18,6 +18,8 @@ for migrating and stretching quotas across **multi-model harnesses** (OpenCode, 
 [![Protocols](https://img.shields.io/badge/protocols-OpenAI%20%2B%20Anthropic%20%2B%20MCP-8B5CF6)](#plug-into-any-stack)
 [![Good First Issues](https://img.shields.io/github/issues/adimalkar/quantserve/good%20first%20issue?color=7057ff&label=good%20first%20issues)](https://github.com/adimalkar/quantserve/issues?q=is%3Aopen+is%3Aissue+label%3A%22good+first+issue%22)
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-adimalkar-quantserve-792c5ada/badge.svg)](https://www.tensorblock.co/mcp/servers/github-adimalkar-quantserve-792c5ada)
+
 [30s Quickstart](#quickstart-30-seconds) •
 [How It Works](#how-it-works) •
 [Multi-Model Harnesses](#plug-into-multi-model-harnesses-opencode-hermes-agent-cline--openrouter) •

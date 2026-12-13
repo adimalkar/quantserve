@@ -101,6 +101,46 @@ def test_pricing_pii_redaction_and_safe_yaml_persistence(tmp_path: Path):
     assert loaded.primary.api_key is None
 
 
+def test_estimate_cost_matches_catalog_keys_on_boundaries():
+    remote = "https://api.openai.com/v1"
+    o1_cost = estimate_cost_usd("o1", remote, 1_000_000, 1_000_000)
+    assert o1_cost == pytest.approx(75.0)
+    assert estimate_cost_usd("openai/o1", remote, 1_000_000, 1_000_000) == pytest.approx(o1_cost)
+    assert estimate_cost_usd("o1-2024-12-17", remote, 1_000_000, 1_000_000) == pytest.approx(o1_cost)
+    assert estimate_cost_usd("O1", remote, 1_000_000, 1_000_000) == pytest.approx(o1_cost)
+
+    # Letters o1 inside another token or non-version dotted names do not match.
+    for name in (
+        "demo1",
+        "zero1",
+        "pro1",
+        "o1preview",
+        "demo1.5",
+        "o1.5",
+        "custom.o1",
+        "o1.experimental",
+        "claude-sonnet-4.5preview",
+        "o3-mini.5",
+        "gpt-4o.123",
+    ):
+        assert estimate_cost_usd(name, remote, 1_000_000, 1_000_000) == 0.0
+
+    # Non-numeric keys do not accept dotted suffixes (gpt-4o-mini.5 does not match gpt-4o-mini, falling back to gpt-4o at $12.50).
+    assert estimate_cost_usd("gpt-4o-mini.5", remote, 1_000_000, 1_000_000) == pytest.approx(12.50)
+
+    openrouter = "https://openrouter.ai/api/v1"
+    assert estimate_cost_usd("anthropic/claude-sonnet-4.5", openrouter, 1_000_000, 1_000_000) == pytest.approx(18.0)
+    assert estimate_cost_usd("anthropic/claude-haiku-4.5", openrouter, 1_000_000, 1_000_000) == pytest.approx(6.0)
+    assert estimate_cost_usd("anthropic/claude-opus-4.5", openrouter, 1_000_000, 1_000_000) == pytest.approx(90.0)
+
+    assert estimate_cost_usd("gpt-4o-mini", remote, 1_000_000, 1_000_000) == pytest.approx(0.75)
+    assert estimate_cost_usd("gpt-4.1-mini", remote, 1_000_000, 1_000_000) == pytest.approx(2.0)
+    assert estimate_cost_usd("gpt-4o-2024-08-06", remote, 1_000_000, 1_000_000) == pytest.approx(12.50)
+    assert estimate_cost_usd("ft:gpt-4o:org", remote, 1_000_000, 1_000_000) == pytest.approx(12.50)
+    assert estimate_cost_usd("claude-3-5-haiku-20241022", remote, 1_000_000, 1_000_000) == pytest.approx(4.80)
+    assert estimate_cost_usd("o1", "http://127.0.0.1:8000/v1", 1_000_000, 1_000_000) == 0.0
+
+
 def test_sqlite_store_demo_verdicts_cache_and_export(tmp_path: Path):
     store = CaptureStore(tmp_path / "test.db")
     try:
@@ -136,5 +176,44 @@ def test_sqlite_store_demo_verdicts_cache_and_export(tmp_path: Path):
         assert len(jsonl_all.strip().splitlines()) == 16
         jsonl_div = store.export_jsonl(only_diverged=True)
         assert 0 < len(jsonl_div.strip().splitlines()) < 16
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "capture_id, failure_type, counter",
+    [
+        ("demo_001", "missing_json_key", "json_failures"),
+        ("demo_002", "tool_markup_leak", "tool_failures"),
+    ],
+)
+def test_accepted_failures_leave_summary_and_cluster(tmp_path, capture_id, failure_type, counter):
+    store = CaptureStore(tmp_path / "test.db")
+    label = "Qwen2.5-32B AWQ (4-bit)"
+    try:
+        load_demo_dataset(store)
+        before = store.get_summary(label)["structural_issues"]
+        assert store.set_human_verdict(capture_id, label, "acceptable")
+        after = store.get_summary(label)["structural_issues"]
+        assert after == {**before, counter: before[counter] - 1}
+        assert store.list_captures(label, failure_type=failure_type)["total"] == 0
+        assert store.set_human_verdict(capture_id, label, None)
+        assert store.get_summary(label)["structural_issues"] == before
+    finally:
+        store.close()
+
+
+def test_human_regression_on_match_has_its_own_cluster(tmp_path):
+    store = CaptureStore(tmp_path / "test.db")
+    label = "Qwen2.5-32B AWQ (4-bit)"
+    try:
+        load_demo_dataset(store)
+        assert store.set_human_verdict("demo_005", label, "regression")
+        clusters = {c["type"]: c for c in store.get_summary(label)["failure_clusters"]}
+        assert "match" not in clusters
+        assert clusters["human_regression"]["sample_ids"] == ["demo_005"]
+        rows = store.list_captures(label, failure_type="human_regression")["items"]
+        assert [row["id"] for row in rows] == ["demo_005"]
+        assert rows[0]["raw_diff_status"] == "match"
     finally:
         store.close()

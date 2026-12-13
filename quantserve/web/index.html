@@ -148,18 +148,25 @@
 
     <!-- 3-Pane IDE / DevTools Workspace (shown when captures exist) -->
     <main id="workspace" class="workspace hidden">
-      <!-- Left Pane: Live Request Stream & Failure Clusters -->
+      <!-- Left Pane: Live Request Stream & Agent Sessions -->
       <aside class="pane pane-stream active-pane" data-pane="stream">
         <div class="pane-header">
-          <input id="search-input" type="search" class="search-input" placeholder="Filter prompts, IDs, or failure types (/)" aria-label="Filter captured requests" />
-          <div class="filter-pills">
-            <button class="pill active" data-status="all">All</button>
-            <button class="pill" data-status="diverged">Diverged</button>
-            <button class="pill" data-status="match">Matched</button>
+          <div class="stream-mode-tabs">
+            <button id="tab-requests" class="pill active" data-stream-mode="requests">Requests</button>
+            <button id="tab-sessions" class="pill" data-stream-mode="sessions">Sessions <span id="sessions-count-badge" class="mono-muted"></span></button>
           </div>
-          <div id="cluster-pills" class="cluster-pills"></div>
+          <div id="requests-controls">
+            <input id="search-input" type="search" class="search-input" placeholder="Filter prompts, IDs, or failure types (/)" aria-label="Filter captured requests" />
+            <div class="filter-pills">
+              <button class="pill active" data-status="all">All</button>
+              <button class="pill" data-status="diverged">Diverged</button>
+              <button class="pill" data-status="match">Matched</button>
+            </div>
+            <div id="cluster-pills" class="cluster-pills"></div>
+          </div>
         </div>
         <div id="capture-list" class="capture-list" role="listbox" aria-label="Captured requests"></div>
+        <div id="session-list" class="capture-list hidden" aria-label="Agent sessions"></div>
       </aside>
 
       <!-- Center Pane: GitHub-Style Side-by-Side Diff Stage -->
@@ -317,7 +324,9 @@
           <label>Shadow Sample Rate (0.0–1.0) <input id="cfg-sample" type="number" step="0.05" min="0" max="1" /></label>
           <label>Candidate Timeout (s) <input id="cfg-timeout" type="number" step="10" min="5" max="3600" /></label>
           <label>Canary Live Split (0.0–1.0) <input id="cfg-canary" type="number" step="0.05" min="0" max="1" /></label>
+          <label>Canary Compare Sample (0.0–1.0) <input id="cfg-canary-compare" type="number" step="0.05" min="0" max="1" /></label>
           <label>Daily Spend Cap ($) <input id="cfg-spend" type="number" step="0.5" min="0" /></label>
+          <label class="checkbox-row"><input id="cfg-canary-sticky" type="checkbox" /> Session-sticky Canary (keep full agent session on 1 model)</label>
           <label class="checkbox-row"><input id="cfg-fallback" type="checkbox" /> Auto-fallback Canary → Primary on error</label>
           <label class="checkbox-row"><input id="cfg-cache" type="checkbox" /> SQLite Response Cache ($0 repeats)</label>
           <label class="checkbox-row"><input id="cfg-pii" type="checkbox" /> Redact PII before saving</label>

@@ -145,7 +145,26 @@ class CaptureStore:
                     primary_cost_usd REAL NOT NULL DEFAULT 0.0,
                     primary_status INTEGER NOT NULL DEFAULT 200,
                     streamed INTEGER NOT NULL DEFAULT 0,
-                    extra_params_json TEXT
+                    extra_params_json TEXT,
+                    session_id TEXT,
+                    route TEXT NOT NULL DEFAULT 'primary'
+                );
+
+                CREATE TABLE IF NOT EXISTS agent_sessions (
+                    session_id TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    route TEXT NOT NULL DEFAULT 'primary',
+                    model TEXT NOT NULL DEFAULT '',
+                    label TEXT NOT NULL DEFAULT '',
+                    first_prompt TEXT NOT NULL DEFAULT '',
+                    turns INTEGER NOT NULL DEFAULT 0,
+                    tool_calls INTEGER NOT NULL DEFAULT 0,
+                    errors INTEGER NOT NULL DEFAULT 0,
+                    loop_hits INTEGER NOT NULL DEFAULT 0,
+                    total_e2e_ms REAL NOT NULL DEFAULT 0.0,
+                    outcome TEXT,
+                    outcome_note TEXT
                 );
 
                 CREATE TABLE IF NOT EXISTS shadow_results (
@@ -205,6 +224,10 @@ class CaptureStore:
             cap_cols = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(captures)").fetchall()}
             if "extra_params_json" not in cap_cols:
                 self._conn.execute("ALTER TABLE captures ADD COLUMN extra_params_json TEXT")
+            if "session_id" not in cap_cols:
+                self._conn.execute("ALTER TABLE captures ADD COLUMN session_id TEXT")
+            if "route" not in cap_cols:
+                self._conn.execute("ALTER TABLE captures ADD COLUMN route TEXT NOT NULL DEFAULT 'primary'")
             self._conn.commit()
 
     # --- Content-Addressed Cache ---
@@ -357,6 +380,8 @@ class CaptureStore:
         session_tag: str = "live",
         capture_id: Optional[str] = None,
         extra_params: Optional[Dict[str, Any]] = None,
+        session_id: Optional[str] = None,
+        route: str = "primary",
     ) -> str:
         cid = capture_id or f"req_{uuid.uuid4().hex[:8]}"
         clean_extra = extract_forwarded_request_params(extra_params) if extra_params else {}
@@ -369,8 +394,8 @@ class CaptureStore:
                     request_hash, messages_json, tools_json, temperature,
                     primary_content, primary_tool_calls_json, primary_ttft_ms, primary_e2e_ms,
                     primary_prompt_tokens, primary_completion_tokens, primary_cost_usd,
-                    primary_status, streamed, extra_params_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    primary_status, streamed, extra_params_json, session_id, route
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     cid,
@@ -393,10 +418,150 @@ class CaptureStore:
                     primary_status,
                     1 if streamed else 0,
                     json.dumps(clean_extra) if clean_extra else None,
+                    session_id,
+                    route or "primary",
                 ),
             )
             self._conn.commit()
         return cid
+
+    # --- Agent Sessions & Task-Level Outcomes ---
+    def record_session_turn(
+        self,
+        session_id: str,
+        route: str,
+        model: str,
+        label: str = "",
+        first_prompt: str = "",
+        tool_calls: int = 0,
+        is_error: bool = False,
+        is_loop_hit: bool = False,
+        e2e_ms: float = 0.0,
+    ) -> None:
+        now = _utc_now_iso()
+        preview = (first_prompt or "").replace("\n", " ").strip()[:180]
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO agent_sessions (
+                    session_id, created_at, updated_at, route, model, label, first_prompt,
+                    turns, tool_calls, errors, loop_hits, total_e2e_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    updated_at = excluded.updated_at,
+                    turns = agent_sessions.turns + 1,
+                    tool_calls = agent_sessions.tool_calls + excluded.tool_calls,
+                    errors = agent_sessions.errors + excluded.errors,
+                    loop_hits = agent_sessions.loop_hits + excluded.loop_hits,
+                    total_e2e_ms = agent_sessions.total_e2e_ms + excluded.total_e2e_ms,
+                    first_prompt = CASE WHEN agent_sessions.first_prompt = '' THEN excluded.first_prompt ELSE agent_sessions.first_prompt END
+                """,
+                (
+                    session_id,
+                    now,
+                    now,
+                    route or "primary",
+                    model or "",
+                    label or model or "",
+                    preview,
+                    max(0, int(tool_calls)),
+                    1 if is_error else 0,
+                    1 if is_loop_hit else 0,
+                    max(0.0, float(e2e_ms or 0.0)),
+                ),
+            )
+            self._conn.commit()
+
+    def set_session_outcome(
+        self,
+        session_id: str,
+        outcome: Optional[str],
+        note: Optional[str] = None,
+    ) -> bool:
+        if outcome not in {None, "pass", "fail"}:
+            raise ValueError("outcome must be 'pass', 'fail', or None")
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE agent_sessions SET outcome = ?, outcome_note = ?, updated_at = ? WHERE session_id = ?",
+                (outcome, note, _utc_now_iso(), session_id),
+            )
+            self._conn.commit()
+            return cur.rowcount > 0
+
+    def list_sessions(self, limit: int = 50, route: Optional[str] = None) -> List[Dict[str, Any]]:
+        with self._lock:
+            if route:
+                rows = self._conn.execute(
+                    "SELECT * FROM agent_sessions WHERE route = ? ORDER BY updated_at DESC LIMIT ?",
+                    (route, limit),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    "SELECT * FROM agent_sessions ORDER BY updated_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        return [
+            {
+                "session_id": r["session_id"],
+                "created_at": r["created_at"],
+                "updated_at": r["updated_at"],
+                "route": r["route"],
+                "model": r["model"],
+                "label": r["label"],
+                "first_prompt": r["first_prompt"],
+                "turns": int(r["turns"]),
+                "tool_calls": int(r["tool_calls"]),
+                "errors": int(r["errors"]),
+                "loop_hits": int(r["loop_hits"]),
+                "total_e2e_ms": round(float(r["total_e2e_ms"] or 0.0), 1),
+                "outcome": r["outcome"],
+                "outcome_note": r["outcome_note"],
+            }
+            for r in rows
+        ]
+
+    def get_session_summary(self) -> Dict[str, Any]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT route, outcome, COUNT(*) AS cnt FROM agent_sessions GROUP BY route, outcome"
+            ).fetchall()
+        total = 0
+        canary_total = 0
+        canary_pass = 0
+        canary_fail = 0
+        primary_total = 0
+        primary_pass = 0
+        primary_fail = 0
+        for r in rows:
+            cnt = int(r["cnt"])
+            total += cnt
+            rt = str(r["route"] or "primary")
+            out = r["outcome"]
+            if rt == "canary":
+                canary_total += cnt
+                if out == "pass":
+                    canary_pass += cnt
+                elif out == "fail":
+                    canary_fail += cnt
+            else:
+                primary_total += cnt
+                if out == "pass":
+                    primary_pass += cnt
+                elif out == "fail":
+                    primary_fail += cnt
+        canary_reviewed = canary_pass + canary_fail
+        canary_pass_rate = round((canary_pass / canary_reviewed) * 100.0, 1) if canary_reviewed > 0 else None
+        return {
+            "total_sessions": total,
+            "canary_sessions": canary_total,
+            "canary_passed": canary_pass,
+            "canary_failed": canary_fail,
+            "canary_unreviewed": max(0, canary_total - canary_reviewed),
+            "canary_pass_rate_pct": canary_pass_rate,
+            "primary_sessions": primary_total,
+            "primary_passed": primary_pass,
+            "primary_failed": primary_fail,
+        }
 
     def upsert_shadow_result(
         self,
@@ -496,6 +661,7 @@ class CaptureStore:
                 cur = self._conn.execute("DELETE FROM captures WHERE session_tag = ?", (session_tag,))
             else:
                 cur = self._conn.execute("DELETE FROM captures")
+                self._conn.execute("DELETE FROM agent_sessions")
             self._conn.commit()
             return cur.rowcount
 
@@ -980,6 +1146,7 @@ class CaptureStore:
             "failure_clusters": sorted_clusters,
             "structural_issues": {"json_failures": json_total, "tool_failures": tool_total},
             "quota_saved": self.get_savings_summary(),
+            "sessions": self.get_session_summary(),
         }
 
     def iter_captures_for_replay(

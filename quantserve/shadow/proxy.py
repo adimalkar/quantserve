@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import hmac
 import json
 import logging
@@ -88,7 +89,61 @@ async def _safe_write_eof(stream_out: web.StreamResponse, label: str = "stream")
 
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _SAFE_API_KEY_ENV_RE = re.compile(r"^[A-Z][A-Z0-9_]*_API_KEY$")
-_V1_CORS_ALLOW_HEADERS = "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta, HTTP-Referer, X-Title"
+_V1_CORS_ALLOW_HEADERS = "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta, HTTP-Referer, X-Title, X-QuantServe-Session, X-Session-Id, X-Hermes-Session, X-OpenCode-Session, X-Cline-Session"
+_SESSION_HEADERS = (
+    "X-QuantServe-Session",
+    "X-Session-Id",
+    "X-Hermes-Session",
+    "X-OpenCode-Session",
+    "X-Cline-Session",
+    "X-Conversation-Id",
+)
+
+
+def _derive_session_id(
+    request: web.Request,
+    messages: List[Dict[str, Any]],
+    system: Any = None,
+) -> Tuple[str, str]:
+    """Return `(session_id, first_user_prompt)` for sticky canary routing & task-level tracking."""
+    first_user = ""
+    sys_text = ""
+    if isinstance(system, str):
+        sys_text = system.strip()[:512]
+    elif isinstance(system, list):
+        sys_text = "\n".join(str(b.get("text") or "") for b in system if isinstance(b, dict) and b.get("type") == "text").strip()[:512]
+
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role") or "")
+        raw_c = m.get("content")
+        c_str = raw_c if isinstance(raw_c, str) else json.dumps(raw_c, sort_keys=True, separators=(",", ":")) if raw_c else ""
+        if role == "system" and not sys_text:
+            sys_text = c_str.strip()[:512]
+        elif role == "user" and not first_user and c_str.strip():
+            first_user = c_str.strip()
+
+    for hdr in _SESSION_HEADERS:
+        val = (request.headers.get(hdr) or "").strip()
+        if val:
+            safe_id = re.sub(r"[^A-Za-z0-9._:-]+", "_", val)[:64]
+            if safe_id:
+                return safe_id, first_user[:180]
+
+    seed = f"{sys_text}\n---\n{first_user[:512]}"
+    digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:12]
+    return f"sess_{digest}", first_user[:180]
+
+
+def _session_in_canary_bucket(session_id: str, canary_weight: float) -> bool:
+    """Deterministically map a session ID into [0, 1) so an entire session sticks to one model."""
+    if canary_weight <= 0.0:
+        return False
+    if canary_weight >= 1.0:
+        return True
+    digest = hashlib.sha256(f"canary:{session_id}".encode("utf-8")).hexdigest()[:8]
+    return (int(digest, 16) / float(0xFFFFFFFF)) < canary_weight
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -292,7 +347,7 @@ def create_shadow_app(
     async def _attach_v1_cors(request: web.Request, response: web.StreamResponse) -> None:
         if request.path.startswith("/v1/"):
             response.headers.setdefault("Access-Control-Allow-Origin", "*")
-            response.headers.setdefault("Access-Control-Expose-Headers", "X-QuantServe-Capture-Id, X-QuantServe-Route")
+            response.headers.setdefault("Access-Control-Expose-Headers", "X-QuantServe-Capture-Id, X-QuantServe-Route, X-QuantServe-Session")
 
     app.on_response_prepare.append(_attach_v1_cors)
 
@@ -327,11 +382,20 @@ def create_shadow_app(
                 models_out.append({"id": mid, "object": "model", "owned_by": "quantserve-proxy"})
         return web.json_response({"object": "list", "data": models_out})
 
-    async def _send_sse_chunks(request: web.Request, chunks: List[bytes], route_header: str) -> web.StreamResponse:
-        stream_out = web.StreamResponse(
-            status=200,
-            headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache", "X-QuantServe-Route": route_header},
-        )
+    async def _send_sse_chunks(
+        request: web.Request,
+        chunks: List[bytes],
+        route_header: str,
+        session_id: Optional[str] = None,
+    ) -> web.StreamResponse:
+        sse_headers = {
+            "Content-Type": "text/event-stream",
+            "Cache-Control": "no-cache",
+            "X-QuantServe-Route": route_header,
+        }
+        if session_id:
+            sse_headers["X-QuantServe-Session"] = session_id
+        stream_out = web.StreamResponse(status=200, headers=sse_headers)
         await stream_out.prepare(request)
         connected = True
         for chunk in chunks:
@@ -356,6 +420,7 @@ def create_shadow_app(
         system: Any = None,
         detail: str = "",
         extra_params: Optional[Dict[str, Any]] = None,
+        session_id: Optional[str] = None,
     ) -> Optional[web.StreamResponse]:
         """Serve a turn via candidates[0] for auxiliary offload or 429/529 quota failover."""
         cfg = state.config
@@ -402,20 +467,23 @@ def create_shadow_app(
         )
         content = str(res.get("content") or "")
         tcalls = res.get("tool_calls") or []
+        resp_headers = {"X-QuantServe-Route": route_header}
+        if session_id:
+            resp_headers["X-QuantServe-Session"] = session_id
         if protocol == "anthropic":
             if is_stream:
                 chunks = build_anthropic_sse_chunks(cand.model, content, tcalls, input_tokens=p_tok, output_tokens=c_tok)
-                return await _send_sse_chunks(request, chunks, route_header)
+                return await _send_sse_chunks(request, chunks, route_header, session_id=session_id)
             return web.json_response(
                 build_anthropic_message_response(cand.model, content, tcalls, input_tokens=p_tok, output_tokens=c_tok),
-                headers={"X-QuantServe-Route": route_header},
+                headers=resp_headers,
             )
         if is_stream:
             chunks = build_openai_sse_chunks(cand.model, content, tcalls)
-            return await _send_sse_chunks(request, chunks, route_header)
+            return await _send_sse_chunks(request, chunks, route_header, session_id=session_id)
         return web.json_response(
             build_openai_chat_response(cand.model, content, tcalls, prompt_tokens=p_tok, completion_tokens=c_tok),
-            headers={"X-QuantServe-Route": route_header},
+            headers=resp_headers,
         )
 
     async def handle_v1_chat_completions(request: web.Request) -> web.StreamResponse:
@@ -440,6 +508,7 @@ def create_shadow_app(
         max_tokens = upstream_body.get("max_tokens")
         extra_params = extract_forwarded_request_params(upstream_body)
         is_stream = bool(upstream_body.get("stream", False))
+        session_id, first_user_prompt = _derive_session_id(request, messages)
 
         # 0. Prefix stability / dynamic timestamp cache-bust check
         busted, bust_detail = state.prefix_tracker.observe(req_model, messages)
@@ -449,7 +518,11 @@ def create_shadow_app(
         # 1. Runaway Loop Guard (halts 3+ identical consecutive multi-turn/tool loops at 0 upstream tokens)
         if cfg.loop_guard_max_identical > 0:
             blocked, streak = state.loop_guard.check_and_record(
-                req_model, messages, max_identical=cfg.loop_guard_max_identical, tools=tools
+                req_model,
+                messages,
+                max_identical=cfg.loop_guard_max_identical,
+                tools=tools,
+                session_id=session_id,
             )
             if blocked:
                 est_tok = estimate_prompt_tokens(messages, tools)
@@ -463,15 +536,25 @@ def create_shadow_app(
                     model=req_model,
                     detail=f"Blocked identical turn #{streak} within 120s",
                 )
+                state.store.record_session_turn(
+                    session_id=session_id,
+                    route="primary",
+                    model=req_model,
+                    label=primary.label,
+                    first_prompt=first_user_prompt,
+                    is_loop_hit=True,
+                )
                 halt_msg = (
                     f"[QuantServe Loop Guard] Blocked {streak} identical consecutive turns to protect your "
                     f"'{req_model}' token quota. Change approach, inspect the last tool error, or ask the user."
                 )
                 if is_stream:
-                    return await _send_sse_chunks(request, build_openai_sse_chunks(req_model, halt_msg), "loop-guard-blocked")
+                    return await _send_sse_chunks(
+                        request, build_openai_sse_chunks(req_model, halt_msg), "loop-guard-blocked", session_id=session_id
+                    )
                 return web.json_response(
                     build_openai_chat_response(req_model, halt_msg, prompt_tokens=0, completion_tokens=0),
-                    headers={"X-QuantServe-Route": "loop-guard-blocked"},
+                    headers={"X-QuantServe-Route": "loop-guard-blocked", "X-QuantServe-Session": session_id},
                 )
 
         # 2. Opt-in Primary Exact-Match TTL Cache (0 upstream tokens on deterministic retries)
@@ -503,11 +586,14 @@ def create_shadow_app(
                 c_tools = cached_primary.get("tool_calls") or []
                 if is_stream:
                     return await _send_sse_chunks(
-                        request, build_openai_sse_chunks(req_model, c_content, c_tools), "primary-cache-hit"
+                        request,
+                        build_openai_sse_chunks(req_model, c_content, c_tools),
+                        "primary-cache-hit",
+                        session_id=session_id,
                     )
                 return web.json_response(
                     build_openai_chat_response(req_model, c_content, c_tools, prompt_tokens=c_ptok, completion_tokens=c_ctok),
-                    headers={"X-QuantServe-Route": "primary-cache-hit"},
+                    headers={"X-QuantServe-Route": "primary-cache-hit", "X-QuantServe-Session": session_id},
                 )
 
         # 3. Opt-in Auxiliary Utility Offload (zero-tool title/summary calls -> cheap/local candidate)
@@ -527,6 +613,7 @@ def create_shadow_app(
                     max_tokens=max_tokens,
                     is_stream=is_stream,
                     detail=aux_reason,
+                    session_id=session_id,
                 )
                 if aux_resp is not None:
                     return aux_resp
@@ -540,8 +627,15 @@ def create_shadow_app(
                     "prompt_cache_injected", tokens_saved=0, model=req_model, detail=f"{openai_bp_injected} OpenRouter breakpoints"
                 )
 
-        # Gradual Canary Traffic Split (0.0 = pure Shadow Mode, >0.0 = live canary with auto-fallback)
-        use_canary = bool(cfg.candidates) and cfg.canary_weight > 0.0 and (random.random() < cfg.canary_weight)
+        # Gradual Canary Traffic Split (session-sticky by default so agent tasks never mix models mid-session)
+        if bool(cfg.candidates) and cfg.canary_weight > 0.0:
+            use_canary = (
+                _session_in_canary_bucket(session_id, cfg.canary_weight)
+                if cfg.canary_sticky_sessions
+                else (random.random() < cfg.canary_weight)
+            )
+        else:
+            use_canary = False
         route_header = "primary"
 
         if use_canary:
@@ -554,9 +648,78 @@ def create_shadow_app(
             if c_key:
                 canary_headers["Authorization"] = f"Bearer {c_key}"
             canary_body = {**upstream_body, "model": canary.model}
+            t_canary_start = time.perf_counter()
+
+            async def _maybe_sample_primary_comparison(c_content: str, c_tools: List[Dict[str, Any]], c_e2e_ms: float) -> None:
+                if cfg.canary_comparison_sample_rate <= 0.0 or random.random() >= cfg.canary_comparison_sample_rate:
+                    return
+                p_res = await call_candidate_once(
+                    target=primary,
+                    messages=messages,
+                    store=state.store,
+                    tools=tools,
+                    temperature=temperature,
+                    use_cache=False,
+                    max_daily_spend_usd=1e9,
+                    fallback_api_key=request.headers.get("Authorization"),
+                    redact_pii=cfg.redact_pii,
+                    extra_params=extra_params,
+                )
+                if not p_res.get("ok"):
+                    return
+                from quantserve.shadow.diff_engine import compare_outputs
+
+                cid_cmp = state.store.insert_capture(
+                    session_tag="canary-compare",
+                    session_id=session_id,
+                    route="canary",
+                    primary_label=primary.label,
+                    primary_url=v1_url,
+                    primary_model=req_model,
+                    messages=redact_payload(messages) if cfg.redact_pii else messages,
+                    tools=tools,
+                    temperature=temperature,
+                    primary_content=redact_payload(p_res["content"]) if cfg.redact_pii else p_res["content"],
+                    primary_tool_calls=redact_payload(p_res["tool_calls"]) if cfg.redact_pii else p_res["tool_calls"],
+                    primary_ttft_ms=p_res["ttft_ms"],
+                    primary_e2e_ms=p_res["e2e_ms"],
+                    primary_prompt_tokens=p_res["prompt_tokens"],
+                    primary_completion_tokens=p_res["completion_tokens"],
+                    primary_cost_usd=p_res["cost_usd"],
+                    streamed=is_stream,
+                    extra_params=extra_params,
+                )
+                diff = compare_outputs(
+                    primary_content=p_res["content"],
+                    candidate_content=c_content,
+                    primary_tool_calls=p_res["tool_calls"],
+                    candidate_tool_calls=c_tools,
+                    primary_e2e_ms=p_res["e2e_ms"],
+                    candidate_e2e_ms=c_e2e_ms,
+                    tools_requested=bool(tools),
+                    latency_ratio_warn=cfg.latency_ratio_warn,
+                    latency_slo_ms=cfg.latency_slo_ms,
+                    fail_on_latency=cfg.fail_on_latency,
+                    strict_json_values=cfg.strict_json_values,
+                )
+                state.store.upsert_shadow_result(
+                    capture_id=cid_cmp,
+                    candidate_label=canary.label,
+                    candidate_url=canary_v1,
+                    candidate_model=canary.model,
+                    content=redact_payload(c_content) if cfg.redact_pii else c_content,
+                    tool_calls=redact_payload(c_tools) if cfg.redact_pii else c_tools,
+                    e2e_ms=c_e2e_ms,
+                    cost_usd=estimate_cost_usd(canary.model, canary_v1, 0, 0, canary.input_price_per_1m, canary.output_price_per_1m),
+                    status=200,
+                    diff_status=diff.status,
+                    failure_type=diff.failure_type,
+                    similarity_score=diff.similarity_score,
+                    diff_details=diff.to_dict(),
+                )
 
             if is_stream:
-                c_client = httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0))
+                c_client = httpx.AsyncClient(timeout=httpx.Timeout(canary.resolved_timeout_s(cfg.candidate_timeout_s), connect=10.0))
                 try:
                     c_ctx = c_client.stream("POST", f"{canary_v1}/chat/completions", headers=canary_headers, json=canary_body)
                     c_resp = await c_ctx.__aenter__()
@@ -567,54 +730,142 @@ def create_shadow_app(
                                 "Content-Type": "text/event-stream",
                                 "Cache-Control": "no-cache",
                                 "X-QuantServe-Route": "canary",
+                                "X-QuantServe-Session": session_id,
                             },
                         )
                         await stream_out.prepare(request)
                         client_connected = True
+                        c_parts: List[str] = []
+                        c_tool_acc: Dict[int, Dict[str, Any]] = {}
                         try:
                             async for line in c_resp.aiter_lines():
+                                stripped = line.strip()
+                                if stripped.startswith("data:"):
+                                    ds = stripped[5:].strip()
+                                    if ds and ds != "[DONE]":
+                                        try:
+                                            ev = json.loads(ds)
+                                        except json.JSONDecodeError:
+                                            ev = None
+                                        if isinstance(ev, dict):
+                                            chs = ev.get("choices") or []
+                                            if chs and isinstance(chs[0], dict):
+                                                delta = chs[0].get("delta") or {}
+                                                if delta.get("content"):
+                                                    c_parts.append(str(delta["content"]))
+                                                if delta.get("tool_calls"):
+                                                    _accumulate_stream_tool_calls(c_tool_acc, delta["tool_calls"])
                                 if client_connected:
                                     client_connected = await _safe_write_chunk(
                                         stream_out,
                                         (line + "\n").encode("utf-8"),
                                         label="canary-openai",
                                     )
-                                    if not client_connected and line.strip() and line.strip() != "data: [DONE]":
+                                    if not client_connected and stripped and stripped != "data: [DONE]":
                                         break
                         finally:
-                            await c_ctx.__aexit__(None, None, None)
-                            await c_client.aclose()
+                            c_e2e_ms = round((time.perf_counter() - t_canary_start) * 1000.0, 2)
+                            c_full_tools = [c_tool_acc[k] for k in sorted(c_tool_acc.keys())]
+                            state.store.record_session_turn(
+                                session_id=session_id,
+                                route="canary",
+                                model=canary.model,
+                                label=canary.label,
+                                first_prompt=first_user_prompt,
+                                tool_calls=len(c_full_tools),
+                                e2e_ms=c_e2e_ms,
+                            )
+                            if cfg.canary_comparison_sample_rate > 0.0:
+                                state.spawn_background(
+                                    _maybe_sample_primary_comparison("".join(c_parts), c_full_tools, c_e2e_ms)
+                                )
+                            await asyncio.shield(c_ctx.__aexit__(None, None, None))
+                            await asyncio.shield(c_client.aclose())
                         if client_connected:
                             await _safe_write_eof(stream_out, label="canary-openai")
                         return stream_out
                     err_bytes = await c_resp.aread()
                     await c_ctx.__aexit__(None, None, None)
                     await c_client.aclose()
+                    state.store.record_session_turn(
+                        session_id=session_id,
+                        route="canary",
+                        model=canary.model,
+                        label=canary.label,
+                        first_prompt=first_user_prompt,
+                        is_error=True,
+                    )
                     if not cfg.canary_fallback_to_primary:
-                        return web.Response(status=c_resp.status_code, body=err_bytes, content_type="application/json", headers={"X-QuantServe-Route": "canary"})
+                        return web.Response(status=c_resp.status_code, body=err_bytes, content_type="application/json", headers={"X-QuantServe-Route": "canary", "X-QuantServe-Session": session_id})
                     route_header = "canary-fallback-primary"
                 except Exception:
                     await c_client.aclose()
+                    state.store.record_session_turn(
+                        session_id=session_id,
+                        route="canary",
+                        model=canary.model,
+                        label=canary.label,
+                        first_prompt=first_user_prompt,
+                        is_error=True,
+                    )
                     if not cfg.canary_fallback_to_primary:
-                        return web.json_response({"error": {"message": "Canary candidate unavailable"}}, status=502, headers={"X-QuantServe-Route": "canary"})
+                        return web.json_response({"error": {"message": "Canary candidate unavailable"}}, status=502, headers={"X-QuantServe-Route": "canary", "X-QuantServe-Session": session_id})
                     route_header = "canary-fallback-primary"
             else:
                 try:
-                    async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=10.0)) as c_client:
+                    async with httpx.AsyncClient(timeout=httpx.Timeout(canary.resolved_timeout_s(cfg.candidate_timeout_s), connect=10.0)) as c_client:
                         c_resp = await c_client.post(f"{canary_v1}/chat/completions", headers=canary_headers, json=canary_body)
+                    c_e2e_ms = round((time.perf_counter() - t_canary_start) * 1000.0, 2)
                     if c_resp.status_code == 200:
+                        c_content = ""
+                        c_tools: List[Dict[str, Any]] = []
+                        try:
+                            cdata = c_resp.json()
+                            cmsg = (cdata.get("choices") or [{}])[0].get("message") or {}
+                            c_content = str(cmsg.get("content") or "")
+                            c_tools = cmsg.get("tool_calls") or []
+                        except Exception:
+                            pass
+                        state.store.record_session_turn(
+                            session_id=session_id,
+                            route="canary",
+                            model=canary.model,
+                            label=canary.label,
+                            first_prompt=first_user_prompt,
+                            tool_calls=len(c_tools) if isinstance(c_tools, list) else 0,
+                            e2e_ms=c_e2e_ms,
+                        )
+                        if cfg.canary_comparison_sample_rate > 0.0:
+                            state.spawn_background(_maybe_sample_primary_comparison(c_content, c_tools, c_e2e_ms))
                         return web.Response(
                             status=200,
                             body=c_resp.content,
                             content_type="application/json",
-                            headers={"X-QuantServe-Route": "canary"},
+                            headers={"X-QuantServe-Route": "canary", "X-QuantServe-Session": session_id},
                         )
+                    state.store.record_session_turn(
+                        session_id=session_id,
+                        route="canary",
+                        model=canary.model,
+                        label=canary.label,
+                        first_prompt=first_user_prompt,
+                        is_error=True,
+                        e2e_ms=c_e2e_ms,
+                    )
                     if not cfg.canary_fallback_to_primary:
-                        return web.Response(status=c_resp.status_code, body=c_resp.content, content_type="application/json", headers={"X-QuantServe-Route": "canary"})
+                        return web.Response(status=c_resp.status_code, body=c_resp.content, content_type="application/json", headers={"X-QuantServe-Route": "canary", "X-QuantServe-Session": session_id})
                     route_header = "canary-fallback-primary"
                 except Exception:
+                    state.store.record_session_turn(
+                        session_id=session_id,
+                        route="canary",
+                        model=canary.model,
+                        label=canary.label,
+                        first_prompt=first_user_prompt,
+                        is_error=True,
+                    )
                     if not cfg.canary_fallback_to_primary:
-                        return web.json_response({"error": {"message": "Canary candidate unavailable"}}, status=502, headers={"X-QuantServe-Route": "canary"})
+                        return web.json_response({"error": {"message": "Canary candidate unavailable"}}, status=502, headers={"X-QuantServe-Route": "canary", "X-QuantServe-Session": session_id})
                     route_header = "canary-fallback-primary"
 
         headers: Dict[str, str] = {"Content-Type": "application/json", **openrouter_extra_headers(v1_url)}
@@ -661,7 +912,12 @@ def create_shadow_app(
 
             stream_out = web.StreamResponse(
                 status=200,
-                headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache", "X-QuantServe-Route": route_header},
+                headers={
+                    "Content-Type": "text/event-stream",
+                    "Cache-Control": "no-cache",
+                    "X-QuantServe-Route": route_header,
+                    "X-QuantServe-Session": session_id,
+                },
             )
             await stream_out.prepare(request)
 
@@ -709,6 +965,17 @@ def create_shadow_app(
                     primary_cost_usd=p_cost,
                     streamed=True,
                     extra_params=extra_params,
+                    session_id=session_id,
+                    route=route_header,
+                )
+                state.store.record_session_turn(
+                    session_id=session_id,
+                    route=route_header,
+                    model=req_model,
+                    label=primary.label,
+                    first_prompt=first_user_prompt,
+                    tool_calls=len(full_tools),
+                    e2e_ms=e2e_ms,
                 )
                 if should_mirror:
                     state.spawn_background(
@@ -846,6 +1113,17 @@ def create_shadow_app(
             primary_cost_usd=p_cost,
             streamed=False,
             extra_params=extra_params,
+            session_id=session_id,
+            route=route_header,
+        )
+        state.store.record_session_turn(
+            session_id=session_id,
+            route=route_header,
+            model=req_model,
+            label=primary.label,
+            first_prompt=first_user_prompt,
+            tool_calls=len(full_tools),
+            e2e_ms=e2e_ms,
         )
         if should_mirror:
             state.spawn_background(
@@ -867,7 +1145,7 @@ def create_shadow_app(
             status=200,
             body=upstream_resp.content,
             content_type="application/json",
-            headers={"X-QuantServe-Capture-Id": cid, "X-QuantServe-Route": route_header},
+            headers={"X-QuantServe-Capture-Id": cid, "X-QuantServe-Route": route_header, "X-QuantServe-Session": session_id},
         )
 
     async def handle_v1_messages(request: web.Request) -> web.StreamResponse:
@@ -905,6 +1183,7 @@ def create_shadow_app(
         tools = normalized["tools"]
         temperature = normalized["temperature"]
         max_tokens = body.get("max_tokens")
+        session_id, first_user_prompt = _derive_session_id(request, messages, system=body.get("system"))
         anth_extra_params: Dict[str, Any] = {}
         if max_tokens is not None:
             anth_extra_params["max_tokens"] = max_tokens
@@ -928,7 +1207,12 @@ def create_shadow_app(
         # 1. Runaway Loop Guard (Anthropic wire format)
         if cfg.loop_guard_max_identical > 0:
             blocked, streak = state.loop_guard.check_and_record(
-                req_model, messages, max_identical=cfg.loop_guard_max_identical, tools=tools
+                req_model,
+                messages,
+                max_identical=cfg.loop_guard_max_identical,
+                tools=tools,
+                system=body.get("system"),
+                session_id=session_id,
             )
             if blocked:
                 est_tok = estimate_prompt_tokens(messages, tools)
@@ -942,15 +1226,25 @@ def create_shadow_app(
                     model=req_model,
                     detail=f"Blocked identical Anthropic turn #{streak} within 120s",
                 )
+                state.store.record_session_turn(
+                    session_id=session_id,
+                    route="primary",
+                    model=req_model,
+                    label=f"{req_model} (Anthropic)",
+                    first_prompt=first_user_prompt,
+                    is_loop_hit=True,
+                )
                 halt_msg = (
                     f"[QuantServe Loop Guard] Blocked {streak} identical consecutive turns to protect your "
                     f"'{req_model}' token quota. Change approach, inspect the last tool error, or ask the user."
                 )
                 if is_stream:
-                    return await _send_sse_chunks(request, build_anthropic_sse_chunks(req_model, halt_msg), "loop-guard-blocked")
+                    return await _send_sse_chunks(
+                        request, build_anthropic_sse_chunks(req_model, halt_msg), "loop-guard-blocked", session_id=session_id
+                    )
                 return web.json_response(
                     build_anthropic_message_response(req_model, halt_msg),
-                    headers={"X-QuantServe-Route": "loop-guard-blocked"},
+                    headers={"X-QuantServe-Route": "loop-guard-blocked", "X-QuantServe-Session": session_id},
                 )
 
         # 2. Opt-in Primary Exact-Match TTL Cache (Anthropic)
@@ -978,11 +1272,14 @@ def create_shadow_app(
                 c_tools = cached_anth.get("tool_calls") or []
                 if is_stream:
                     return await _send_sse_chunks(
-                        request, build_anthropic_sse_chunks(req_model, c_content, c_tools, c_in, c_out), "primary-cache-hit"
+                        request,
+                        build_anthropic_sse_chunks(req_model, c_content, c_tools, c_in, c_out),
+                        "primary-cache-hit",
+                        session_id=session_id,
                     )
                 return web.json_response(
                     build_anthropic_message_response(req_model, c_content, c_tools, c_in, c_out),
-                    headers={"X-QuantServe-Route": "primary-cache-hit"},
+                    headers={"X-QuantServe-Route": "primary-cache-hit", "X-QuantServe-Session": session_id},
                 )
 
         # 3. Opt-in Auxiliary Utility Offload (Anthropic)
@@ -1004,6 +1301,7 @@ def create_shadow_app(
                     max_tokens=max_tokens,
                     is_stream=is_stream,
                     detail=aux_reason,
+                    session_id=session_id,
                 )
                 if aux_resp is not None:
                     return aux_resp
@@ -1055,7 +1353,12 @@ def create_shadow_app(
 
             stream_out = web.StreamResponse(
                 status=200,
-                headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache", "X-QuantServe-Route": route_header},
+                headers={
+                    "Content-Type": "text/event-stream",
+                    "Cache-Control": "no-cache",
+                    "X-QuantServe-Route": route_header,
+                    "X-QuantServe-Session": session_id,
+                },
             )
             await stream_out.prepare(request)
 
@@ -1081,6 +1384,8 @@ def create_shadow_app(
 
                 cid = state.store.insert_capture(
                     session_tag="anthropic",
+                    session_id=session_id,
+                    route=route_header,
                     primary_label=f"{req_model} (Anthropic)",
                     primary_url=post_url,
                     primary_model=req_model,
@@ -1096,6 +1401,15 @@ def create_shadow_app(
                     primary_cost_usd=p_cost,
                     streamed=True,
                     extra_params=anth_extra_params,
+                )
+                state.store.record_session_turn(
+                    session_id=session_id,
+                    route=route_header,
+                    model=req_model,
+                    label=f"{req_model} (Anthropic)",
+                    first_prompt=first_user_prompt,
+                    tool_calls=len(full_tools),
+                    e2e_ms=e2e_ms,
                 )
                 if should_mirror:
                     state.spawn_background(
@@ -1191,6 +1505,8 @@ def create_shadow_app(
 
         cid = state.store.insert_capture(
             session_tag="anthropic",
+            session_id=session_id,
+            route=route_header,
             primary_label=f"{req_model} (Anthropic)",
             primary_url=post_url,
             primary_model=req_model,
@@ -1206,6 +1522,15 @@ def create_shadow_app(
             primary_cost_usd=p_cost,
             streamed=False,
             extra_params=anth_extra_params,
+        )
+        state.store.record_session_turn(
+            session_id=session_id,
+            route=route_header,
+            model=req_model,
+            label=f"{req_model} (Anthropic)",
+            first_prompt=first_user_prompt,
+            tool_calls=len(full_tools),
+            e2e_ms=e2e_ms,
         )
         if should_mirror:
             state.spawn_background(
@@ -1227,7 +1552,7 @@ def create_shadow_app(
             status=200,
             body=upstream_resp.content,
             content_type="application/json",
-            headers={"X-QuantServe-Capture-Id": cid, "X-QuantServe-Route": route_header},
+            headers={"X-QuantServe-Capture-Id": cid, "X-QuantServe-Route": route_header, "X-QuantServe-Session": session_id},
         )
 
     # =========================================================================
@@ -1248,6 +1573,8 @@ def create_shadow_app(
         summary["max_daily_spend_usd"] = state.config.max_daily_spend_usd
         summary["sample_rate"] = state.config.sample_rate
         summary["canary_weight"] = state.config.canary_weight
+        summary["canary_sticky_sessions"] = state.config.canary_sticky_sessions
+        summary["canary_comparison_sample_rate"] = state.config.canary_comparison_sample_rate
         summary["canary_fallback_to_primary"] = state.config.canary_fallback_to_primary
         summary["redact_pii"] = state.config.redact_pii
         # Check live configured primary pricing even before traffic arrives (or if custom price now configured)
@@ -1299,6 +1626,32 @@ def create_shadow_app(
         if not updated:
             return web.json_response({"error": "Capture or candidate not found"}, status=404)
         return web.json_response({"ok": True, "capture_id": cid, "verdict": verdict})
+
+    async def api_sessions(request: web.Request) -> web.Response:
+        route = request.query.get("route") or None
+        limit = min(200, max(1, int(request.query.get("limit", "50"))))
+        return web.json_response(
+            {
+                "sessions": state.store.list_sessions(limit=limit, route=route),
+                "summary": state.store.get_session_summary(),
+            }
+        )
+
+    async def api_session_outcome(request: web.Request) -> web.Response:
+        sid = request.match_info["session_id"]
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        outcome = body.get("outcome")
+        if outcome == "clear":
+            outcome = None
+        if outcome not in {None, "pass", "fail"}:
+            return web.json_response({"error": "outcome must be 'pass', 'fail', or 'clear'"}, status=400)
+        updated = state.store.set_session_outcome(sid, outcome, body.get("note"))
+        if not updated:
+            return web.json_response({"error": f"Session '{sid}' not found"}, status=404)
+        return web.json_response({"ok": True, "session_id": sid, "outcome": outcome})
 
     async def api_get_config(_request: web.Request) -> web.Response:
         return web.json_response(
@@ -1425,6 +1778,8 @@ def create_shadow_app(
             "fail_on_latency",
             "strict_json_values",
             "canary_weight",
+            "canary_sticky_sessions",
+            "canary_comparison_sample_rate",
             "canary_fallback_to_primary",
             "max_daily_spend_usd",
             "use_cache",
@@ -1676,6 +2031,8 @@ def create_shadow_app(
     app.router.add_get("/api/captures", api_captures)
     app.router.add_get("/api/captures/{capture_id}", api_capture_detail)
     app.router.add_post("/api/captures/{capture_id}/verdict", api_verdict)
+    app.router.add_get("/api/sessions", api_sessions)
+    app.router.add_post("/api/sessions/{session_id}/outcome", api_session_outcome)
     app.router.add_get("/api/config", api_get_config)
     app.router.add_post("/api/config", api_set_config)
     app.router.add_post("/api/test-connection", api_test_connection)

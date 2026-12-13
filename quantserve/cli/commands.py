@@ -227,6 +227,13 @@ def cmd_status(args: Any) -> int:
     elif summary.get("speedup_x"):
         table.add_row("P95 Latency", f"{summary['primary_p95_ms']} ms → {summary['candidate_p95_ms']} ms ({summary['speedup_x']}x)")
     table.add_row("Today Shadow Spend", f"${summary['today_shadow_spend_usd']:.4f}")
+    sess = summary.get("sessions") or {}
+    if int(sess.get("canary_sessions", 0)) > 0:
+        rate = f"{sess['canary_pass_rate_pct']}%" if sess.get("canary_pass_rate_pct") is not None else "unreviewed"
+        table.add_row(
+            "Canary Tasks",
+            f"{sess['canary_sessions']} session(s) · pass={sess['canary_passed']} · fail={sess['canary_failed']} · unreviewed={sess['canary_unreviewed']} ({rate})",
+        )
     qs = summary.get("quota_saved") or {}
     if (
         qs.get("total_tokens_saved")
@@ -460,6 +467,62 @@ def cmd_judge(args: Any) -> int:
     if res["judged"] == 0 and res.get("reason"):
         console.print(f"[dim]{res['reason']}[/dim]")
     return 0 if res["regressions"] == 0 else 1
+
+
+def cmd_task(args: Any) -> int:
+    """List agent sessions or mark task-level pass/fail outcomes (`quantserve task mark|list`)."""
+    cfg = load_shadow_config(getattr(args, "config", None))
+    store = CaptureStore(getattr(args, "db", None) or cfg.db_path)
+    try:
+        action = getattr(args, "task_action", "list")
+        if action == "mark":
+            outcome = None if args.outcome == "clear" else args.outcome
+            updated = store.set_session_outcome(args.session_id, outcome, getattr(args, "note", None))
+            if not updated:
+                print(f"Error: Session '{args.session_id}' not found. Run `quantserve task list` to see sessions.", file=os.sys.stderr)
+                return 1
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": True, "session_id": args.session_id, "outcome": outcome}))
+                return 0
+            console.print(f"[bold green]Marked session {args.session_id}[/bold green] → {args.outcome}")
+            return 0
+
+        sessions = store.list_sessions(limit=int(getattr(args, "limit", 30)), route=getattr(args, "route", None))
+        summary = store.get_session_summary()
+    finally:
+        store.close()
+
+    if getattr(args, "agent", False):
+        print(json.dumps({"summary": summary, "sessions": sessions[:15]}, separators=(",", ":")))
+        return 0
+    if getattr(args, "json", False):
+        print(json.dumps({"summary": summary, "sessions": sessions}, indent=2))
+        return 0
+
+    if not sessions:
+        console.print("[dim]No agent sessions recorded yet.[/dim]")
+        return 0
+
+    tbl = Table(title="QuantServe Agent Sessions (mark with `quantserve task mark <session_id> pass|fail`)")
+    tbl.add_column("Session ID", style="bold cyan")
+    tbl.add_column("Route")
+    tbl.add_column("Model")
+    tbl.add_column("Turns", justify="right")
+    tbl.add_column("Tools", justify="right")
+    tbl.add_column("Outcome")
+    tbl.add_column("First Prompt")
+    for s in sessions:
+        tbl.add_row(
+            s["session_id"],
+            s["route"],
+            s["model"],
+            str(s["turns"]),
+            str(s["tool_calls"]),
+            s["outcome"] or "unreviewed",
+            (s["first_prompt"] or "")[:55],
+        )
+    console.print(tbl)
+    return 0
 
 
 # =============================================================================

@@ -273,8 +273,9 @@ class LoopGuard:
         messages: List[Dict[str, Any]],
         tools: Optional[List[Dict[str, Any]]] = None,
         system: Any = None,
+        session_id: Optional[str] = None,
     ) -> str:
-        # Hash model + system prefix + normalized last 2 messages + tool names so
+        # Hash model + session_id + system prefix + normalized last 2 messages + tool names so
         # rotating call/tool IDs cannot evade loop detection and distinct sessions stay isolated.
         tail = _strip_turn_ids(messages[-2:] if messages else [])
         sys_prefix = _extract_system_prefix(messages or [], system=system, limit=512)
@@ -285,7 +286,13 @@ class LoopGuard:
             if isinstance(t, dict)
         ]
         blob = json.dumps(
-            {"m": (model or "").strip().lower(), "sys": sys_hash, "tail": tail, "tn": tool_names},
+            {
+                "m": (model or "").strip().lower(),
+                "sid": (session_id or "").strip(),
+                "sys": sys_hash,
+                "tail": tail,
+                "tn": tool_names,
+            },
             sort_keys=True,
             separators=(",", ":"),
         )
@@ -299,6 +306,7 @@ class LoopGuard:
         tools: Optional[List[Dict[str, Any]]] = None,
         now: Optional[float] = None,
         system: Any = None,
+        session_id: Optional[str] = None,
     ) -> Tuple[bool, int]:
         """Record turn fingerprint and return `(is_loop_blocked, seen_count_in_window)`.
 
@@ -315,7 +323,7 @@ class LoopGuard:
             return False, 0
         ts = time.monotonic() if now is None else float(now)
         cutoff = ts - self.window_s
-        fp = self._fingerprint(model, msgs, tools, system=system)
+        fp = self._fingerprint(model, msgs, tools, system=system, session_id=session_id)
         with self._lock:
             hits = [t for t in self._buckets.get(fp, []) if t >= cutoff]
             hits.append(ts)

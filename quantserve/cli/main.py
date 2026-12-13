@@ -20,6 +20,7 @@ from quantserve.cli.commands import (
     cmd_replay,
     cmd_skill,
     cmd_status,
+    cmd_task,
     cmd_ui,
 )
 
@@ -130,6 +131,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_jg.add_argument("--agent", action="store_true")
     p_jg.add_argument("--json", action="store_true")
     p_jg.set_defaults(func=cmd_judge)
+
+    # 8b. task (per-session canary & agent task outcomes)
+    p_task = sub.add_parser("task", help="List agent sessions or mark task-level pass/fail outcomes")
+    task_sub = p_task.add_subparsers(dest="task_action", required=True)
+    p_tm = task_sub.add_parser("mark", help="Mark a captured agent session as pass, fail, or clear")
+    p_tm.add_argument("session_id", type=str, help="Session ID (from X-QuantServe-Session header or `quantserve task list`)")
+    p_tm.add_argument("outcome", choices=["pass", "fail", "clear"], help="Task-level outcome")
+    p_tm.add_argument("--note", type=str, default=None, help="Optional review note")
+    p_tm.add_argument("--db", type=str, default=None, help="SQLite capture database path")
+    p_tm.add_argument("--config", type=str, default=None, help="Path to quantserve.yaml")
+    p_tm.add_argument("--json", action="store_true", help="Emit JSON output")
+    p_tm.set_defaults(func=cmd_task)
+
+    p_tl = task_sub.add_parser("list", help="List tracked agent sessions (model, route, turns, tools, outcome)")
+    p_tl.add_argument("--route", choices=["canary", "primary"], default=None, help="Filter by route")
+    p_tl.add_argument("--limit", type=int, default=30, help="Max sessions to display")
+    p_tl.add_argument("--db", type=str, default=None, help="SQLite capture database path")
+    p_tl.add_argument("--config", type=str, default=None, help="Path to quantserve.yaml")
+    p_tl.add_argument("--agent", action="store_true", help="Compact JSON for coding agents")
+    p_tl.add_argument("--json", action="store_true", help="Emit full JSON output")
+    p_tl.set_defaults(func=cmd_task)
 
     # --- v1 Power Tools (kept intact) ---
     p_hw = sub.add_parser("hardware", help="Probe local GPU via nvidia-smi/rocm-smi/sysctl or inspect GPU catalog")

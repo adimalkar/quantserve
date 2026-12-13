@@ -125,3 +125,106 @@ async def test_canary_live_split_and_auto_fallback(tmp_path: Path):
         p_srv.shutdown(); p_srv.server_close()
         c_srv.shutdown(); c_srv.server_close()
         bad_srv.shutdown(); bad_srv.server_close()
+
+
+@pytest.mark.asyncio
+async def test_session_sticky_canary_task_outcomes_and_agent_status(tmp_path: Path, capsys):
+    """Regression for #71: sticky 30% session canary never mixes models; task outcomes flow to Studio & status --agent."""
+    from quantserve.cli.main import main as cli_main
+
+    p_srv, p_url, p_cnt = _start_server("primary", fail=False)
+    c_srv, c_url, c_cnt = _start_server("canary", fail=False)
+    db_path = tmp_path / "sticky_canary.db"
+    store = CaptureStore(db_path)
+
+    try:
+        cfg = ShadowConfig(
+            primary=EndpointTarget(label="Primary", base_url=p_url, model="deepseek-flash"),
+            candidates=[EndpointTarget(label="Local Qwen4", base_url=c_url, model="qwen4-35b")],
+            canary_weight=0.30,
+            canary_sticky_sessions=True,
+            canary_comparison_sample_rate=0.0,
+            sample_rate=0.0,  # isolate primary vs canary call counts
+            db_path=str(db_path),
+        )
+        app = create_shadow_app(config=cfg, store=store)
+
+        async with TestClient(TestServer(app)) as client:
+            # Verify Studio UI exposes Sessions tab & sticky canary controls
+            idx = await (await client.get("/")).text()
+            for marker in ("tab-sessions", "session-list", "cfg-canary-sticky", "cfg-canary-compare"):
+                assert marker in idx
+
+            # Run 30 distinct multi-turn sessions (3 turns each):
+            # half using explicit X-QuantServe-Session, half derived implicitly from system + first user message
+            session_routes: Dict[str, set[str]] = {}
+            canary_sids: list[str] = []
+            for i in range(30):
+                base_msgs = [
+                    {"role": "system", "content": "You are Hermes agent."},
+                    {"role": "user", "content": f"Task #{i}: run diagnostics"},
+                ]
+                headers = {"X-QuantServe-Session": f"hermes_task_{i}"} if i < 15 else {}
+                seen_sid = None
+                for turn in range(3):
+                    msgs = list(base_msgs)
+                    if turn > 0:
+                        msgs.append({"role": "assistant", "content": f"step {turn}"})
+                        msgs.append({"role": "user", "content": f"continue step {turn}"})
+                    resp = await client.post(
+                        "/v1/chat/completions",
+                        headers=headers,
+                        json={"model": "quantserve", "messages": msgs},
+                    )
+                    assert resp.status == 200
+                    sid = resp.headers["X-QuantServe-Session"]
+                    rt = resp.headers["X-QuantServe-Route"]
+                    if seen_sid is None:
+                        seen_sid = sid
+                    else:
+                        assert sid == seen_sid
+                    session_routes.setdefault(sid, set()).add(rt)
+                assert seen_sid is not None
+                if "canary" in session_routes[seen_sid]:
+                    canary_sids.append(seen_sid)
+
+            # ZERO sessions ever mixed primary and canary mid-session!
+            assert len(session_routes) == 30
+            for sid, routes in session_routes.items():
+                assert len(routes) == 1, f"Session {sid} mixed routes: {routes}"
+
+            # Roughly 30% of sessions routed to canary (out of 30 sessions, expect between 3 and 18)
+            assert 3 <= len(canary_sids) <= 18
+            # Primary was NEVER called for canary turns (canary_comparison_sample_rate=0.0)
+            assert c_cnt["calls"] == len(canary_sids) * 3
+            assert p_cnt["calls"] == (30 - len(canary_sids)) * 3
+
+            # Verify /api/sessions lists all 30 sessions with turns=3
+            sess_api = await (await client.get("/api/sessions?limit=50")).json()
+            assert len(sess_api["sessions"]) == 30
+            assert all(s["turns"] == 3 for s in sess_api["sessions"])
+
+            # Mark outcomes: first canary session via Studio API, second via CLI `quantserve task mark`
+            r_mark = await client.post(
+                f"/api/sessions/{canary_sids[0]}/outcome",
+                json={"outcome": "pass", "note": "Completed cleanly"},
+            )
+            assert r_mark.status == 200
+            rc_mark = cli_main(["task", "mark", canary_sids[1], "fail", "--db", str(db_path)])
+            assert rc_mark == 0
+            capsys.readouterr()
+
+            # Verify `quantserve status --agent` reports task-level canary success!
+            rc_st = cli_main(["status", "--db", str(db_path), "--agent"])
+            assert rc_st == 0
+            agent_out = json.loads(capsys.readouterr().out)
+            assert "canary_tasks" in agent_out
+            ct = agent_out["canary_tasks"]
+            assert ct["sessions"] == len(canary_sids)
+            assert ct["passed"] == 1
+            assert ct["failed"] == 1
+            assert ct["pass_rate_pct"] == 50.0
+    finally:
+        store.close()
+        p_srv.shutdown(); p_srv.server_close()
+        c_srv.shutdown(); c_srv.server_close()

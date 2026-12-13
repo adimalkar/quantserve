@@ -10,6 +10,8 @@
     viewMode: "pretty",
     proxyUrl: `${window.location.origin}/v1`,
     captures: [],
+    sessions: [],
+    streamMode: "requests",
     summary: null,
     presets: [],
     pricingCatalog: {},
@@ -103,10 +105,14 @@
     }
 
     // Toggle Empty State vs Workspace & downgrade Load Demo button once real traffic exists
-    const hasData = (s.total_captures || 0) > 0;
+    const sessTotal = (s.sessions && s.sessions.total_sessions) || 0;
+    const hasData = (s.total_captures || 0) > 0 || sessTotal > 0;
     $("empty-state").classList.toggle("hidden", hasData);
     $("workspace").classList.toggle("hidden", !hasData);
     $("mobile-tabs").classList.toggle("hidden", !hasData);
+    if ($("sessions-count-badge")) {
+      $("sessions-count-badge").textContent = sessTotal > 0 ? `(${sessTotal})` : "";
+    }
     const demoBtn = $("btn-demo");
     if (demoBtn) {
       demoBtn.classList.toggle("btn-primary", !hasData);
@@ -390,6 +396,60 @@
     }
   }
 
+  function renderSessions(items) {
+    state.sessions = items || [];
+    const el = $("session-list");
+    if (!el) return;
+    if (!state.sessions.length) {
+      el.innerHTML = `<div class="inspector-empty">No agent sessions recorded yet. Send traffic with Hermes / OpenCode / Cline or set <code>X-QuantServe-Session</code>.</div>`;
+      return;
+    }
+    el.innerHTML = state.sessions.map((s) => {
+      const routeCls = s.route === "canary" ? "ok" : "neutral";
+      const outIcon = s.outcome === "pass" ? "👍 pass" : (s.outcome === "fail" ? "👎 fail" : "unreviewed");
+      return `
+        <div class="capture-row session-card" data-sid="${esc(s.session_id)}">
+          <div class="row-top">
+            <span class="row-id">${esc(s.session_id)}</span>
+            <span class="verdict-pill ${routeCls}">${esc(s.route)}</span>
+          </div>
+          <div class="row-prompt">${esc(s.first_prompt || "(no user prompt)")}</div>
+          <div class="row-meta">
+            <span>${esc(s.model)} · ${s.turns} turn${s.turns === 1 ? "" : "s"} · ${s.tool_calls} tool${s.tool_calls === 1 ? "" : "s"}</span>
+            <span>${esc(outIcon)}</span>
+          </div>
+          <div class="session-outcome-btns">
+            <button type="button" class="btn btn-sm btn-ok" data-sess-mark="pass" data-sid="${esc(s.session_id)}">👍 Pass</button>
+            <button type="button" class="btn btn-sm btn-bad" data-sess-mark="fail" data-sid="${esc(s.session_id)}">👎 Fail</button>
+          </div>
+        </div>`;
+    }).join("");
+    el.querySelectorAll("[data-sess-mark]").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const sid = btn.dataset.sid;
+        const outcome = btn.dataset.sessMark;
+        try {
+          await api(`/api/sessions/${encodeURIComponent(sid)}/outcome`, {
+            method: "POST",
+            body: JSON.stringify({ outcome }),
+          });
+          showToast(`Marked session ${sid} as ${outcome}`);
+          await refreshAll();
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+    });
+  }
+
+  async function refreshSessions() {
+    try {
+      const data = await api("/api/sessions?limit=60");
+      renderSessions(data.sessions || []);
+    } catch {}
+  }
+
   async function refreshCaptures() {
     const params = new URLSearchParams();
     if (state.candidate) params.set("candidate", state.candidate);
@@ -408,6 +468,7 @@
     const summary = await api(`/api/summary?${params.toString()}`);
     renderSummary(summary);
     await refreshCaptures();
+    await refreshSessions();
     if (state.selectedId) {
       try {
         const d = await api(`/api/captures/${encodeURIComponent(state.selectedId)}`);
@@ -550,6 +611,8 @@
       $("cfg-sample").value = config.sample_rate;
       if ($("cfg-timeout")) $("cfg-timeout").value = config.candidate_timeout_s ?? 120;
       $("cfg-canary").value = config.canary_weight ?? 0;
+      if ($("cfg-canary-sticky")) $("cfg-canary-sticky").checked = config.canary_sticky_sessions !== false;
+      if ($("cfg-canary-compare")) $("cfg-canary-compare").value = config.canary_comparison_sample_rate ?? 0;
       $("cfg-spend").value = config.max_daily_spend_usd;
       $("cfg-fallback").checked = config.canary_fallback_to_primary !== false;
       $("cfg-cache").checked = !!config.use_cache;
@@ -662,6 +725,18 @@
     $("search-input")._t = setTimeout(refreshCaptures, 120);
   });
 
+  document.querySelectorAll("[data-stream-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.streamMode = btn.dataset.streamMode;
+      document.querySelectorAll("[data-stream-mode]").forEach((b) => b.classList.toggle("active", b.dataset.streamMode === state.streamMode));
+      const isSess = state.streamMode === "sessions";
+      if ($("requests-controls")) $("requests-controls").classList.toggle("hidden", isSess);
+      $("capture-list").classList.toggle("hidden", isSess);
+      if ($("session-list")) $("session-list").classList.toggle("hidden", !isSess);
+      if (isSess) refreshSessions();
+    });
+  });
+
   document.querySelectorAll(".filter-pills .pill").forEach((p) => {
     p.addEventListener("click", () => {
       document.querySelectorAll(".filter-pills .pill").forEach((x) => x.classList.remove("active"));
@@ -729,6 +804,8 @@
           sample_rate: Number($("cfg-sample").value),
           candidate_timeout_s: $("cfg-timeout") && $("cfg-timeout").value ? Number($("cfg-timeout").value) : 120,
           canary_weight: Number($("cfg-canary").value),
+          canary_sticky_sessions: $("cfg-canary-sticky") ? $("cfg-canary-sticky").checked : true,
+          canary_comparison_sample_rate: $("cfg-canary-compare") ? Number($("cfg-canary-compare").value || 0) : 0,
           canary_fallback_to_primary: $("cfg-fallback").checked,
           max_daily_spend_usd: Number($("cfg-spend").value),
           use_cache: $("cfg-cache").checked,

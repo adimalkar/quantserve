@@ -104,6 +104,7 @@ _SUMMARY_OUTPUT_SCHEMA: Dict[str, Any] = {
         "latency_summary": {"type": ["string", "null"]},
         "today_spend_usd": {"type": "number"},
         "quota_saved": {"type": "object"},
+        "canary_tasks": {"type": "object"},
         "failure_clusters": {"type": "array", "items": {"type": "object"}},
     },
     "required": ["verdict", "compared", "parity_pct", "est_monthly_savings_usd", "failure_clusters"],
@@ -283,6 +284,15 @@ def format_compact_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
     if summary.get("primary_pricing_unknown"):
         out["pricing_unknown"] = True
         out["pricing_note"] = summary.get("pricing_note")
+    sess = summary.get("sessions") or {}
+    if int(sess.get("canary_sessions", 0)) > 0:
+        out["canary_tasks"] = {
+            "sessions": int(sess.get("canary_sessions", 0)),
+            "passed": int(sess.get("canary_passed", 0)),
+            "failed": int(sess.get("canary_failed", 0)),
+            "unreviewed": int(sess.get("canary_unreviewed", 0)),
+            "pass_rate_pct": sess.get("canary_pass_rate_pct"),
+        }
     return out
 
 

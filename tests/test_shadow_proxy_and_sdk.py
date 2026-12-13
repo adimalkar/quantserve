@@ -1083,8 +1083,15 @@ async def test_candidate_http_502_outage_is_untested_and_preserves_verdict(tmp_p
         assert summary["errors"] == 0
         assert summary["untested"] == 4
         assert summary["untested_reasons"].get("candidate_unavailable") == 4
+        assert summary["consecutive_candidate_failures"] == 4
+        assert summary["candidate_down_warning"] and "Candidate looks down" in summary["candidate_down_warning"]
         assert summary["parity_pct"] == 100.0
         assert summary["verdict"] == "READY_TO_SWITCH"
+        # Verify descriptive error text on empty HTTP 502 (QA-3)
+        latest_id = store.list_captures(limit=1)["items"][0]["id"]
+        det = store.get_capture_detail(latest_id)
+        err_msg = det["candidates"][0]["error"]
+        assert "Candidate unreachable" in err_msg and "HTTP 502" in err_msg and "is the server running?" in err_msg
     finally:
         c_srv.shutdown()
         c_srv.server_close()

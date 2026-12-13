@@ -222,6 +222,16 @@
       quotaEl.classList.toggle("accent-green", savedTok > 0 || loopsBlocked > 0 || failovers > 0);
     }
 
+    const downBanner = $("candidate-down-banner");
+    if (downBanner) {
+      if (s.candidate_down_warning) {
+        $("candidate-down-text").textContent = `⚠ ${s.candidate_down_warning}`;
+        downBanner.classList.remove("hidden");
+      } else {
+        downBanner.classList.add("hidden");
+      }
+    }
+
     // Failure cluster pills
     const cp = $("cluster-pills");
     const clusters = s.failure_clusters || [];
@@ -791,6 +801,7 @@
   $("btn-mark-clear").addEventListener("click", () => setVerdict("clear"));
 
   $("btn-config").addEventListener("click", openConfigModal);
+  if ($("btn-down-configure")) $("btn-down-configure").addEventListener("click", openConfigModal);
   $("btn-discover").addEventListener("click", scanLocalServers);
   if ($("cfg-p-preset")) $("cfg-p-preset").addEventListener("change", (e) => applyPreset("primary", e.target.value));
   if ($("cfg-c-preset")) $("cfg-c-preset").addEventListener("change", (e) => applyPreset("candidate", e.target.value));

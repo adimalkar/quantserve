@@ -220,8 +220,9 @@ async def call_candidate_once(
             elif resp.status_code >= 500:
                 untested_reason = "candidate_unavailable"
                 reason_phrase = (resp.reason_phrase or "server error").strip()
-                detail = f" — {body_excerpt[:180]}" if body_excerpt else " — is the candidate server running?"
-                err_msg = f"Candidate unreachable (HTTP {resp.status_code} {reason_phrase}, {e2e_ms:.0f} ms){detail}"
+                src_hint = "from proxy" if resp.status_code == 502 else reason_phrase
+                detail = f" — {body_excerpt[:180]}" if body_excerpt else " — is the server running?"
+                err_msg = f"Candidate unreachable (HTTP {resp.status_code} {src_hint}, {e2e_ms:.0f} ms){detail}"
             else:
                 detail = f": {body_excerpt}" if body_excerpt else f" ({resp.reason_phrase or 'request error'})"
                 err_msg = f"HTTP {resp.status_code}{detail}"

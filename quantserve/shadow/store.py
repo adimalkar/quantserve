@@ -991,6 +991,9 @@ class CaptureStore:
         errors = 0
         untested = 0
         untested_reasons: Dict[str, int] = {}
+        consecutive_failures = 0
+        still_counting_consec = True
+        last_failure_reason: Optional[str] = None
         cache_hits = 0
         clusters: Dict[str, Dict[str, Any]] = {}
         p_e2es: List[float] = []
@@ -1030,7 +1033,22 @@ class CaptureStore:
             if is_untested:
                 untested += 1
                 untested_reasons[ft] = untested_reasons.get(ft, 0) + 1
+                if still_counting_consec:
+                    if ft in {"candidate_unavailable", "candidate_busy", "candidate_timeout"}:
+                        consecutive_failures += 1
+                        if last_failure_reason is None:
+                            last_failure_reason = ft
+                    else:
+                        still_counting_consec = False
                 continue
+
+            if still_counting_consec:
+                if eff == "error":
+                    consecutive_failures += 1
+                    if last_failure_reason is None:
+                        last_failure_reason = ft
+                else:
+                    still_counting_consec = False
 
             if r["primary_e2e_ms"] is not None:
                 p_e2es.append(float(r["primary_e2e_ms"]))
@@ -1161,6 +1179,13 @@ class CaptureStore:
             "errors": errors,
             "untested": untested,
             "untested_reasons": untested_reasons,
+            "consecutive_candidate_failures": consecutive_failures,
+            "candidate_down_warning": (
+                f"Candidate looks down — last {consecutive_failures} consecutive shadow requests failed "
+                f"({last_failure_reason or 'candidate_unavailable'}). Check if the server is running."
+                if consecutive_failures >= 3
+                else None
+            ),
             "cache_hits": cache_hits,
             "parity_pct": parity_pct,
             "verdict": verdict,

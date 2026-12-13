@@ -46,7 +46,7 @@ from quantserve.shadow.replay import (
     parse_uploaded_logs,
     replay_captures,
 )
-from quantserve.shadow.store import CaptureStore, make_cache_key
+from quantserve.shadow.store import CaptureStore, extract_forwarded_request_params, make_cache_key
 from quantserve.shadow.token_saver import (
     LoopGuard,
     PrefixStabilityTracker,
@@ -334,6 +334,7 @@ def create_shadow_app(
         is_stream: bool,
         system: Any = None,
         detail: str = "",
+        extra_params: Optional[Dict[str, Any]] = None,
     ) -> Optional[web.StreamResponse]:
         """Serve a turn via candidates[0] for auxiliary offload or 429/529 quota failover."""
         cfg = state.config
@@ -356,6 +357,7 @@ def create_shadow_app(
             cache_ttl_s=cfg.primary_cache_ttl_s if live_use_cache else None,
             max_daily_spend_usd=cfg.max_daily_spend_usd,
             redact_pii=cfg.redact_pii,
+            extra_params=extra_params,
         )
         if not res.get("ok"):
             return None
@@ -415,6 +417,7 @@ def create_shadow_app(
         tools = upstream_body.get("tools")
         temperature = upstream_body.get("temperature")
         max_tokens = upstream_body.get("max_tokens")
+        extra_params = extract_forwarded_request_params(upstream_body)
         is_stream = bool(upstream_body.get("stream", False))
 
         # 0. Prefix stability / dynamic timestamp cache-bust check
@@ -460,9 +463,7 @@ def create_shadow_app(
                 messages,
                 tools,
                 temperature,
-                max_tokens=max_tokens,
-                response_format=body.get("response_format"),
-                tool_choice=body.get("tool_choice"),
+                extra_params=extra_params,
             )
             cached_primary = state.store.get_cached_response(primary_cache_key, max_age_s=cfg.primary_cache_ttl_s)
             if cached_primary is not None:
@@ -685,6 +686,7 @@ def create_shadow_app(
                     primary_completion_tokens=comp_tok,
                     primary_cost_usd=p_cost,
                     streamed=True,
+                    extra_params=extra_params,
                 )
                 if should_mirror:
                     state.spawn_background(
@@ -698,6 +700,7 @@ def create_shadow_app(
                             primary_e2e_ms=e2e_ms,
                             tools=tools,
                             temperature=temperature,
+                            extra_params=extra_params,
                         )
                     )
 
@@ -817,6 +820,7 @@ def create_shadow_app(
             primary_completion_tokens=comp_tok,
             primary_cost_usd=p_cost,
             streamed=False,
+            extra_params=extra_params,
         )
         if should_mirror:
             state.spawn_background(
@@ -830,6 +834,7 @@ def create_shadow_app(
                     primary_e2e_ms=e2e_ms,
                     tools=tools,
                     temperature=temperature,
+                    extra_params=extra_params,
                 )
             )
         return web.Response(
@@ -874,6 +879,17 @@ def create_shadow_app(
         tools = normalized["tools"]
         temperature = normalized["temperature"]
         max_tokens = body.get("max_tokens")
+        anth_extra_params: Dict[str, Any] = {}
+        if max_tokens is not None:
+            anth_extra_params["max_tokens"] = max_tokens
+        if body.get("top_p") is not None:
+            anth_extra_params["top_p"] = body["top_p"]
+        if body.get("top_k") is not None:
+            anth_extra_params["top_k"] = body["top_k"]
+        if body.get("stop_sequences"):
+            anth_extra_params["stop"] = body["stop_sequences"]
+        if body.get("tool_choice") is not None:
+            anth_extra_params["tool_choice"] = body["tool_choice"]
         should_mirror = bool(cfg.candidates) and (random.random() <= cfg.sample_rate)
         route_header = "primary"
         t_start = time.perf_counter()
@@ -920,8 +936,7 @@ def create_shadow_app(
                 messages,
                 tools,
                 temperature,
-                max_tokens=max_tokens,
-                tool_choice=body.get("tool_choice"),
+                extra_params=anth_extra_params,
             )
             cached_anth = state.store.get_cached_response(anth_cache_key, max_age_s=cfg.primary_cache_ttl_s)
             if cached_anth is not None:
@@ -1053,6 +1068,7 @@ def create_shadow_app(
                     primary_completion_tokens=out_tok,
                     primary_cost_usd=p_cost,
                     streamed=True,
+                    extra_params=anth_extra_params,
                 )
                 if should_mirror:
                     state.spawn_background(
@@ -1066,6 +1082,7 @@ def create_shadow_app(
                             primary_e2e_ms=e2e_ms,
                             tools=tools,
                             temperature=temperature,
+                            extra_params=anth_extra_params,
                         )
                     )
 
@@ -1159,6 +1176,7 @@ def create_shadow_app(
             primary_completion_tokens=out_tok,
             primary_cost_usd=p_cost,
             streamed=False,
+            extra_params=anth_extra_params,
         )
         if should_mirror:
             state.spawn_background(
@@ -1172,6 +1190,7 @@ def create_shadow_app(
                     primary_e2e_ms=e2e_ms,
                     tools=tools,
                     temperature=temperature,
+                    extra_params=anth_extra_params,
                 )
             )
         return web.Response(
@@ -1382,6 +1401,8 @@ def create_shadow_app(
                 primary_model=row["primary_model"],
                 messages=redact_payload(row["messages"]) if state.config.redact_pii else row["messages"],
                 tools=row.get("tools"),
+                temperature=row.get("temperature"),
+                extra_params=row.get("extra_params"),
                 primary_content=redact_payload(row["expected_content"]) if state.config.redact_pii else row["expected_content"],
                 primary_tool_calls=(
                     redact_payload(row.get("expected_tool_calls"))
@@ -1419,6 +1440,9 @@ def create_shadow_app(
         else:
             return web.json_response({"error": "No candidate configured"}, status=400)
 
+        use_cache_arg = body.get("use_cache")
+        if body.get("no_cache"):
+            use_cache_arg = False
         res = await replay_captures(
             store=state.store,
             config=state.config,
@@ -1426,6 +1450,7 @@ def create_shadow_app(
             only_diverged=only_diverged,
             source_candidate_label=body.get("source_candidate"),
             limit=int(limit) if limit else None,
+            use_cache=use_cache_arg,
         )
         return web.json_response({"ok": True, **res})
 

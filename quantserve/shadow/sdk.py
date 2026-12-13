@@ -15,7 +15,7 @@ from quantserve.shadow.config import (
     redact_payload,
 )
 from quantserve.shadow.replay import mirror_capture_to_candidates
-from quantserve.shadow.store import CaptureStore
+from quantserve.shadow.store import CaptureStore, extract_forwarded_request_params
 
 
 def _extract_primary_fields(response: Any) -> tuple[str, List[Dict[str, Any]], int, int, str]:
@@ -67,6 +67,7 @@ class _ShadowCompletions:
         messages = kwargs.get("messages") or []
         tools = kwargs.get("tools")
         temperature = kwargs.get("temperature")
+        extra_params = extract_forwarded_request_params(kwargs)
         content, tool_calls, p_tok, c_tok, model_name = _extract_primary_fields(response)
 
         self._wrapper._record_and_mirror(
@@ -79,6 +80,7 @@ class _ShadowCompletions:
             primary_e2e_ms=e2e_ms,
             prompt_tokens=p_tok,
             completion_tokens=c_tok,
+            extra_params=extra_params,
         )
         return response
 
@@ -144,6 +146,7 @@ class ShadowClient:
         primary_e2e_ms: float,
         prompt_tokens: int,
         completion_tokens: int,
+        extra_params: Optional[Dict[str, Any]] = None,
     ) -> None:
         cfg = self._config
         p_url = normalize_v1_url(cfg.primary.base_url)
@@ -162,6 +165,7 @@ class ShadowClient:
             primary_prompt_tokens=prompt_tokens,
             primary_completion_tokens=completion_tokens,
             primary_cost_usd=p_cost,
+            extra_params=extra_params,
         )
 
         if random.random() > cfg.sample_rate:
@@ -179,6 +183,7 @@ class ShadowClient:
                     primary_e2e_ms=primary_e2e_ms,
                     tools=tools,
                     temperature=temperature,
+                    extra_params=extra_params,
                 )
             )
 

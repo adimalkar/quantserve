@@ -199,12 +199,18 @@ async def test_shadow_proxy_streaming_and_non_streaming_and_web_api(tmp_path: Pa
             det = await (await client.get(f"/api/captures/{cid_1}")).json()
             assert det["candidates"][0]["failure_type"] == "missing_json_key"
 
-            # 5. Replay with cache enabled hits SQLite cache ($0 upstream calls!)
+            # 5. Full replay with cache enabled hits SQLite cache ($0 upstream calls!),
+            # while only_diverged=True bypasses stale cache by default unless use_cache=True is passed.
             calls_before_replay = c_cnt["calls"]
-            rep_resp = await (await client.post("/api/replay", json={"only_diverged": True})).json()
+            rep_resp = await (await client.post("/api/replay", json={"only_diverged": False})).json()
             assert rep_resp["replayed"] == 2
             assert rep_resp["cache_hits"] == 2
-            assert c_cnt["calls"] == calls_before_replay  # ZERO extra upstream calls!
+            assert c_cnt["calls"] == calls_before_replay
+
+            rep_div = await (await client.post("/api/replay", json={"only_diverged": True})).json()
+            assert rep_div["replayed"] == 2
+            assert rep_div["cache_hits"] == 0
+            assert c_cnt["calls"] == calls_before_replay + 2  # ZERO extra upstream calls!
 
             # 6. Playground endpoint runs live Primary + Candidate
             pg = await (await client.post("/api/playground", json={"prompt": "Test playground prompt"})).json()
@@ -476,6 +482,147 @@ async def test_streamed_capture_survives_client_disconnect_after_done(
         assert not error_records, f"Unexpected error logs: {[r.getMessage() for r in error_records]}"
         assert store.list_captures(limit=5)["total"] == 2
         assert c_cnt["calls"] == 2
+    finally:
+        p_srv.shutdown()
+        p_srv.server_close()
+        c_srv.shutdown()
+        c_srv.server_close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_shadow_and_replay_forward_all_generation_params_and_cache_key(tmp_path: Path):
+    """Regression for #70: response_format, stop, seed, top_p, etc. reach candidate in shadow & replay."""
+    from quantserve.shadow.replay import replay_captures
+    from quantserve.shadow.store import make_cache_key
+
+    received_candidate_bodies: list[Dict[str, Any]] = []
+
+    class CandidateHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            received_candidate_bodies.append(body)
+            # Only return raw JSON when response_format is present (mirrors real Qwen4 behavior from #70)
+            if body.get("response_format") == {"type": "json_object"}:
+                content = json.dumps({"invoice_id": "INV-42", "discount": 5.0, "total": 95.0})
+            else:
+                content = '```json\n{"invoice_id": "INV-42", "discount": 5.0, "total": 95.0}\n```'
+            raw = json.dumps(
+                {
+                    "id": "cmpl-c",
+                    "model": body.get("model", "qwen4"),
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 20, "completion_tokens": 12},
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    p_srv, p_url, _ = _start_upstream_llm("primary")
+    c_srv = ThreadingHTTPServer(("127.0.0.1", 0), CandidateHandler)
+    c_url = f"http://127.0.0.1:{c_srv.server_address[1]}/v1"
+    threading.Thread(target=c_srv.serve_forever, daemon=True).start()
+
+    store = CaptureStore(tmp_path / "params.db")
+    try:
+        # 1. Verify cache key incorporates stop, seed, top_p, response_format
+        msgs = [{"role": "user", "content": "Extract JSON"}]
+        k1 = make_cache_key(c_url, "qwen4", msgs, extra_params={"response_format": {"type": "json_object"}, "seed": 7, "top_p": 0.9, "stop": ["END"]})
+        k2 = make_cache_key(c_url, "qwen4", msgs, extra_params={"response_format": {"type": "json_object"}, "seed": 8, "top_p": 0.9, "stop": ["END"]})
+        k3 = make_cache_key(c_url, "qwen4", msgs, extra_params={"response_format": {"type": "json_object"}, "seed": 7, "top_p": 0.5, "stop": ["END"]})
+        k4 = make_cache_key(c_url, "qwen4", msgs, extra_params={"response_format": {"type": "json_object"}, "seed": 7, "top_p": 0.9, "stop": ["STOP"]})
+        assert len({k1, k2, k3, k4}) == 4
+
+        cfg = ShadowConfig(
+            primary=EndpointTarget(label="Primary", base_url=p_url, model="deepseek-flash"),
+            candidates=[EndpointTarget(label="Local Q4", base_url=c_url, model="qwen4")],
+            db_path=str(tmp_path / "params.db"),
+            use_cache=True,
+        )
+        app = create_shadow_app(config=cfg, store=store)
+
+        async with TestClient(TestServer(app)) as client:
+            resp = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "quantserve",
+                    "messages": msgs,
+                    "response_format": {"type": "json_object"},
+                    "stop": ["END"],
+                    "seed": 42,
+                    "top_p": 0.85,
+                    "frequency_penalty": 0.1,
+                    "presence_penalty": 0.2,
+                    "parallel_tool_calls": False,
+                    "reasoning_effort": "low",
+                    "n": 1,
+                    "user": "user-123",
+                    "stream": False,
+                },
+            )
+            assert resp.status == 200
+            state = app[STATE_KEY]
+            if state.bg_tasks:
+                await asyncio.gather(*list(state.bg_tasks), return_exceptions=True)
+
+        assert len(received_candidate_bodies) == 1
+        sent = received_candidate_bodies[0]
+        assert sent["response_format"] == {"type": "json_object"}
+        assert sent["stop"] == ["END"]
+        assert sent["seed"] == 42
+        assert sent["top_p"] == 0.85
+        assert sent["frequency_penalty"] == 0.1
+        assert sent["presence_penalty"] == 0.2
+        assert sent["parallel_tool_calls"] is False
+        assert sent["reasoning_effort"] == "low"
+        # Transport-only params must NOT be forwarded
+        assert "user" not in sent
+        assert "n" not in sent
+        assert sent["stream"] is False
+
+        # Candidate returned raw JSON (not fenced!) so diff must match with 0 broken_json
+        summary = store.get_summary("Local Q4")
+        assert summary["matched"] == 1
+        assert summary["structural_issues"]["json_failures"] == 0
+
+        # 2. Replay with --no-cache must also forward all stored extra_params from SQLite
+        progress_events: list[tuple[int, int, str]] = []
+        rep = await replay_captures(
+            store=store,
+            config=cfg,
+            candidate=cfg.candidates[0],
+            use_cache=False,
+            on_progress=lambda done, total, cid, _out: progress_events.append((done, total, cid)),
+        )
+        assert rep["replayed"] == 1
+        assert rep["cache_hits"] == 0
+        assert len(progress_events) == 1
+        assert len(received_candidate_bodies) == 2
+        replayed_sent = received_candidate_bodies[1]
+        assert replayed_sent["response_format"] == {"type": "json_object"}
+        assert replayed_sent["stop"] == ["END"]
+        assert replayed_sent["seed"] == 42
+        assert replayed_sent["top_p"] == 0.85
+
+        # 3. only_diverged=True bypasses stale cache by default
+        cid = store.list_captures(limit=5)["items"][0]["id"]
+        store.set_human_verdict(cid, "Local Q4", "regression")
+        rep_div = await replay_captures(
+            store=store,
+            config=cfg,
+            candidate=cfg.candidates[0],
+            only_diverged=True,
+        )
+        assert rep_div["replayed"] == 1
+        assert rep_div["cache_hits"] == 0
+        assert len(received_candidate_bodies) == 3
     finally:
         p_srv.shutdown()
         p_srv.server_close()

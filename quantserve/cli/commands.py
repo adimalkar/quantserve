@@ -296,6 +296,8 @@ def cmd_replay(args: Any) -> int:
                     primary_model=row["primary_model"],
                     messages=redact_payload(row["messages"]) if cfg.redact_pii else row["messages"],
                     tools=row.get("tools"),
+                    temperature=row.get("temperature"),
+                    extra_params=row.get("extra_params"),
                     primary_content=redact_payload(row["expected_content"]) if cfg.redact_pii else row["expected_content"],
                     primary_tool_calls=(
                         redact_payload(row.get("expected_tool_calls"))
@@ -318,14 +320,31 @@ def cmd_replay(args: Any) -> int:
         else:
             raise ValueError("No candidate configured. Pass --candidate-url & --candidate-model or run `quantserve init`.")
 
+        only_diverged = bool(getattr(args, "only_diverged", False))
+        no_cache = bool(getattr(args, "no_cache", False))
+        use_cache_override: Optional[bool] = False if no_cache else None
+        is_machine_out = bool(getattr(args, "agent", False) or getattr(args, "json", False))
+
+        from quantserve.shadow.config import is_local_url
+
+        req_conc = getattr(args, "concurrency", None)
+        concurrency = int(req_conc) if req_conc is not None else (1 if is_local_url(cand.base_url) else 4)
+
+        def _print_progress(done: int, total: int, cid: str, outcome: Dict[str, Any]) -> None:
+            tag = "cached" if outcome.get("from_cache") else f"{round(float(outcome.get('e2e_ms') or 0))}ms"
+            st = outcome.get("failure_type") or outcome.get("status") or "done"
+            console.print(f"[dim][{done}/{total}][/dim] {cid} → {st} ({tag})")
+
         result = asyncio.run(
             replay_captures(
                 store=store,
                 config=cfg,
                 candidate=cand,
-                only_diverged=bool(getattr(args, "only_diverged", False)),
+                only_diverged=only_diverged,
                 limit=getattr(args, "limit", None),
-                concurrency=getattr(args, "concurrency", 4),
+                concurrency=concurrency,
+                use_cache=use_cache_override,
+                on_progress=None if is_machine_out else _print_progress,
             )
         )
     finally:
@@ -344,9 +363,11 @@ def cmd_replay(args: Any) -> int:
         return 0
 
     s = result["summary"]
+    cache_hits = int(result.get("cache_hits", 0))
+    cache_note = f"{cache_hits} result(s) reused from cache — pass --no-cache to re-run fresh" if cache_hits > 0 else "0 cached"
     console.print(
         f"[bold green]Replayed {result['replayed']} request(s)[/bold green] "
-        f"(cache hits: {result.get('cache_hits', 0)}) → "
+        f"({cache_note}) → "
         f"[bold]{s['verdict']}[/bold] ({s['parity_pct']}% parity, est. savings ${s['est_monthly_savings_usd']:,.2f}/mo)"
     )
     return 0

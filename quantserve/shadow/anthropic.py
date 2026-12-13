@@ -136,6 +136,7 @@ def openai_request_to_anthropic(
     tools: Optional[List[Dict[str, Any]]] = None,
     temperature: Optional[float] = None,
     max_tokens: Optional[int] = None,
+    extra_params: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Translate canonical OpenAI messages + tools into an Anthropic /v1/messages payload."""
     system_parts: List[str] = []
@@ -188,15 +189,26 @@ def openai_request_to_anthropic(
 
         anth_msgs.append({"role": "assistant" if role == "assistant" else "user", "content": str(content)})
 
+    extras = extra_params if isinstance(extra_params, dict) else {}
+    effective_max_tokens = max_tokens or extras.get("max_tokens") or extras.get("max_completion_tokens") or 1024
     payload: Dict[str, Any] = {
         "model": model,
-        "max_tokens": int(max_tokens or 1024),
+        "max_tokens": int(effective_max_tokens),
         "messages": anth_msgs or [{"role": "user", "content": ""}],
     }
     if system_parts:
         payload["system"] = "\n\n".join(system_parts)
     if temperature is not None:
         payload["temperature"] = temperature
+    if extras.get("top_p") is not None:
+        payload["top_p"] = extras["top_p"]
+    if extras.get("top_k") is not None:
+        payload["top_k"] = extras["top_k"]
+    stop_val = extras.get("stop_sequences") or extras.get("stop")
+    if isinstance(stop_val, str) and stop_val:
+        payload["stop_sequences"] = [stop_val]
+    elif isinstance(stop_val, list) and stop_val:
+        payload["stop_sequences"] = [str(s) for s in stop_val]
     if tools:
         anth_tools: List[Dict[str, Any]] = []
         for t in tools:

@@ -21,6 +21,40 @@ def _utc_today() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
 
+_NON_FORWARDED_REQUEST_PARAMS = frozenset(
+    {
+        "model",
+        "messages",
+        "tools",
+        "temperature",
+        "stream",
+        "stream_options",
+        "n",
+        "user",
+        "system",
+        "extra_headers",
+        "extra_query",
+        "timeout",
+    }
+)
+
+
+def extract_forwarded_request_params(body: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Extract generation/shaping params (response_format, tool_choice, stop, top_p, seed, etc.).
+
+    Passes through all OpenAI chat-completion params except transport-only or separately handled
+    fields so shadow/replay candidates receive the exact same shaping constraints as primary.
+    """
+    if not isinstance(body, dict):
+        return {}
+    out: Dict[str, Any] = {}
+    for k, v in body.items():
+        if k in _NON_FORWARDED_REQUEST_PARAMS or v is None:
+            continue
+        out[str(k)] = v
+    return out
+
+
 def make_cache_key(
     base_url: str,
     model: str,
@@ -30,21 +64,30 @@ def make_cache_key(
     max_tokens: Optional[int] = None,
     response_format: Optional[Any] = None,
     tool_choice: Optional[Any] = None,
+    extra_params: Optional[Dict[str, Any]] = None,
 ) -> str:
     """Content-addressed SHA256 key for Promptfoo-style zero-cost replay caching."""
     payload: Dict[str, Any] = {
+        "v": 2,
         "u": base_url.strip().rstrip("/"),
         "m": model.strip(),
         "msg": messages,
         "t": tools or [],
         "temp": temperature,
     }
+    merged_extra: Dict[str, Any] = {}
+    if isinstance(extra_params, dict):
+        for k, v in extra_params.items():
+            if k not in _NON_FORWARDED_REQUEST_PARAMS and v is not None:
+                merged_extra[str(k)] = v
     if max_tokens is not None:
-        payload["max_tokens"] = max_tokens
+        merged_extra["max_tokens"] = max_tokens
     if response_format is not None:
-        payload["response_format"] = response_format
+        merged_extra["response_format"] = response_format
     if tool_choice is not None:
-        payload["tool_choice"] = tool_choice
+        merged_extra["tool_choice"] = tool_choice
+    for k, v in merged_extra.items():
+        payload[k] = v
     blob = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
@@ -101,7 +144,8 @@ class CaptureStore:
                     primary_completion_tokens INTEGER NOT NULL DEFAULT 0,
                     primary_cost_usd REAL NOT NULL DEFAULT 0.0,
                     primary_status INTEGER NOT NULL DEFAULT 200,
-                    streamed INTEGER NOT NULL DEFAULT 0
+                    streamed INTEGER NOT NULL DEFAULT 0,
+                    extra_params_json TEXT
                 );
 
                 CREATE TABLE IF NOT EXISTS shadow_results (
@@ -157,6 +201,10 @@ class CaptureStore:
                 CREATE INDEX IF NOT EXISTS idx_savings_day ON savings_ledger(day, event_type);
                 """
             )
+            # Safe schema migration for existing SQLite databases created before extra_params_json
+            cap_cols = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(captures)").fetchall()}
+            if "extra_params_json" not in cap_cols:
+                self._conn.execute("ALTER TABLE captures ADD COLUMN extra_params_json TEXT")
             self._conn.commit()
 
     # --- Content-Addressed Cache ---
@@ -300,9 +348,11 @@ class CaptureStore:
         streamed: bool = False,
         session_tag: str = "live",
         capture_id: Optional[str] = None,
+        extra_params: Optional[Dict[str, Any]] = None,
     ) -> str:
         cid = capture_id or f"req_{uuid.uuid4().hex[:8]}"
-        req_hash = make_cache_key("req", "", messages, tools, temperature)[:16]
+        clean_extra = extract_forwarded_request_params(extra_params) if extra_params else {}
+        req_hash = make_cache_key("req", "", messages, tools, temperature, extra_params=clean_extra)[:16]
         with self._lock:
             self._conn.execute(
                 """
@@ -311,8 +361,8 @@ class CaptureStore:
                     request_hash, messages_json, tools_json, temperature,
                     primary_content, primary_tool_calls_json, primary_ttft_ms, primary_e2e_ms,
                     primary_prompt_tokens, primary_completion_tokens, primary_cost_usd,
-                    primary_status, streamed
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    primary_status, streamed, extra_params_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     cid,
@@ -334,6 +384,7 @@ class CaptureStore:
                     primary_cost_usd,
                     primary_status,
                     1 if streamed else 0,
+                    json.dumps(clean_extra) if clean_extra else None,
                 ),
             )
             self._conn.commit()
@@ -661,6 +712,7 @@ class CaptureStore:
                 "messages": json.loads(cap["messages_json"]),
                 "tools": json.loads(cap["tools_json"]) if cap["tools_json"] else [],
                 "temperature": cap["temperature"],
+                "extra_params": json.loads(cap["extra_params_json"]) if cap["extra_params_json"] else {},
             },
             "candidates": [
                 {
@@ -851,6 +903,7 @@ class CaptureStore:
                 "messages": json.loads(r["messages_json"]),
                 "tools": json.loads(r["tools_json"]) if r["tools_json"] else None,
                 "temperature": r["temperature"],
+                "extra_params": json.loads(r["extra_params_json"]) if r["extra_params_json"] else {},
                 "primary_content": r["primary_content"],
                 "primary_tool_calls": json.loads(r["primary_tool_calls_json"]) if r["primary_tool_calls_json"] else [],
                 "primary_e2e_ms": r["primary_e2e_ms"],
@@ -863,15 +916,14 @@ class CaptureStore:
         rows = self.iter_captures_for_replay(only_diverged=only_diverged)
         lines: List[str] = []
         for r in rows:
-            lines.append(
-                json.dumps(
-                    {
-                        "id": r["id"],
-                        "messages": r["messages"],
-                        "tools": r["tools"],
-                        "expected_content": r["primary_content"],
-                        "expected_tool_calls": r["primary_tool_calls"],
-                    }
-                )
-            )
+            rec: Dict[str, Any] = {
+                "id": r["id"],
+                "messages": r["messages"],
+                "tools": r["tools"],
+                "expected_content": r["primary_content"],
+                "expected_tool_calls": r["primary_tool_calls"],
+            }
+            if r.get("extra_params"):
+                rec["extra_params"] = r["extra_params"]
+            lines.append(json.dumps(rec))
         return "\n".join(lines) + ("\n" if lines else "")

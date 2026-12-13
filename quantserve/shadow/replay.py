@@ -6,7 +6,7 @@ import csv
 import io
 import json
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import httpx
 
@@ -27,7 +27,7 @@ from quantserve.shadow.config import (
     redact_payload,
 )
 from quantserve.shadow.diff_engine import compare_outputs
-from quantserve.shadow.store import CaptureStore, make_cache_key
+from quantserve.shadow.store import CaptureStore, extract_forwarded_request_params, make_cache_key
 
 
 async def call_candidate_once(
@@ -45,19 +45,26 @@ async def call_candidate_once(
     cache_ttl_s: Optional[int] = None,
     response_format: Optional[Any] = None,
     tool_choice: Optional[Any] = None,
+    extra_params: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Invoke a candidate OpenAI-compatible or Anthropic endpoint with SQLite caching and spend guard."""
     use_anthropic = is_anthropic_endpoint(target.base_url, target.protocol)
     target_url = anthropic_messages_url(target.base_url) if use_anthropic else normalize_v1_url(target.base_url)
+    forwarded_params = extract_forwarded_request_params(extra_params)
+    if max_tokens is not None:
+        forwarded_params["max_tokens"] = max_tokens
+    if response_format is not None:
+        forwarded_params["response_format"] = response_format
+    if tool_choice is not None:
+        forwarded_params["tool_choice"] = tool_choice
+
     cache_key = make_cache_key(
         target_url,
         target.model,
         messages,
         tools,
         temperature,
-        max_tokens=max_tokens,
-        response_format=response_format,
-        tool_choice=tool_choice,
+        extra_params=forwarded_params,
     )
 
     if use_cache:
@@ -94,13 +101,15 @@ async def call_candidate_once(
             model=target.model,
             tools=tools,
             temperature=temperature,
-            max_tokens=max_tokens,
+            max_tokens=forwarded_params.get("max_tokens"),
+            extra_params=forwarded_params,
         )
     else:
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         post_url = f"{target_url}/chat/completions"
         payload = {
+            **forwarded_params,
             "model": target.model,
             "messages": messages,
             "stream": False,
@@ -109,12 +118,6 @@ async def call_candidate_once(
             payload["tools"] = tools
         if temperature is not None:
             payload["temperature"] = temperature
-        if max_tokens is not None:
-            payload["max_tokens"] = max_tokens
-        if response_format is not None:
-            payload["response_format"] = response_format
-        if tool_choice is not None:
-            payload["tool_choice"] = tool_choice
 
     t0 = time.perf_counter()
     try:
@@ -215,11 +218,14 @@ async def mirror_capture_to_candidates(
     tools: Optional[List[Dict[str, Any]]] = None,
     temperature: Optional[float] = None,
     candidates: Optional[List[EndpointTarget]] = None,
+    extra_params: Optional[Dict[str, Any]] = None,
+    use_cache: Optional[bool] = None,
 ) -> List[Dict[str, Any]]:
     """Run candidate(s) against a captured primary request and persist deterministic diffs."""
     targets = candidates if candidates is not None else config.candidates
     if not targets:
         return []
+    effective_use_cache = config.use_cache if use_cache is None else use_cache
 
     async def _run_one(cand: EndpointTarget) -> Dict[str, Any]:
         res = await call_candidate_once(
@@ -228,9 +234,10 @@ async def mirror_capture_to_candidates(
             store=store,
             tools=tools,
             temperature=temperature,
-            use_cache=config.use_cache,
+            use_cache=effective_use_cache,
             max_daily_spend_usd=config.max_daily_spend_usd,
             redact_pii=config.redact_pii,
+            extra_params=extra_params,
         )
         content_to_store = redact_payload(res["content"]) if config.redact_pii else res["content"]
         tc_to_store = redact_payload(res["tool_calls"]) if config.redact_pii else res["tool_calls"]
@@ -265,7 +272,13 @@ async def mirror_capture_to_candidates(
             similarity_score=diff.similarity_score,
             diff_details=diff.to_dict(),
         )
-        return {"candidate": cand.label, "status": diff.status, "failure_type": diff.failure_type, "from_cache": res["from_cache"]}
+        return {
+            "candidate": cand.label,
+            "status": diff.status,
+            "failure_type": diff.failure_type,
+            "from_cache": res["from_cache"],
+            "e2e_ms": res["e2e_ms"],
+        }
 
     return list(await asyncio.gather(*(_run_one(c) for c in targets)))
 
@@ -278,6 +291,8 @@ async def replay_captures(
     source_candidate_label: Optional[str] = None,
     limit: Optional[int] = None,
     concurrency: int = 4,
+    use_cache: Optional[bool] = None,
+    on_progress: Optional[Callable[[int, int, str, Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
     """Replay captured production requests against a candidate model (primary is NEVER re-billed)."""
     rows = store.iter_captures_for_replay(
@@ -286,11 +301,17 @@ async def replay_captures(
         limit=limit,
     )
     if not rows:
-        return {"replayed": 0, "candidate": candidate.label, "summary": store.get_summary(candidate.label, config.monthly_request_volume)}
+        return {"replayed": 0, "cache_hits": 0, "candidate": candidate.label, "summary": store.get_summary(candidate.label, config.monthly_request_volume)}
 
+    # When replaying diverged cases (typically after a prompt/server/param fix), bypass stale cache
+    # by default unless the caller explicitly asked to reuse cache.
+    effective_use_cache = (False if only_diverged else config.use_cache) if use_cache is None else use_cache
     sem = asyncio.Semaphore(max(1, concurrency))
+    total = len(rows)
+    completed = 0
 
     async def _replay_row(row: Dict[str, Any]) -> Dict[str, Any]:
+        nonlocal completed
         async with sem:
             res = await mirror_capture_to_candidates(
                 store=store,
@@ -303,8 +324,17 @@ async def replay_captures(
                 tools=row["tools"],
                 temperature=row["temperature"],
                 candidates=[candidate],
+                extra_params=row.get("extra_params"),
+                use_cache=effective_use_cache,
             )
-            return res[0]
+            outcome = res[0]
+            completed += 1
+            if on_progress is not None:
+                try:
+                    on_progress(completed, total, str(row["id"]), outcome)
+                except Exception:
+                    pass
+            return outcome
 
     outcomes = list(await asyncio.gather(*(_replay_row(r) for r in rows)))
     cache_hits = sum(1 for o in outcomes if o.get("from_cache"))
@@ -364,11 +394,31 @@ def parse_uploaded_logs(raw_text: str, filename: str = "upload.jsonl") -> List[D
             or obj.get("output")
             or ""
         )
+        # Preserve forwarded generation params from uploaded JSONL (either nested extra_params or top-level)
+        upload_extras = extract_forwarded_request_params(obj.get("extra_params") if isinstance(obj.get("extra_params"), dict) else None)
+        for pkey in (
+            "response_format",
+            "tool_choice",
+            "stop",
+            "top_p",
+            "seed",
+            "parallel_tool_calls",
+            "frequency_penalty",
+            "presence_penalty",
+            "reasoning_effort",
+            "logit_bias",
+            "max_tokens",
+            "max_completion_tokens",
+        ):
+            if pkey in obj and obj[pkey] is not None and pkey not in upload_extras:
+                upload_extras[pkey] = obj[pkey]
         rows.append(
             {
                 "id": obj.get("id"),
                 "messages": msgs,
                 "tools": obj.get("tools"),
+                "temperature": obj.get("temperature"),
+                "extra_params": upload_extras or None,
                 "expected_content": str(expected),
                 "expected_tool_calls": obj.get("expected_tool_calls") or obj.get("tool_calls") or [],
                 "primary_model": str(obj.get("model") or obj.get("primary_model") or "uploaded-baseline"),

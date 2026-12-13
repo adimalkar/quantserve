@@ -641,6 +641,28 @@ html, body {
   cursor: pointer;
   font-size: 12px;
 }
+.model-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 2px;
+}
+.model-chip {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 6px;
+  padding: 3px 8px;
+  font-family: var(--mono);
+  font-size: 11px;
+  cursor: pointer;
+}
+.model-chip:hover { border-color: var(--accent); }
+.model-chip.active {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: var(--accent);
+  color: #e0f2fe;
+}
 
 .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 fieldset {

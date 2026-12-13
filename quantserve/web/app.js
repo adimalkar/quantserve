@@ -591,32 +591,85 @@
     }
   }
 
+  function shortPresetName(name, models = []) {
+    if (!name) return "";
+    if (/llama-swap/i.test(name) && models.length > 1) return "llama-swap";
+    return name.replace(/\s*\(Local\)\s*$/i, "").replace(/\s*\/\s*llama-swap/i, "").trim();
+  }
+
+  function renderModelChips(side, models, activeModel, providerHint = "") {
+    const pref = side === "primary" ? "cfg-p" : "cfg-c";
+    const box = $(`${pref}-model-chips`);
+    const dl = $(`${pref}-models`);
+    const list = (models || []).filter(Boolean);
+    if (dl) {
+      dl.innerHTML = list.map((m) => `<option value="${esc(m)}"></option>`).join("");
+    }
+    if (!box) return;
+    if (!list.length) {
+      box.innerHTML = "";
+      box.classList.add("hidden");
+      return;
+    }
+    const visible = list.slice(0, 12);
+    const extra = list.length > visible.length ? `<span class="mono-muted">+${list.length - visible.length} more</span>` : "";
+    box.innerHTML = visible.map((m) =>
+      `<button type="button" class="model-chip${m === activeModel ? " active" : ""}" data-pick-model="${esc(m)}">${esc(m)}</button>`
+    ).join("") + extra;
+    box.classList.remove("hidden");
+    box.querySelectorAll("[data-pick-model]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const chosen = btn.dataset.pickModel;
+        $(`${pref}-model`).value = chosen;
+        $(`${pref}-model`).dispatchEvent(new Event("input", { bubbles: true }));
+        box.querySelectorAll(".model-chip").forEach((b) => b.classList.toggle("active", b.dataset.pickModel === chosen));
+        if (providerHint) {
+          const curLbl = $(`${pref}-label`).value.trim();
+          if (!curLbl || curLbl.includes("(")) {
+            $(`${pref}-label`).value = `${shortPresetName(providerHint, list)} (${chosen})`;
+          }
+        }
+        showToast(`Selected model ${chosen}`);
+      });
+    });
+  }
+
   function applyPreset(side, idxRaw) {
     if (idxRaw === "") return;
     const preset = state.presets[Number(idxRaw)];
     if (!preset) return;
     const pref = side === "primary" ? "cfg-p" : "cfg-c";
+    const prevUrl = $(`${pref}-url`).value.trim().replace(/\/+$/, "");
+    const prevModel = $(`${pref}-model`).value.trim();
+    const nextUrl = (preset.base_url || "").trim().replace(/\/+$/, "");
+    const isLocal = !preset.api_key_env && /^https?:\/\/(127\.0\.0\.1|localhost)/i.test(nextUrl);
+
     $(`${pref}-url`).value = preset.base_url || "";
     $(`${pref}-env`).value = preset.api_key_env || "";
-    if (preset.default_model) {
-      $(`${pref}-model`).value = preset.default_model;
-      $(`${pref}-label`).value = `${preset.name} (${preset.default_model})`;
-    } else {
-      $(`${pref}-label`).value = preset.name;
-    }
-    const isLocal = !preset.api_key_env && /^https?:\/\/(127\.0\.0\.1|localhost)/i.test(preset.base_url || "");
+    const keepPrevLocal = isLocal && prevModel && prevModel !== "local-model" && prevUrl === nextUrl;
+    const initialModel = keepPrevLocal ? prevModel : (preset.default_model && preset.default_model !== "local-model" ? preset.default_model : (prevModel || ""));
+    $(`${pref}-model`).value = initialModel;
+    const baseName = shortPresetName(preset.name);
+    $(`${pref}-label`).value = initialModel ? `${baseName} (${initialModel})` : baseName;
     if (isLocal) {
       $(`${pref}-in-price`).value = "0";
       $(`${pref}-out-price`).value = "0";
     } else {
-      const rates = lookupCatalogPrice(preset.default_model || "");
+      const rates = lookupCatalogPrice(initialModel || "");
       $(`${pref}-in-price`).value = rates ? rates[0] : "";
       $(`${pref}-out-price`).value = rates ? rates[1] : "";
     }
-    showToast(`Applied ${preset.name} preset`);
+    showToast(`Applied ${preset.name} preset — checking /v1/models…`);
+    // Immediately query /v1/models so local servers (e.g. llama-swap) and configured cloud providers
+    // populate the model dropdown & chips right away without overwriting real detected models.
+    testEndpointConnection(side, {
+      autoPickModel: isLocal || !initialModel,
+      preferredModel: keepPrevLocal ? prevModel : initialModel,
+      presetName: preset.name,
+    });
   }
 
-  async function testEndpointConnection(side) {
+  async function testEndpointConnection(side, opts = {}) {
     const pref = side === "primary" ? "cfg-p" : "cfg-c";
     const statusEl = $(side === "primary" ? "test-primary-status" : "test-candidate-status");
     statusEl.textContent = "Testing…";
@@ -630,19 +683,33 @@
           api_key_env: $(`${pref}-env`).value.trim(),
         }),
       });
-      const dl = $(`${pref}-models`);
-      if (dl && res.models && res.models.length) {
-        dl.innerHTML = res.models.map((m) => `<option value="${esc(m)}"></option>`).join("");
+      const models = res.models || [];
+      let activeModel = $(`${pref}-model`).value.trim();
+      let modelFound = res.model_found;
+
+      if (res.ok && opts.autoPickModel && models.length) {
+        const prefM = opts.preferredModel || activeModel;
+        const chosen = (prefM && models.includes(prefM)) ? prefM : models[0];
+        activeModel = chosen;
+        modelFound = true;
+        $(`${pref}-model`).value = chosen;
+        const pName = shortPresetName(opts.presetName || $(`${pref}-label`).value.replace(/\s*\([^)]*\)\s*$/, ""), models);
+        if (pName) $(`${pref}-label`).value = `${pName} (${chosen})`;
       }
+
+      renderModelChips(side, models, activeModel, opts.presetName || "");
+
       if (res.catalog_prices && !$(`${pref}-in-price`).value && !$(`${pref}-out-price`).value) {
         $(`${pref}-in-price`).value = res.catalog_prices[0];
         $(`${pref}-out-price`).value = res.catalog_prices[1];
       }
       if (res.ok) {
-        const mNote = res.model_found === false ? " · ⚠ model not in /v1/models" : (res.models.length ? ` · ${res.models.length} model(s)` : "");
+        const mNote = modelFound === false
+          ? (models.length ? ` · ⚠ '${activeModel || "model"}' not in /v1/models — click one below` : " · ⚠ model not in /v1/models")
+          : (models.length ? ` · ${models.length} model(s): ${models.slice(0, 4).join(", ")}${models.length > 4 ? "…" : ""}` : "");
         const kNote = res.env_var ? ` · ${res.env_var} set` : (res.is_local ? " · local ($0)" : "");
         statusEl.textContent = `✓ Connected${mNote}${kNote}`;
-        statusEl.className = "conn-status " + (res.model_found === false ? "accent-amber" : "accent-green");
+        statusEl.className = "conn-status " + (modelFound === false ? "accent-amber" : "accent-green");
       } else {
         statusEl.textContent = `✗ ${res.error || "Check URL / API key"}`;
         statusEl.className = "conn-status accent-red";
@@ -657,6 +724,8 @@
     $("modal-config").classList.remove("hidden");
     if ($("test-primary-status")) $("test-primary-status").textContent = "";
     if ($("test-candidate-status")) $("test-candidate-status").textContent = "";
+    renderModelChips("primary", [], "");
+    renderModelChips("candidate", [], "");
     try {
       const { config, presets, pricing_catalog } = await api("/api/config");
       state.pricingCatalog = pricing_catalog || {};

@@ -40,10 +40,12 @@ from quantserve.reporting.html_report import render_html_report
 from quantserve.reporting.markdown import render_compare_markdown, render_gate_markdown
 from quantserve.shadow.config import (
     DEFAULT_CONFIG_PATH,
-    PROVIDER_PRESETS,
     EndpointTarget,
     ShadowConfig,
+    check_primary_env_warning,
+    detect_primary_from_env,
     discover_local_servers,
+    infer_provider_env_for_url,
     is_private_or_local_url,
     load_shadow_config,
     redact_payload,
@@ -122,33 +124,20 @@ def cmd_ui(args: Any) -> int:
 
 def cmd_init(args: Any) -> int:
     """Quick setup wizard: auto-detects provider API keys & local LLM servers and writes quantserve.yaml."""
-    from urllib.parse import urlparse
-
     cfg_path = Path(args.config) if getattr(args, "config", None) else DEFAULT_CONFIG_PATH
     existed = cfg_path.is_file()
     cfg = load_shadow_config(cfg_path)
     found = asyncio.run(discover_local_servers())
     warnings: List[str] = []
 
-    # Auto-select Primary provider based on API keys actually present in the environment
+    # Auto-select Primary provider based on provider env vars actually present in the environment
     # when starting fresh and user did not pass explicit --primary-url / --primary-model.
     explicit_primary = bool(getattr(args, "primary_url", None) or getattr(args, "primary_model", None))
     detected_provider: str | None = None
     if not existed and not explicit_primary:
-        cur_env = (cfg.primary.api_key_env or "").strip()
-        if not (cur_env and os.environ.get(cur_env, "").strip()):
-            for preset in PROVIDER_PRESETS:
-                env_name = (preset.get("api_key_env") or "").strip()
-                if env_name and os.environ.get(env_name, "").strip():
-                    cfg.primary = EndpointTarget(
-                        label=f"Primary ({preset['name']})",
-                        base_url=preset["base_url"],
-                        model=preset["default_model"],
-                        api_key_env=env_name,
-                        protocol="anthropic" if preset["name"].startswith("Anthropic") else "openai",
-                    )
-                    detected_provider = f"{preset['name']} ({env_name})"
-                    break
+        detected = detect_primary_from_env()
+        if detected is not None:
+            detected_provider, cfg.primary = detected
 
     if found:
         first = found[0]
@@ -167,13 +156,11 @@ def cmd_init(args: Any) -> int:
         if is_private_or_local_url(args.primary_url):
             cfg.primary.api_key_env = ""
         else:
-            p_host = (urlparse(args.primary_url).hostname or "").lower()
-            for preset in PROVIDER_PRESETS:
-                if (urlparse(preset["base_url"]).hostname or "").lower() == p_host:
-                    cfg.primary.api_key_env = preset["api_key_env"]
-                    if preset["name"].startswith("Anthropic"):
-                        cfg.primary.protocol = "anthropic"
-                    break
+            inferred_env, inferred_proto = infer_provider_env_for_url(args.primary_url)
+            if inferred_env:
+                cfg.primary.api_key_env = inferred_env
+            if inferred_proto in {"openai", "anthropic"}:
+                cfg.primary.protocol = inferred_proto  # type: ignore[assignment]
     if getattr(args, "primary_model", None):
         cfg.primary.model = args.primary_model
         cfg.primary.label = f"Primary ({args.primary_model})"
@@ -192,12 +179,9 @@ def cmd_init(args: Any) -> int:
         base_lbl = found[0]["name"] if found else "Candidate"
         cfg.candidates[0].label = f"{base_lbl} ({args.candidate_model})"
 
-    # Warn if the configured Primary API key env var is unset in this shell
-    p_env = (cfg.primary.api_key_env or "").strip()
-    if p_env and not is_private_or_local_url(cfg.primary.base_url) and not os.environ.get(p_env, "").strip():
-        warnings.append(
-            f"Primary API key env var '{p_env}' is not set in this shell — export {p_env}=... or switch provider in Web Studio Configure."
-        )
+    env_warn = check_primary_env_warning(cfg.primary)
+    if env_warn:
+        warnings.append(env_warn)
 
     saved = save_shadow_config(cfg, cfg_path)
     if getattr(args, "json", False):

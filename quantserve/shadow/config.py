@@ -75,6 +75,66 @@ PROVIDER_PRESETS: List[Dict[str, str]] = [
     {"name": "llama.cpp / llama-swap (Local)", "base_url": "http://127.0.0.1:8081/v1", "api_key_env": "", "default_model": "local-model"},
 ]
 
+# Static cloud provider metadata & constant warning strings (used by `quantserve init`)
+_CLOUD_PROVIDER_ENV_TABLE: Tuple[Tuple[str, str, str, str, str], ...] = (
+    ("OpenAI", "https://api.openai.com/v1", "gpt-4o", "OPENAI_API_KEY", "openai"),
+    ("Anthropic (Claude)", "https://api.anthropic.com", "claude-sonnet-4-5", "ANTHROPIC_API_KEY", "anthropic"),
+    ("OpenRouter", "https://openrouter.ai/api/v1", "anthropic/claude-sonnet-4", "OPENROUTER_API_KEY", "openai"),
+    ("DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat", "DEEPSEEK_API_KEY", "openai"),
+    ("Groq", "https://api.groq.com/openai/v1", "llama-3.3-70b-versatile", "GROQ_API_KEY", "openai"),
+    ("Together AI", "https://api.together.xyz/v1", "meta-llama/Llama-3.3-70B-Instruct-Turbo", "TOGETHER_API_KEY", "openai"),
+    ("Fireworks AI", "https://api.fireworks.ai/inference/v1", "accounts/fireworks/models/deepseek-v3", "FIREWORKS_API_KEY", "openai"),
+)
+
+_MISSING_ENV_WARNINGS: Dict[str, str] = {
+    "OPENAI_API_KEY": "OPENAI_API_KEY is not set in this shell — export it or switch provider in Web Studio Configure.",
+    "ANTHROPIC_API_KEY": "ANTHROPIC_API_KEY is not set in this shell — export it or switch provider in Web Studio Configure.",
+    "OPENROUTER_API_KEY": "OPENROUTER_API_KEY is not set in this shell — export it or switch provider in Web Studio Configure.",
+    "DEEPSEEK_API_KEY": "DEEPSEEK_API_KEY is not set in this shell — export it or switch provider in Web Studio Configure.",
+    "GROQ_API_KEY": "GROQ_API_KEY is not set in this shell — export it or switch provider in Web Studio Configure.",
+    "TOGETHER_API_KEY": "TOGETHER_API_KEY is not set in this shell — export it or switch provider in Web Studio Configure.",
+    "FIREWORKS_API_KEY": "FIREWORKS_API_KEY is not set in this shell — export it or switch provider in Web Studio Configure.",
+}
+
+
+def detect_primary_from_env() -> Optional[Tuple[str, "EndpointTarget"]]:
+    """Return `(provider_name, EndpointTarget)` for the first cloud provider whose env var is set."""
+    for name, base_url, default_model, env_var, proto in _CLOUD_PROVIDER_ENV_TABLE:
+        if os.environ.get(env_var, "").strip():
+            return (
+                name,
+                EndpointTarget(
+                    label=f"Primary ({name})",
+                    base_url=base_url,
+                    model=default_model,
+                    api_key_env=env_var,
+                    protocol=proto,  # type: ignore[arg-type]
+                ),
+            )
+    return None
+
+
+def infer_provider_env_for_url(base_url: str) -> Tuple[Optional[str], Optional[str]]:
+    """Return `(env_var_name, protocol)` matching a known cloud provider hostname, if any."""
+    host = (urlparse(base_url).hostname or "").lower()
+    for _name, p_url, _model, env_var, proto in _CLOUD_PROVIDER_ENV_TABLE:
+        if (urlparse(p_url).hostname or "").lower() == host:
+            return env_var, proto
+    return None, None
+
+
+def check_primary_env_warning(target: "EndpointTarget") -> Optional[str]:
+    """Return a static human warning when a remote primary's credential env var is not set."""
+    env_var = (target.api_key_env or "").strip()
+    if not env_var or is_private_or_local_url(target.base_url):
+        return None
+    if os.environ.get(env_var, "").strip():
+        return None
+    return _MISSING_ENV_WARNINGS.get(
+        env_var,
+        "Configured primary credential environment variable is not set in this shell — export it or switch provider in Web Studio Configure.",
+    )
+
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
 
 _PII_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (

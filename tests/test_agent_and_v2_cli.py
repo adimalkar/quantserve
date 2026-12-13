@@ -213,7 +213,7 @@ def test_init_auto_detects_provider_env_key_and_warns_when_missing(tmp_path: Pat
     assert cli_main(["init", "--config", str(cfg1), "--json"]) == 0
     out1 = json.loads(capsys.readouterr().out)
     assert out1["config"]["primary"]["api_key_env"] == "DEEPSEEK_API_KEY"
-    assert "api.deepseek.com" in out1["config"]["primary"]["base_url"]
+    assert out1["config"]["primary"]["base_url"] == "https://api.deepseek.com/v1"
     assert out1["warnings"] == []
 
     # When NO key is set, warn clearly that the primary API key env var is unset

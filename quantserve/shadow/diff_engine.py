@@ -210,6 +210,8 @@ def compare_outputs(
     latency_slo_ms: Optional[float] = None,
     fail_on_latency: bool = False,
     strict_json_values: bool = False,
+    candidate_finish_reason: Optional[str] = None,
+    candidate_completion_tokens: int = 0,
 ) -> DiffOutcome:
     """Deterministically diff Primary vs Candidate outputs at $0 cost."""
     if candidate_untested_reason:
@@ -244,11 +246,27 @@ def compare_outputs(
 
     # 1. Empty candidate output check
     if (p_text or p_calls) and not (c_text or c_calls):
+        fr = (candidate_finish_reason or "").strip().lower()
+        if fr == "length":
+            reason_msg = (
+                "Candidate returned an empty response (finish_reason=length — max_tokens exhausted, "
+                "likely spent on reasoning/thinking tokens; raise max_tokens or disable thinking)."
+            )
+        elif candidate_completion_tokens > 0:
+            reason_msg = (
+                f"Candidate returned an empty response despite generating {candidate_completion_tokens} completion tokens "
+                "(likely spent on reasoning/thinking tokens or filtered content)."
+            )
+        else:
+            reason_msg = (
+                "Candidate returned an empty response (possibly truncated by max_tokens/reasoning "
+                f"or filtered{f'; finish_reason={fr}' if fr else ''})."
+            )
         return DiffOutcome(
             status="diverged",
             failure_type="empty_output",
             similarity_score=0.0,
-            details=["Candidate returned an empty response."],
+            details=[reason_msg],
         )
 
     # 2. Tool-call markup leakage check (common quantized / broken parser bug)

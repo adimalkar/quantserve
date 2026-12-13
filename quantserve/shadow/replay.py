@@ -242,11 +242,17 @@ async def call_candidate_once(
             }
 
         data = resp.json()
+        finish_reason: Optional[str] = None
         if use_anthropic:
             content, tool_calls, prompt_tok, comp_tok = extract_anthropic_response(data)
+            stop_reason = data.get("stop_reason")
+            finish_reason = "length" if stop_reason == "max_tokens" else (str(stop_reason) if stop_reason else None)
         else:
             choices = data.get("choices") or []
-            msg = choices[0].get("message") if choices and isinstance(choices[0], dict) else {}
+            c0 = choices[0] if choices and isinstance(choices[0], dict) else {}
+            msg = c0.get("message") or {}
+            fr_raw = c0.get("finish_reason")
+            finish_reason = str(fr_raw) if fr_raw else None
             usage = data.get("usage") or {}
             prompt_tok = int(usage.get("prompt_tokens") or 0)
             comp_tok = int(usage.get("completion_tokens") or 0)
@@ -275,6 +281,7 @@ async def call_candidate_once(
             "e2e_ms": e2e_ms,
             "prompt_tokens": prompt_tok,
             "completion_tokens": comp_tok,
+            "finish_reason": finish_reason,
             "cost_usd": cost_usd,
             "error": None,
             "untested_reason": None,
@@ -459,6 +466,8 @@ async def mirror_capture_to_candidates(
             latency_slo_ms=config.latency_slo_ms,
             fail_on_latency=config.fail_on_latency,
             strict_json_values=config.strict_json_values,
+            candidate_finish_reason=res.get("finish_reason"),
+            candidate_completion_tokens=int(res.get("completion_tokens") or 0),
         )
         store.upsert_shadow_result(
             capture_id=capture_id,

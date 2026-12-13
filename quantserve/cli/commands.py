@@ -259,8 +259,19 @@ def cmd_status(args: Any) -> int:
         breakdown += f" ({summary['slow_matches']} slow)"
     breakdown += f" · diverged={summary['diverged']} · errors={summary['errors']}"
     if summary.get("untested", 0) > 0:
-        reasons = ", ".join(f"{k}:{v}" for k, v in (summary.get("untested_reasons") or {}).items())
-        breakdown += f" · untested={summary['untested']} ({reasons or 'candidate busy'})"
+        reason_labels = {
+            "primary_empty": "primary returned empty",
+            "candidate_unavailable": "candidate unreachable",
+            "candidate_timeout": "candidate timeout",
+            "candidate_busy": "candidate busy",
+            "spend_limit": "daily spend cap",
+        }
+        items = [(k, v) for k, v in (summary.get("untested_reasons") or {}).items() if v]
+        if len(items) == 1:
+            reasons = reason_labels.get(items[0][0], items[0][0].replace("_", " "))
+        else:
+            reasons = ", ".join(f"{v} {reason_labels.get(k, k.replace('_', ' '))}" for k, v in items)
+        breakdown += f" · untested={summary['untested']} ({reasons or 'skipped'})"
     breakdown += f" · replay_cache_hits={summary['cache_hits']}"
     table.add_row("Breakdown", breakdown)
     if summary.get("primary_pricing_unknown"):

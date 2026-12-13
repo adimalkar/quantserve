@@ -131,7 +131,21 @@
     );
     const errLabel = s.errors === 1 ? "1 error" : `${s.errors} errors`;
     const slowPart = s.slow_matches > 0 ? ` (${s.slow_matches} slow)` : "";
-    const untestedPart = s.untested > 0 ? ` · ${s.untested} untested (candidate busy/timeout)` : "";
+    const reasonLabels = {
+      primary_empty: "primary returned empty",
+      candidate_unavailable: "candidate unreachable",
+      candidate_timeout: "candidate timeout",
+      candidate_busy: "candidate busy",
+      spend_limit: "daily spend cap",
+    };
+    const rEntries = Object.entries(s.untested_reasons || {}).filter(([, v]) => Number(v) > 0);
+    let untestedReasonTxt = "skipped";
+    if (rEntries.length === 1) {
+      untestedReasonTxt = reasonLabels[rEntries[0][0]] || rEntries[0][0].replace(/_/g, " ");
+    } else if (rEntries.length > 1) {
+      untestedReasonTxt = rEntries.map(([k, v]) => `${v} ${reasonLabels[k] || k.replace(/_/g, " ")}`).join(", ");
+    }
+    const untestedPart = s.untested > 0 ? ` · ${s.untested} untested (${untestedReasonTxt})` : "";
     $("kpi-sub-parity").textContent = `${s.matched}/${s.compared} matched${slowPart} · ${s.diverged} diverged · ${errLabel}${untestedPart}`;
 
     $("volume-label").textContent = fmtVol(state.monthlyVolume);

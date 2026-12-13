@@ -835,7 +835,7 @@ def create_shadow_app(
                 req_model, messages, max_identical=cfg.loop_guard_max_identical, tools=tools
             )
             if blocked:
-                est_tok = estimate_prompt_tokens(messages, tools, system=body.get("system"))
+                est_tok = estimate_prompt_tokens(messages, tools)
                 est_cost = estimate_cost_usd(
                     req_model, primary_base, est_tok, 0, primary.input_price_per_1m, primary.output_price_per_1m
                 )
@@ -871,7 +871,7 @@ def create_shadow_app(
             )
             cached_anth = state.store.get_cached_response(anth_cache_key, max_age_s=cfg.primary_cache_ttl_s)
             if cached_anth is not None:
-                c_in = int(cached_anth.get("prompt_tokens") or estimate_prompt_tokens(messages, tools, system=body.get("system")))
+                c_in = int(cached_anth.get("prompt_tokens") or estimate_prompt_tokens(messages, tools))
                 c_out = int(cached_anth.get("completion_tokens") or 0)
                 c_cost = estimate_cost_usd(
                     req_model, primary_base, c_in, c_out, primary.input_price_per_1m, primary.output_price_per_1m
@@ -893,7 +893,7 @@ def create_shadow_app(
         # 3. Opt-in Auxiliary Utility Offload (Anthropic)
         if cfg.offload_auxiliary and cfg.candidates:
             is_aux, aux_reason = is_auxiliary_utility_turn(
-                messages, tools=tools, max_tokens=max_tokens, system=body.get("system")
+                messages, tools=tools, max_tokens=max_tokens
             )
             if is_aux:
                 aux_resp = await _serve_via_candidate(
@@ -908,7 +908,6 @@ def create_shadow_app(
                     temperature=temperature,
                     max_tokens=max_tokens,
                     is_stream=is_stream,
-                    system=body.get("system"),
                     detail=aux_reason,
                 )
                 if aux_resp is not None:
@@ -1051,7 +1050,6 @@ def create_shadow_app(
                     temperature=temperature,
                     max_tokens=max_tokens,
                     is_stream=False,
-                    system=body.get("system"),
                     detail=f"Anthropic HTTP {upstream_resp.status_code} failover",
                 )
                 if fb_resp is not None:

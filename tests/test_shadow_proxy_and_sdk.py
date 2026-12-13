@@ -305,3 +305,180 @@ async def test_v1_models_fallback_exposes_primary_alias_and_candidates(tmp_path:
             assert "deepseek/deepseek-v3" in ids
     finally:
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_streamed_capture_survives_client_disconnect_after_done(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+):
+    """Regression for #68: closing immediately after data: [DONE] must not drop captures or log tracebacks."""
+    import logging
+    import aiohttp
+
+    def _start_tool_stream_primary() -> Tuple[ThreadingHTTPServer, str]:
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = json.loads(self.rfile.read(length).decode("utf-8"))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                events = [
+                    {
+                        "id": "cmpl-tool",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "delta": {
+                                    "tool_calls": [
+                                        {
+                                            "index": 0,
+                                            "id": "call_1",
+                                            "type": "function",
+                                            "function": {"name": "terminal", "arguments": '{"cmd":"df -h"}'},
+                                        }
+                                    ]
+                                },
+                                "finish_reason": None,
+                            }
+                        ],
+                    },
+                    {
+                        "id": "cmpl-tool",
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                        "usage": {"prompt_tokens": 42, "completion_tokens": 12, "total_tokens": 54},
+                    },
+                ]
+                for ev in events:
+                    self.wfile.write(f"data: {json.dumps(ev)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                # Small pause before closing upstream so a fast-closing client triggers write_eof on closing transport
+                time.sleep(0.05)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv, f"http://127.0.0.1:{port}/v1"
+
+    p_srv, p_url = _start_tool_stream_primary()
+    c_srv, c_url, c_cnt = _start_upstream_llm("candidate_good")
+    store = CaptureStore(tmp_path / "disconnect.db")
+    try:
+        cfg = ShadowConfig(
+            primary=EndpointTarget(label="Primary", base_url=p_url, model="deepseek-chat"),
+            candidates=[EndpointTarget(label="Local Q4", base_url=c_url, model="qwen4-35b")],
+            db_path=str(tmp_path / "disconnect.db"),
+        )
+        app = create_shadow_app(config=cfg, store=store)
+
+        # 1. Deterministic test: force write_eof to raise ClientConnectionResetError (exact #68 failure mode)
+        orig_write_eof = web.StreamResponse.write_eof
+
+        async def _flaky_write_eof(self: web.StreamResponse, data: bytes = b"") -> None:
+            raise aiohttp.ClientConnectionResetError("Cannot write to closing transport")
+
+        monkeypatch.setattr(web.StreamResponse, "write_eof", _flaky_write_eof)
+        caplog.set_level(logging.ERROR)
+
+        async with TestServer(app) as server:
+            # Use raw TCP socket and close right after seeing data: [DONE]
+            reader, writer = await asyncio.open_connection(server.host, server.port)
+            payload = json.dumps(
+                {
+                    "model": "quantserve",
+                    "stream": True,
+                    "messages": [{"role": "user", "content": "Check disk space"}],
+                    "tools": [
+                        {
+                            "type": "function",
+                            "function": {
+                                "name": "terminal",
+                                "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}},
+                            },
+                        }
+                    ],
+                }
+            ).encode("utf-8")
+            req_bytes = (
+                f"POST /v1/chat/completions HTTP/1.1\r\n"
+                f"Host: {server.host}:{server.port}\r\n"
+                f"Content-Type: application/json\r\n"
+                f"Content-Length: {len(payload)}\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("utf-8") + payload
+            writer.write(req_bytes)
+            await writer.drain()
+
+            buf = b""
+            while b"data: [DONE]" not in buf:
+                chunk = await asyncio.wait_for(reader.read(4096), timeout=5.0)
+                if not chunk:
+                    break
+                buf += chunk
+            # Immediately hang up like Hermes does after seeing [DONE]
+            writer.close()
+            await writer.wait_closed()
+
+            # Wait briefly for proxy handler & background shadow mirror to complete
+            for _ in range(40):
+                if store.list_captures(limit=5)["total"] >= 1 and c_cnt["calls"] >= 1:
+                    break
+                await asyncio.sleep(0.05)
+
+            state = app[STATE_KEY]
+            if state.bg_tasks:
+                await asyncio.gather(*list(state.bg_tasks), return_exceptions=True)
+
+        monkeypatch.setattr(web.StreamResponse, "write_eof", orig_write_eof)
+
+        # Verify: zero ERROR logs/tracebacks, capture saved with tool call, shadow result recorded
+        error_records = [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert not error_records, f"Unexpected error logs: {[r.getMessage() for r in error_records]}"
+        listed = store.list_captures(limit=5)
+        assert listed["total"] == 1
+        cap = store.get_capture_detail(listed["items"][0]["id"])
+        assert cap is not None
+        assert cap["primary"]["tool_calls"]
+        assert cap["primary"]["tool_calls"][0]["function"]["name"] == "terminal"
+        assert c_cnt["calls"] == 1
+        summary = store.get_summary("Local Q4")
+        assert summary["compared"] == 1
+
+        # 2. Also verify direct write_eof ClientConnectionResetError path (server logs no traceback and saves capture)
+        monkeypatch.setattr(web.StreamResponse, "write_eof", _flaky_write_eof)
+        async with TestClient(TestServer(app)) as client:
+            resp = await client.post(
+                "/v1/chat/completions",
+                json={"model": "quantserve", "stream": True, "messages": [{"role": "user", "content": "Check again"}]},
+            )
+            assert resp.status == 200
+            try:
+                _ = await resp.text()
+            except aiohttp.ClientPayloadError:
+                pass  # Expected because _flaky_write_eof intentionally omitted the final chunked EOF marker
+            for _ in range(40):
+                if store.list_captures(limit=5)["total"] >= 2 and c_cnt["calls"] >= 2:
+                    break
+                await asyncio.sleep(0.05)
+            state = app[STATE_KEY]
+            if state.bg_tasks:
+                await asyncio.gather(*list(state.bg_tasks), return_exceptions=True)
+        monkeypatch.setattr(web.StreamResponse, "write_eof", orig_write_eof)
+
+        error_records = [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert not error_records, f"Unexpected error logs: {[r.getMessage() for r in error_records]}"
+        assert store.list_captures(limit=5)["total"] == 2
+        assert c_cnt["calls"] == 2
+    finally:
+        p_srv.shutdown()
+        p_srv.server_close()
+        c_srv.shutdown()
+        c_srv.server_close()
+        store.close()

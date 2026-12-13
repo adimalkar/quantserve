@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import logging
 import os
 from pathlib import Path
 import random
@@ -12,6 +13,7 @@ import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
+import aiohttp
 from aiohttp import web
 import httpx
 from pydantic import ValidationError
@@ -58,6 +60,26 @@ from quantserve.shadow.token_saver import (
 )
 
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
+logger = logging.getLogger(__name__)
+_CLIENT_DISCONNECT_ERRORS = (ConnectionResetError, aiohttp.ClientConnectionResetError, RuntimeError)
+
+
+async def _safe_write_chunk(stream_out: web.StreamResponse, chunk: bytes, label: str = "stream") -> bool:
+    """Write a chunk to a StreamResponse; return False if the client already disconnected."""
+    try:
+        await stream_out.write(chunk)
+        return True
+    except _CLIENT_DISCONNECT_ERRORS as exc:
+        logger.debug("Client disconnected during %s write: %s", label, exc)
+        return False
+
+
+async def _safe_write_eof(stream_out: web.StreamResponse, label: str = "stream") -> None:
+    """Finish an SSE StreamResponse without raising if the client already closed the transport."""
+    try:
+        await stream_out.write_eof()
+    except _CLIENT_DISCONNECT_ERRORS as exc:
+        logger.debug("Client closed transport before %s write_eof: %s", label, exc)
 
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _SAFE_API_KEY_ENV_RE = re.compile(r"^[A-Z][A-Z0-9_]*_API_KEY$")
@@ -290,11 +312,12 @@ def create_shadow_app(
             headers={"Content-Type": "text/event-stream", "Cache-Control": "no-cache", "X-QuantServe-Route": route_header},
         )
         await stream_out.prepare(request)
-        try:
-            for chunk in chunks:
-                await stream_out.write(chunk)
-        finally:
-            await stream_out.write_eof()
+        connected = True
+        for chunk in chunks:
+            if connected:
+                connected = await _safe_write_chunk(stream_out, chunk, label="synthetic-sse")
+        if connected:
+            await _safe_write_eof(stream_out, label="synthetic-sse")
         return stream_out
 
     async def _serve_via_candidate(
@@ -524,13 +547,22 @@ def create_shadow_app(
                             },
                         )
                         await stream_out.prepare(request)
+                        client_connected = True
                         try:
                             async for line in c_resp.aiter_lines():
-                                await stream_out.write((line + "\n").encode("utf-8"))
+                                if client_connected:
+                                    client_connected = await _safe_write_chunk(
+                                        stream_out,
+                                        (line + "\n").encode("utf-8"),
+                                        label="canary-openai",
+                                    )
+                                    if not client_connected and line.strip() and line.strip() != "data: [DONE]":
+                                        break
                         finally:
                             await c_ctx.__aexit__(None, None, None)
                             await c_client.aclose()
-                            await stream_out.write_eof()
+                        if client_connected:
+                            await _safe_write_eof(stream_out, label="canary-openai")
                         return stream_out
                     err_bytes = await c_resp.aread()
                     await c_ctx.__aexit__(None, None, None)
@@ -615,85 +647,107 @@ def create_shadow_app(
             first_token_t: Optional[float] = None
             prompt_tok = 0
             comp_tok = 0
+            client_connected = True
+            saw_done = False
+
+            def _record_stream_capture() -> None:
+                e2e_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+                ttft_ms = round(((first_token_t - t_start) * 1000.0), 2) if first_token_t else e2e_ms
+                full_content = "".join(content_parts)
+                full_tools = [tool_acc[k] for k in sorted(tool_acc.keys())]
+                if not (full_content or full_tools or saw_done or client_connected):
+                    return
+                p_cost = estimate_cost_usd(
+                    req_model, v1_url, prompt_tok, comp_tok, primary.input_price_per_1m, primary.output_price_per_1m
+                )
+                if primary_cache_key and (full_content or full_tools):
+                    state.store.put_cached_response(
+                        primary_cache_key,
+                        {"content": full_content, "tool_calls": full_tools, "prompt_tokens": prompt_tok, "completion_tokens": comp_tok},
+                    )
+
+                stored_msgs = redact_payload(messages) if cfg.redact_pii else messages
+                stored_content = redact_payload(full_content) if cfg.redact_pii else full_content
+                stored_tools = redact_payload(full_tools) if cfg.redact_pii else full_tools
+
+                cid = state.store.insert_capture(
+                    primary_label=primary.label,
+                    primary_url=v1_url,
+                    primary_model=req_model,
+                    messages=stored_msgs,
+                    tools=tools,
+                    temperature=temperature,
+                    primary_content=stored_content,
+                    primary_tool_calls=stored_tools,
+                    primary_ttft_ms=ttft_ms,
+                    primary_e2e_ms=e2e_ms,
+                    primary_prompt_tokens=prompt_tok,
+                    primary_completion_tokens=comp_tok,
+                    primary_cost_usd=p_cost,
+                    streamed=True,
+                )
+                if should_mirror:
+                    state.spawn_background(
+                        mirror_capture_to_candidates(
+                            store=state.store,
+                            config=cfg,
+                            capture_id=cid,
+                            messages=messages,
+                            primary_content=full_content,
+                            primary_tool_calls=full_tools,
+                            primary_e2e_ms=e2e_ms,
+                            tools=tools,
+                            temperature=temperature,
+                        )
+                    )
 
             try:
                 async for line in upstream_resp.aiter_lines():
-                    await stream_out.write((line + "\n").encode("utf-8"))
                     stripped = line.strip()
-                    if not stripped.startswith("data:"):
-                        continue
-                    data_str = stripped[5:].strip()
-                    if data_str == "[DONE]" or not data_str:
-                        continue
-                    try:
-                        ev = json.loads(data_str)
-                    except json.JSONDecodeError:
-                        continue
-                    usage = ev.get("usage")
-                    if isinstance(usage, dict):
-                        prompt_tok = int(usage.get("prompt_tokens") or prompt_tok)
-                        comp_tok = int(usage.get("completion_tokens") or comp_tok)
-                    choices = ev.get("choices") or []
-                    if choices and isinstance(choices[0], dict):
-                        delta = choices[0].get("delta") or {}
-                        if delta.get("content"):
-                            if first_token_t is None:
-                                first_token_t = time.perf_counter()
-                            content_parts.append(str(delta["content"]))
-                        if delta.get("tool_calls"):
-                            if first_token_t is None:
-                                first_token_t = time.perf_counter()
-                            _accumulate_stream_tool_calls(tool_acc, delta["tool_calls"])
+                    if stripped.startswith("data:"):
+                        data_str = stripped[5:].strip()
+                        if data_str == "[DONE]":
+                            saw_done = True
+                        elif data_str:
+                            try:
+                                ev = json.loads(data_str)
+                            except json.JSONDecodeError:
+                                ev = None
+                            if isinstance(ev, dict):
+                                usage = ev.get("usage")
+                                if isinstance(usage, dict):
+                                    prompt_tok = int(usage.get("prompt_tokens") or prompt_tok)
+                                    comp_tok = int(usage.get("completion_tokens") or comp_tok)
+                                choices = ev.get("choices") or []
+                                if choices and isinstance(choices[0], dict):
+                                    delta = choices[0].get("delta") or {}
+                                    if delta.get("content"):
+                                        if first_token_t is None:
+                                            first_token_t = time.perf_counter()
+                                        content_parts.append(str(delta["content"]))
+                                    if delta.get("tool_calls"):
+                                        if first_token_t is None:
+                                            first_token_t = time.perf_counter()
+                                        _accumulate_stream_tool_calls(tool_acc, delta["tool_calls"])
+                    if client_connected:
+                        client_connected = await _safe_write_chunk(
+                            stream_out,
+                            (line + "\n").encode("utf-8"),
+                            label="openai-stream",
+                        )
+                        if not client_connected and not saw_done and stripped:
+                            break
             finally:
-                await req_ctx.__aexit__(None, None, None)
-                await upstream_client.aclose()
-                await stream_out.write_eof()
-
-            e2e_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
-            ttft_ms = round(((first_token_t - t_start) * 1000.0), 2) if first_token_t else e2e_ms
-            full_content = "".join(content_parts)
-            full_tools = [tool_acc[k] for k in sorted(tool_acc.keys())]
-            p_cost = estimate_cost_usd(req_model, v1_url, prompt_tok, comp_tok, primary.input_price_per_1m, primary.output_price_per_1m)
-            if primary_cache_key:
-                state.store.put_cached_response(
-                    primary_cache_key,
-                    {"content": full_content, "tool_calls": full_tools, "prompt_tokens": prompt_tok, "completion_tokens": comp_tok},
-                )
-
-            stored_msgs = redact_payload(messages) if cfg.redact_pii else messages
-            stored_content = redact_payload(full_content) if cfg.redact_pii else full_content
-            stored_tools = redact_payload(full_tools) if cfg.redact_pii else full_tools
-
-            cid = state.store.insert_capture(
-                primary_label=primary.label,
-                primary_url=v1_url,
-                primary_model=req_model,
-                messages=stored_msgs,
-                tools=tools,
-                temperature=temperature,
-                primary_content=stored_content,
-                primary_tool_calls=stored_tools,
-                primary_ttft_ms=ttft_ms,
-                primary_e2e_ms=e2e_ms,
-                primary_prompt_tokens=prompt_tok,
-                primary_completion_tokens=comp_tok,
-                primary_cost_usd=p_cost,
-                streamed=True,
-            )
-            if should_mirror:
-                state.spawn_background(
-                    mirror_capture_to_candidates(
-                        store=state.store,
-                        config=cfg,
-                        capture_id=cid,
-                        messages=messages,
-                        primary_content=full_content,
-                        primary_tool_calls=full_tools,
-                        primary_e2e_ms=e2e_ms,
-                        tools=tools,
-                        temperature=temperature,
-                    )
-                )
+                # Persist capture & schedule shadow BEFORE closing/write_eof so client disconnects
+                # (ClientConnectionResetError or CancelledError after [DONE]) never drop a capture.
+                try:
+                    _record_stream_capture()
+                except Exception as rec_exc:
+                    logger.debug("Failed to record streamed OpenAI capture: %s", rec_exc)
+                await asyncio.shield(req_ctx.__aexit__(None, None, None))
+                await asyncio.shield(upstream_client.aclose())
+            if client_connected:
+                await _safe_write_eof(stream_out, label="openai-stream")
             return stream_out
 
         # --- Non-streaming pass-through ---
@@ -965,67 +1019,88 @@ def create_shadow_app(
 
             acc = AnthropicStreamAccumulator()
             first_token_t: Optional[float] = None
+            client_connected = True
+            saw_done = False
+
+            def _record_anthropic_stream_capture() -> None:
+                e2e_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
+                ttft_ms = round((first_token_t - t_start) * 1000.0, 2) if first_token_t else e2e_ms
+                full_content, full_tools, in_tok, out_tok = acc.finalize()
+                if not (full_content or full_tools or saw_done or client_connected):
+                    return
+                p_cost = estimate_cost_usd(
+                    req_model, primary_base, in_tok, out_tok, primary.input_price_per_1m, primary.output_price_per_1m
+                )
+                if anth_cache_key and (full_content or full_tools):
+                    state.store.put_cached_response(
+                        anth_cache_key,
+                        {"content": full_content, "tool_calls": full_tools, "prompt_tokens": in_tok, "completion_tokens": out_tok},
+                    )
+
+                cid = state.store.insert_capture(
+                    session_tag="anthropic",
+                    primary_label=f"{req_model} (Anthropic)",
+                    primary_url=post_url,
+                    primary_model=req_model,
+                    messages=redact_payload(messages) if cfg.redact_pii else messages,
+                    tools=tools,
+                    temperature=temperature,
+                    primary_content=redact_payload(full_content) if cfg.redact_pii else full_content,
+                    primary_tool_calls=redact_payload(full_tools) if cfg.redact_pii else full_tools,
+                    primary_ttft_ms=ttft_ms,
+                    primary_e2e_ms=e2e_ms,
+                    primary_prompt_tokens=in_tok,
+                    primary_completion_tokens=out_tok,
+                    primary_cost_usd=p_cost,
+                    streamed=True,
+                )
+                if should_mirror:
+                    state.spawn_background(
+                        mirror_capture_to_candidates(
+                            store=state.store,
+                            config=cfg,
+                            capture_id=cid,
+                            messages=messages,
+                            primary_content=full_content,
+                            primary_tool_calls=full_tools,
+                            primary_e2e_ms=e2e_ms,
+                            tools=tools,
+                            temperature=temperature,
+                        )
+                    )
+
             try:
                 async for line in upstream_resp.aiter_lines():
-                    await stream_out.write((line + "\n").encode("utf-8"))
                     stripped = line.strip()
-                    if not stripped.startswith("data:"):
-                        continue
-                    data_str = stripped[5:].strip()
-                    if not data_str:
-                        continue
-                    try:
-                        ev = json.loads(data_str)
-                    except json.JSONDecodeError:
-                        continue
-                    if acc.feed_data_json(ev) and first_token_t is None:
-                        first_token_t = time.perf_counter()
+                    if stripped.startswith("data:"):
+                        data_str = stripped[5:].strip()
+                        if data_str:
+                            try:
+                                ev = json.loads(data_str)
+                            except json.JSONDecodeError:
+                                ev = None
+                            if isinstance(ev, dict):
+                                if ev.get("type") == "message_stop":
+                                    saw_done = True
+                                if acc.feed_data_json(ev) and first_token_t is None:
+                                    first_token_t = time.perf_counter()
+                    if client_connected:
+                        client_connected = await _safe_write_chunk(
+                            stream_out,
+                            (line + "\n").encode("utf-8"),
+                            label="anthropic-stream",
+                        )
+                        if not client_connected and not saw_done and stripped:
+                            break
             finally:
-                await req_ctx.__aexit__(None, None, None)
-                await upstream_client.aclose()
-                await stream_out.write_eof()
-
-            e2e_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
-            ttft_ms = round((first_token_t - t_start) * 1000.0, 2) if first_token_t else e2e_ms
-            full_content, full_tools, in_tok, out_tok = acc.finalize()
-            p_cost = estimate_cost_usd(req_model, primary_base, in_tok, out_tok, primary.input_price_per_1m, primary.output_price_per_1m)
-            if anth_cache_key:
-                state.store.put_cached_response(
-                    anth_cache_key,
-                    {"content": full_content, "tool_calls": full_tools, "prompt_tokens": in_tok, "completion_tokens": out_tok},
-                )
-
-            cid = state.store.insert_capture(
-                session_tag="anthropic",
-                primary_label=f"{req_model} (Anthropic)",
-                primary_url=post_url,
-                primary_model=req_model,
-                messages=redact_payload(messages) if cfg.redact_pii else messages,
-                tools=tools,
-                temperature=temperature,
-                primary_content=redact_payload(full_content) if cfg.redact_pii else full_content,
-                primary_tool_calls=redact_payload(full_tools) if cfg.redact_pii else full_tools,
-                primary_ttft_ms=ttft_ms,
-                primary_e2e_ms=e2e_ms,
-                primary_prompt_tokens=in_tok,
-                primary_completion_tokens=out_tok,
-                primary_cost_usd=p_cost,
-                streamed=True,
-            )
-            if should_mirror:
-                state.spawn_background(
-                    mirror_capture_to_candidates(
-                        store=state.store,
-                        config=cfg,
-                        capture_id=cid,
-                        messages=messages,
-                        primary_content=full_content,
-                        primary_tool_calls=full_tools,
-                        primary_e2e_ms=e2e_ms,
-                        tools=tools,
-                        temperature=temperature,
-                    )
-                )
+                try:
+                    _record_anthropic_stream_capture()
+                except Exception as rec_exc:
+                    logger.debug("Failed to record streamed Anthropic capture: %s", rec_exc)
+                await asyncio.shield(req_ctx.__aexit__(None, None, None))
+                await asyncio.shield(upstream_client.aclose())
+            if client_connected:
+                await _safe_write_eof(stream_out, label="anthropic-stream")
             return stream_out
 
         # --- Anthropic Non-streaming pass-through ---

@@ -269,13 +269,14 @@ def test_estimate_cost_matches_catalog_keys_on_boundaries():
         "custom.o1",
         "o1.experimental",
         "claude-sonnet-4.5preview",
-        "o3-mini.5",
+        "o4-mini.5",
         "gpt-4o.123",
     ):
         assert estimate_cost_usd(name, remote, 1_000_000, 1_000_000) == 0.0
 
-    # Non-numeric keys do not accept dotted suffixes (gpt-4o-mini.5 does not match gpt-4o-mini, falling back to gpt-4o at $12.50).
+    # Non-numeric keys do not accept dotted suffixes (gpt-4o-mini.5 falls back to gpt-4o at $12.50; o3-mini.5 falls back to o3 at $10.00).
     assert estimate_cost_usd("gpt-4o-mini.5", remote, 1_000_000, 1_000_000) == pytest.approx(12.50)
+    assert estimate_cost_usd("o3-mini.5", remote, 1_000_000, 1_000_000) == pytest.approx(10.0)
 
     openrouter = "https://openrouter.ai/api/v1"
     assert estimate_cost_usd("anthropic/claude-sonnet-4.5", openrouter, 1_000_000, 1_000_000) == pytest.approx(18.0)

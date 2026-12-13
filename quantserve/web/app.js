@@ -11,6 +11,8 @@
     proxyUrl: `${window.location.origin}/v1`,
     captures: [],
     summary: null,
+    presets: [],
+    pricingCatalog: {},
     activeMobilePane: "stream",
   };
 
@@ -84,24 +86,32 @@
       updateSnippets();
     }
 
-    // Candidate dropdown
+    // Candidate dropdown (shows observed candidates OR configured candidates immediately after Save)
     const sel = $("candidate-select");
-    const labels = s.candidate_labels || [];
+    const observed = s.candidate_labels || [];
+    const configured = s.configured_candidates || [];
+    const labels = observed.length > 0 ? observed : configured;
     if (labels.length === 0) {
-      sel.innerHTML = `<option value="">No candidate data yet</option>`;
+      sel.innerHTML = `<option value="">No candidate configured</option>`;
       state.candidate = "";
     } else {
       if (!state.candidate || !labels.includes(state.candidate)) {
         state.candidate = s.active_candidate || labels[0];
       }
-      sel.innerHTML = labels.map((lbl) => `<option value="${esc(lbl)}"${lbl === state.candidate ? " selected" : ""}>${esc(lbl)}</option>`).join("");
+      const suffix = observed.length === 0 ? " (configured — waiting for traffic)" : "";
+      sel.innerHTML = labels.map((lbl) => `<option value="${esc(lbl)}"${lbl === state.candidate ? " selected" : ""}>${esc(lbl)}${esc(suffix)}</option>`).join("");
     }
 
-    // Toggle Empty State vs Workspace
+    // Toggle Empty State vs Workspace & downgrade Load Demo button once real traffic exists
     const hasData = (s.total_captures || 0) > 0;
     $("empty-state").classList.toggle("hidden", hasData);
     $("workspace").classList.toggle("hidden", !hasData);
     $("mobile-tabs").classList.toggle("hidden", !hasData);
+    const demoBtn = $("btn-demo");
+    if (demoBtn) {
+      demoBtn.classList.toggle("btn-primary", !hasData);
+      demoBtn.classList.toggle("btn-secondary", hasData);
+    }
 
     // KPI Cards
     $("kpi-parity").textContent = s.compared > 0 ? `${s.parity_pct.toFixed(1)}%` : "—";
@@ -118,13 +128,43 @@
     $("kpi-sub-parity").textContent = `${s.matched}/${s.compared} matched${slowPart} · ${s.diverged} diverged · ${errLabel}${untestedPart}`;
 
     $("volume-label").textContent = fmtVol(state.monthlyVolume);
-    if (s.compared > 0) {
+    const priceActionEl = $("kpi-pricing-action");
+    if (s.compared > 0 && s.primary_pricing_unknown) {
+      $("kpi-savings").textContent = "Pricing unknown";
+      $("kpi-savings").className = "kpi-value accent-amber";
+      $("kpi-savings-pct").textContent = "";
+      if (priceActionEl) {
+        const pName = s.observed_primary_model || s.primary_model || "primary";
+        priceActionEl.innerHTML = `No catalog rate for <code>${esc(pName)}</code> — <button type="button" class="link-btn" id="btn-set-price-inline">Set price</button>`;
+        priceActionEl.classList.remove("hidden");
+        const btn = $("btn-set-price-inline");
+        if (btn) btn.addEventListener("click", openConfigModal);
+      }
+    } else if (s.compared > 0) {
       const sign = s.est_monthly_savings_usd >= 0 ? "Save " : "+";
       $("kpi-savings").textContent = `${sign}${fmtUsd(Math.abs(s.est_monthly_savings_usd))}/mo`;
+      $("kpi-savings").className = "kpi-value " + (s.est_monthly_savings_usd > 0 ? "accent-green" : "");
       $("kpi-savings-pct").textContent = s.savings_pct ? `(${s.savings_pct > 0 ? "-" : "+"}${Math.abs(s.savings_pct)}%)` : "";
+      if (priceActionEl) {
+        if (s.candidate_is_local) {
+          priceActionEl.textContent = "Candidate: local ($0)";
+          priceActionEl.classList.remove("hidden");
+        } else {
+          priceActionEl.classList.add("hidden");
+        }
+      }
     } else {
       $("kpi-savings").textContent = "—";
+      $("kpi-savings").className = "kpi-value";
       $("kpi-savings-pct").textContent = "";
+      if (priceActionEl) {
+        if (s.primary_label || (s.configured_candidates && s.configured_candidates.length)) {
+          priceActionEl.textContent = `${s.primary_label || "Primary"} → ${(s.configured_candidates && s.configured_candidates[0]) || "Candidate"}`;
+          priceActionEl.classList.remove("hidden");
+        } else {
+          priceActionEl.classList.add("hidden");
+        }
+      }
     }
 
     if (s.latency_summary) {
@@ -301,7 +341,18 @@
     $("primary-output").innerHTML = formatOutputBlock(detail.primary.content, detail.primary.tool_calls);
     $("candidate-output").innerHTML = cand
       ? (cand.error ? `<span style="color:var(--red);">${esc(cand.error)}</span>` : formatOutputBlock(cand.content, cand.tool_calls, missingKeys))
-      : `<span class="mono-muted">No candidate output recorded yet.</span>`;
+      : `<div class="mono-muted">Pending — no candidate output yet. Click <strong>Replay Diverged Cases</strong> or <button type="button" id="btn-replay-pending-inline" class="btn btn-sm btn-secondary" style="margin-left:6px;">Replay All Now</button> to test.</div>`;
+    const repPendingBtn = $("btn-replay-pending-inline");
+    if (repPendingBtn) {
+      repPendingBtn.addEventListener("click", async () => {
+        showToast("Replaying pending captures against candidate…");
+        try {
+          const res = await api("/api/replay", { method: "POST", body: JSON.stringify({ only_diverged: false }) });
+          showToast(`Replayed ${res.replayed} capture(s)`);
+          await refreshAll();
+        } catch (e) { showToast(e.message); }
+      });
+    }
 
     // Right Inspector
     const pMs = detail.primary.e2e_ms || 0;
@@ -316,7 +367,8 @@
     cBar.className = "bar-fill " + (ratio > 3.0 ? "bar-bad" : (ratio > 1.5 ? "bar-warn" : "bar-cand"));
 
     $("insp-p-cost").textContent = fmtUsd(detail.primary.cost_usd);
-    $("insp-c-cost").textContent = cand ? fmtUsd(cand.cost_usd) : "—";
+    const candIsLocal = cand && /^https?:\/\/(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(cand.url || "");
+    $("insp-c-cost").textContent = cand ? (candIsLocal && !(cand.cost_usd > 0) ? "local ($0)" : fmtUsd(cand.cost_usd)) : "—";
     const pTok = (detail.primary.prompt_tokens || 0) + (detail.primary.completion_tokens || 0);
     const cTok = cand ? (cand.prompt_tokens || 0) + (cand.completion_tokens || 0) : 0;
     $("insp-tokens").textContent = `${pTok} / ${cTok}`;
@@ -384,19 +436,116 @@
     document.querySelectorAll(".pane").forEach((p) => p.classList.toggle("active-pane", p.dataset.pane === pane));
   }
 
+  function lookupCatalogPrice(modelName) {
+    const low = (modelName || "").trim().toLowerCase();
+    if (!low) return null;
+    const keys = Object.keys(state.pricingCatalog || {}).sort((a, b) => b.length - a.length);
+    for (const k of keys) {
+      if (low.includes(k)) return state.pricingCatalog[k];
+    }
+    return null;
+  }
+
+  function populatePresetSelects(presets) {
+    state.presets = presets || [];
+    for (const id of ["cfg-p-preset", "cfg-c-preset"]) {
+      const sel = $(id);
+      if (!sel) continue;
+      const placeholder = id === "cfg-p-preset"
+        ? "Choose a preset (OpenAI, Anthropic, DeepSeek…)"
+        : "Choose a preset (Ollama, llama.cpp, DeepSeek…)";
+      sel.innerHTML = `<option value="">${placeholder}</option>` + state.presets.map((p, idx) =>
+        `<option value="${idx}">${esc(p.name)}</option>`
+      ).join("");
+    }
+  }
+
+  function applyPreset(side, idxRaw) {
+    if (idxRaw === "") return;
+    const preset = state.presets[Number(idxRaw)];
+    if (!preset) return;
+    const pref = side === "primary" ? "cfg-p" : "cfg-c";
+    $(`${pref}-url`).value = preset.base_url || "";
+    $(`${pref}-env`).value = preset.api_key_env || "";
+    if (preset.default_model) {
+      $(`${pref}-model`).value = preset.default_model;
+      $(`${pref}-label`).value = `${preset.name} (${preset.default_model})`;
+    } else {
+      $(`${pref}-label`).value = preset.name;
+    }
+    const isLocal = !preset.api_key_env && /^https?:\/\/(127\.0\.0\.1|localhost)/i.test(preset.base_url || "");
+    if (isLocal) {
+      $(`${pref}-in-price`).value = "0";
+      $(`${pref}-out-price`).value = "0";
+    } else {
+      const rates = lookupCatalogPrice(preset.default_model || "");
+      $(`${pref}-in-price`).value = rates ? rates[0] : "";
+      $(`${pref}-out-price`).value = rates ? rates[1] : "";
+    }
+    showToast(`Applied ${preset.name} preset`);
+  }
+
+  async function testEndpointConnection(side) {
+    const pref = side === "primary" ? "cfg-p" : "cfg-c";
+    const statusEl = $(side === "primary" ? "test-primary-status" : "test-candidate-status");
+    statusEl.textContent = "Testing…";
+    statusEl.className = "conn-status";
+    try {
+      const res = await api("/api/test-connection", {
+        method: "POST",
+        body: JSON.stringify({
+          base_url: $(`${pref}-url`).value.trim(),
+          model: $(`${pref}-model`).value.trim(),
+          api_key_env: $(`${pref}-env`).value.trim(),
+        }),
+      });
+      const dl = $(`${pref}-models`);
+      if (dl && res.models && res.models.length) {
+        dl.innerHTML = res.models.map((m) => `<option value="${esc(m)}"></option>`).join("");
+      }
+      if (res.catalog_prices && !$(`${pref}-in-price`).value && !$(`${pref}-out-price`).value) {
+        $(`${pref}-in-price`).value = res.catalog_prices[0];
+        $(`${pref}-out-price`).value = res.catalog_prices[1];
+      }
+      if (res.ok) {
+        const mNote = res.model_found === false ? " · ⚠ model not in /v1/models" : (res.models.length ? ` · ${res.models.length} model(s)` : "");
+        const kNote = res.env_var ? ` · ${res.env_var} set` : (res.is_local ? " · local ($0)" : "");
+        statusEl.textContent = `✓ Connected${mNote}${kNote}`;
+        statusEl.className = "conn-status " + (res.model_found === false ? "accent-amber" : "accent-green");
+      } else {
+        statusEl.textContent = `✗ ${res.error || "Check URL / API key"}`;
+        statusEl.className = "conn-status accent-red";
+      }
+    } catch (e) {
+      statusEl.textContent = `✗ ${e.message}`;
+      statusEl.className = "conn-status accent-red";
+    }
+  }
+
   async function openConfigModal() {
     $("modal-config").classList.remove("hidden");
+    if ($("test-primary-status")) $("test-primary-status").textContent = "";
+    if ($("test-candidate-status")) $("test-candidate-status").textContent = "";
     try {
-      const { config } = await api("/api/config");
+      const { config, presets, pricing_catalog } = await api("/api/config");
+      state.pricingCatalog = pricing_catalog || {};
+      populatePresetSelects(presets || []);
       $("cfg-p-label").value = config.primary.label || "";
       $("cfg-p-url").value = config.primary.base_url || "";
       $("cfg-p-model").value = config.primary.model || "";
       $("cfg-p-env").value = config.primary.api_key_env || "";
+      const pCat = lookupCatalogPrice(config.primary.model);
+      $("cfg-p-in-price").value = config.primary.input_price_per_1m ?? (pCat ? pCat[0] : "");
+      $("cfg-p-out-price").value = config.primary.output_price_per_1m ?? (pCat ? pCat[1] : "");
       const c0 = (config.candidates && config.candidates[0]) || {};
       $("cfg-c-label").value = c0.label || "";
       $("cfg-c-url").value = c0.base_url || "";
       $("cfg-c-model").value = c0.model || "";
       $("cfg-c-env").value = c0.api_key_env || "";
+      const cLocal = /^https?:\/\/(127\.0\.0\.1|localhost)/i.test(c0.base_url || "");
+      const cCat = cLocal ? [0, 0] : lookupCatalogPrice(c0.model);
+      $("cfg-c-in-price").value = c0.input_price_per_1m ?? (cCat ? cCat[0] : "");
+      $("cfg-c-out-price").value = c0.output_price_per_1m ?? (cCat ? cCat[1] : "");
       if ($("cfg-c-concurrency")) $("cfg-c-concurrency").value = c0.max_concurrency ?? "";
       $("cfg-sample").value = config.sample_rate;
       if ($("cfg-timeout")) $("cfg-timeout").value = config.candidate_timeout_s ?? 120;
@@ -417,24 +566,37 @@
 
   async function scanLocalServers() {
     const el = $("discovered-list");
-    el.textContent = "Scanning localhost ports (Ollama, vLLM, SGLang, llama.cpp)…";
+    el.textContent = "Scanning localhost ports (Ollama, vLLM, SGLang, llama.cpp / llama-swap)…";
     try {
       const { servers } = await api("/api/discover");
       if (!servers.length) {
         el.textContent = "No running local servers found. Start Ollama, vLLM, SGLang, or llama.cpp and click Scan Now.";
         return;
       }
-      el.innerHTML = servers.map((srv) => {
-        const m = (srv.models && srv.models[0]) || "local-model";
-        return `<button class="discover-chip" data-url="${esc(srv.base_url)}" data-model="${esc(m)}" data-name="${esc(srv.name)}">${esc(srv.name)}: ${esc(m)}</button>`;
-      }).join("");
+      // Show a clickable chip for EVERY model exposed by each server (not just index 0!)
+      const chips = [];
+      const allModels = [];
+      for (const srv of servers) {
+        const models = (srv.models && srv.models.length) ? srv.models : ["local-model"];
+        for (const m of models) {
+          allModels.push(m);
+          chips.push(`<button type="button" class="discover-chip" data-url="${esc(srv.base_url)}" data-model="${esc(m)}" data-name="${esc(srv.name)}">${esc(srv.name)}: ${esc(m)}</button>`);
+        }
+      }
+      const dl = $("cfg-c-models");
+      if (dl) {
+        dl.innerHTML = [...new Set(allModels)].map((m) => `<option value="${esc(m)}"></option>`).join("");
+      }
+      el.innerHTML = chips.join("");
       el.querySelectorAll(".discover-chip").forEach((chip) => {
         chip.addEventListener("click", () => {
           $("cfg-c-label").value = `${chip.dataset.name} (${chip.dataset.model})`;
           $("cfg-c-url").value = chip.dataset.url;
           $("cfg-c-model").value = chip.dataset.model;
           $("cfg-c-env").value = "";
-          showToast(`Selected ${chip.dataset.name} as Candidate`);
+          $("cfg-c-in-price").value = "0";
+          $("cfg-c-out-price").value = "0";
+          showToast(`Selected ${chip.dataset.name}: ${chip.dataset.model} as Candidate`);
         });
       });
     } catch (e) {
@@ -443,6 +605,11 @@
   }
 
   async function loadDemo() {
+    if (state.summary && (state.summary.total_captures || 0) > 0) {
+      if (!window.confirm("Load 16 demo captures into the current database? (Your real captures will stay alongside them.)")) {
+        return;
+      }
+    }
     try {
       const res = await api("/api/demo", { method: "POST" });
       state.selectedId = null;
@@ -523,23 +690,39 @@
 
   $("btn-config").addEventListener("click", openConfigModal);
   $("btn-discover").addEventListener("click", scanLocalServers);
+  if ($("cfg-p-preset")) $("cfg-p-preset").addEventListener("change", (e) => applyPreset("primary", e.target.value));
+  if ($("cfg-c-preset")) $("cfg-c-preset").addEventListener("change", (e) => applyPreset("candidate", e.target.value));
+  if ($("btn-test-primary")) $("btn-test-primary").addEventListener("click", () => testEndpointConnection("primary"));
+  if ($("btn-test-candidate")) $("btn-test-candidate").addEventListener("click", () => testEndpointConnection("candidate"));
+  const parseOptFloat = (id) => {
+    const el = $(id);
+    if (!el || el.value === "" || el.value === null) return null;
+    const n = Number(el.value);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  };
   $("btn-save-config").addEventListener("click", async () => {
     try {
+      const pLabel = $("cfg-p-label").value.trim() || "Primary";
+      const cLabel = $("cfg-c-label").value.trim() || "Candidate";
       await api("/api/config", {
         method: "POST",
         body: JSON.stringify({
           primary: {
-            label: $("cfg-p-label").value.trim() || "Primary",
+            label: pLabel,
             base_url: $("cfg-p-url").value.trim(),
             model: $("cfg-p-model").value.trim(),
             api_key_env: $("cfg-p-env").value.trim(),
+            input_price_per_1m: parseOptFloat("cfg-p-in-price"),
+            output_price_per_1m: parseOptFloat("cfg-p-out-price"),
           },
           candidates: [
             {
-              label: $("cfg-c-label").value.trim() || "Candidate",
+              label: cLabel,
               base_url: $("cfg-c-url").value.trim(),
               model: $("cfg-c-model").value.trim(),
               api_key_env: $("cfg-c-env").value.trim(),
+              input_price_per_1m: parseOptFloat("cfg-c-in-price"),
+              output_price_per_1m: parseOptFloat("cfg-c-out-price"),
               max_concurrency: $("cfg-c-concurrency") && $("cfg-c-concurrency").value ? Number($("cfg-c-concurrency").value) : null,
             },
           ],
@@ -559,7 +742,7 @@
         }),
       });
       $("modal-config").classList.add("hidden");
-      showToast("Saved configuration to quantserve.yaml");
+      showToast(`Saved: ${pLabel} → ${cLabel}`);
       await refreshAll();
     } catch (e) {
       showToast(e.message);
@@ -584,7 +767,14 @@
 
   $("btn-run-playground").addEventListener("click", async () => {
     const prompt = $("pg-prompt").value.trim();
-    if (!prompt) { $("pg-status").textContent = "Enter a prompt first."; return; }
+    if (!prompt) {
+      $("pg-status").textContent = "Please enter a user prompt first.";
+      $("pg-status").className = "status-msg accent-red";
+      $("pg-prompt").focus();
+      showToast("Enter a prompt first");
+      return;
+    }
+    $("pg-status").className = "status-msg";
     $("pg-status").textContent = "Running Primary + Candidate…";
     try {
       const res = await api("/api/playground", {
@@ -614,9 +804,10 @@
         method: "POST",
         body: JSON.stringify({ filename: file.name, content, run_replay: $("up-replay-check").checked }),
       });
-      $("up-status").textContent = `Imported ${res.imported} log row(s).`;
-      showToast(`Imported ${res.imported} log row(s)`);
-      $("modal-upload").classList.add("hidden");
+      const skipNote = res.skipped > 0 ? ` (skipped ${res.skipped} bad line(s): ${(res.warnings || []).slice(0, 2).join("; ")})` : "";
+      $("up-status").textContent = `Imported ${res.imported} log row(s)${skipNote}.`;
+      showToast(`Imported ${res.imported} log row(s)${res.skipped > 0 ? ` (${res.skipped} skipped)` : ""}`);
+      if (!res.skipped) $("modal-upload").classList.add("hidden");
       await refreshAll();
     } catch (e) {
       $("up-status").textContent = `Error: ${e.message}`;
@@ -697,6 +888,7 @@
   });
 
   $("btn-clear-all").addEventListener("click", async () => {
+    if (!window.confirm("Permanently delete ALL captured requests and shadow results from SQLite?")) return;
     await api("/api/clear", { method: "POST", body: "{}" });
     state.selectedId = null;
     state.selectedDetail = null;

@@ -97,6 +97,8 @@ _SUMMARY_OUTPUT_SCHEMA: Dict[str, Any] = {
         "parity_pct": {"type": "number"},
         "est_monthly_savings_usd": {"type": "number"},
         "savings_pct": {"type": "number"},
+        "pricing_unknown": {"type": "boolean"},
+        "pricing_note": {"type": ["string", "null"]},
         "speedup_x": {"type": ["number", "null"]},
         "slowdown_x": {"type": ["number", "null"]},
         "latency_summary": {"type": ["string", "null"]},
@@ -254,7 +256,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
 def format_compact_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
     """Strip UI-only fields to produce an ultra-compact ~150-token digest for coding agents."""
     qs = summary.get("quota_saved") or {}
-    return {
+    out: Dict[str, Any] = {
         "candidate": summary.get("active_candidate"),
         "all_candidates": summary.get("candidate_labels", []),
         "verdict": summary.get("verdict"),
@@ -278,6 +280,10 @@ def format_compact_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
         },
         "failure_clusters": summary.get("failure_clusters", [])[:6],
     }
+    if summary.get("primary_pricing_unknown"):
+        out["pricing_unknown"] = True
+        out["pricing_note"] = summary.get("pricing_note")
+    return out
 
 
 def _truncate_text(text: str, limit: int, *, full: bool = False) -> str:

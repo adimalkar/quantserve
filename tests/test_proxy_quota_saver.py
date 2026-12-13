@@ -153,13 +153,15 @@ async def test_openai_proxy_loop_guard_primary_cache_aux_offload_and_429_failove
             assert fb_sse.headers["X-QuantServe-Route"] == "quota-fallback"
             assert "candidate-saved-the-day" in await fb_sse.text()
 
-            # 5. Savings ledger recorded all events accurately
+            # 5. Savings ledger recorded QuantServe-caused events accurately without inflating
+            # provider-native automatic cache reads into QuantServe savings (#69)
             sav = store.get_savings_summary()
             assert sav["auxiliary_offloads"] == 1
             assert sav["primary_cache_hits"] == 1
             assert sav["loops_blocked"] == 1
             assert sav["quota_fallbacks"] == 2
-            assert sav["prompt_cache_read_events"] >= 1
+            assert sav["provider_cached_tokens"] >= 120
+            assert sav["prompt_cache_read_events"] == 0
             assert sav["total_tokens_saved"] > 0
     finally:
         store.close()

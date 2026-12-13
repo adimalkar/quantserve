@@ -532,38 +532,68 @@ async def replay_captures(
     }
 
 
-def parse_uploaded_logs(raw_text: str, filename: str = "upload.jsonl") -> List[Dict[str, Any]]:
-    """Parse user-uploaded JSONL or CSV prompt/response logs into normalized capture rows."""
+def parse_uploaded_logs_with_errors(raw_text: str, filename: str = "upload.jsonl") -> Tuple[List[Dict[str, Any]], List[str]]:
+    """Parse uploaded JSONL/JSON/CSV logs, skipping malformed lines and returning (rows, warnings)."""
     text = raw_text.strip()
     if not text:
-        return []
+        return [], []
 
     rows: List[Dict[str, Any]] = []
+    warnings: List[str] = []
     if filename.lower().endswith(".csv"):
-        reader = csv.DictReader(io.StringIO(text))
-        for row in reader:
-            prompt = row.get("prompt") or row.get("input") or row.get("user") or ""
-            expected = row.get("expected_content") or row.get("response") or row.get("output") or row.get("primary_output") or ""
-            if not prompt:
-                continue
-            msgs = []
-            if row.get("system"):
-                msgs.append({"role": "system", "content": row["system"]})
-            msgs.append({"role": "user", "content": prompt})
-            rows.append(
-                {
-                    "messages": msgs,
-                    "expected_content": expected,
-                    "primary_model": row.get("model") or "uploaded-baseline",
-                }
-            )
-        return rows
+        try:
+            reader = csv.DictReader(io.StringIO(text))
+            for idx, row in enumerate(reader, start=2):
+                prompt = row.get("prompt") or row.get("input") or row.get("user") or ""
+                expected = row.get("expected_content") or row.get("response") or row.get("output") or row.get("primary_output") or ""
+                if not prompt:
+                    warnings.append(f"Row {idx}: missing prompt/input/user column")
+                    continue
+                msgs = []
+                if row.get("system"):
+                    msgs.append({"role": "system", "content": row["system"]})
+                msgs.append({"role": "user", "content": prompt})
+                rows.append(
+                    {
+                        "messages": msgs,
+                        "expected_content": expected,
+                        "primary_model": row.get("model") or "uploaded-baseline",
+                    }
+                )
+        except Exception as exc:
+            warnings.append(f"CSV parse error: {exc}")
+        return rows, warnings
 
-    for line in text.splitlines():
-        line = line.strip()
-        if not line:
+    # Support single JSON array files (e.g. .json) as well as line-delimited JSONL
+    if text.startswith("["):
+        try:
+            arr = json.loads(text)
+            if isinstance(arr, list):
+                raw_items = [(i + 1, item) for i, item in enumerate(arr)]
+            else:
+                raw_items = []
+        except json.JSONDecodeError as exc:
+            return [], [f"Invalid JSON array: {exc}"]
+    else:
+        raw_items = []
+        for lineno, raw_line in enumerate(text.splitlines(), start=1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError as exc:
+                warnings.append(f"Line {lineno}: invalid JSON ({exc.msg})")
+                continue
+            if not isinstance(obj, dict):
+                warnings.append(f"Line {lineno}: expected JSON object")
+                continue
+            raw_items.append((lineno, obj))
+
+    for lineno, obj in raw_items:
+        if not isinstance(obj, dict):
+            warnings.append(f"Record {lineno}: expected JSON object")
             continue
-        obj = json.loads(line)
         if "messages" in obj and isinstance(obj["messages"], list):
             msgs = obj["messages"]
         elif "prompt" in obj:
@@ -571,6 +601,7 @@ def parse_uploaded_logs(raw_text: str, filename: str = "upload.jsonl") -> List[D
         elif "input" in obj:
             msgs = [{"role": "user", "content": str(obj["input"])}]
         else:
+            warnings.append(f"Line {lineno}: missing 'messages', 'prompt', or 'input'")
             continue
 
         expected = (
@@ -610,4 +641,10 @@ def parse_uploaded_logs(raw_text: str, filename: str = "upload.jsonl") -> List[D
                 "primary_model": str(obj.get("model") or obj.get("primary_model") or "uploaded-baseline"),
             }
         )
+    return rows, warnings
+
+
+def parse_uploaded_logs(raw_text: str, filename: str = "upload.jsonl") -> List[Dict[str, Any]]:
+    """Parse user-uploaded JSONL or CSV prompt/response logs into normalized capture rows."""
+    rows, _warnings = parse_uploaded_logs_with_errors(raw_text, filename=filename)
     return rows

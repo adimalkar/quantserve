@@ -41,7 +41,8 @@
             <button data-export="jsonl">All Captures Dataset (.jsonl)</button>
             <button data-export="jsonl-diverged">Diverged Only Dataset (.jsonl)</button>
             <hr />
-            <button id="btn-clear-all" class="danger-item">Clear Captured Traffic</button>
+            <div class="dropdown-section-label">Danger Zone</div>
+            <button id="btn-clear-all" class="danger-item">🗑 Clear Captured Traffic…</button>
           </div>
         </div>
       </div>
@@ -67,6 +68,7 @@
           <span id="kpi-savings" class="kpi-value accent-green">—</span>
           <span id="kpi-savings-pct" class="mono-muted"></span>
         </div>
+        <div id="kpi-pricing-action" class="kpi-sub hidden"></div>
         <input id="volume-slider" type="range" min="10000" max="1000000" step="10000" value="100000" aria-label="Monthly request volume slider" />
       </div>
 
@@ -269,19 +271,45 @@
         <div class="form-grid">
           <fieldset>
             <legend>Primary (Live Production Model)</legend>
+            <label>1-Click Provider Preset
+              <select id="cfg-p-preset" class="select-input">
+                <option value="">Choose a preset (OpenAI, Anthropic, DeepSeek…)</option>
+              </select>
+            </label>
             <label>Label <input id="cfg-p-label" type="text" /></label>
             <label>Base URL <input id="cfg-p-url" type="text" placeholder="https://api.openai.com/v1" /></label>
-            <label>Model <input id="cfg-p-model" type="text" placeholder="gpt-4o" /></label>
+            <label>Model <input id="cfg-p-model" type="text" list="cfg-p-models" placeholder="gpt-4o" /><datalist id="cfg-p-models"></datalist></label>
             <label>API Key Env Var <input id="cfg-p-env" type="text" placeholder="OPENAI_API_KEY" /></label>
+            <div class="price-row">
+              <label>Input $/1M <input id="cfg-p-in-price" type="number" step="0.01" min="0" placeholder="auto" /></label>
+              <label>Output $/1M <input id="cfg-p-out-price" type="number" step="0.01" min="0" placeholder="auto" /></label>
+            </div>
+            <div class="test-conn-row">
+              <button id="btn-test-primary" type="button" class="btn btn-sm btn-ghost">Test Connection</button>
+              <span id="test-primary-status" class="conn-status"></span>
+            </div>
           </fieldset>
 
           <fieldset>
             <legend>Shadow Candidate (Cheaper / Local Model)</legend>
+            <label>1-Click Provider Preset
+              <select id="cfg-c-preset" class="select-input">
+                <option value="">Choose a preset (Ollama, llama.cpp, DeepSeek…)</option>
+              </select>
+            </label>
             <label>Label <input id="cfg-c-label" type="text" /></label>
             <label>Base URL <input id="cfg-c-url" type="text" placeholder="http://127.0.0.1:11434/v1" /></label>
-            <label>Model <input id="cfg-c-model" type="text" placeholder="qwen2.5:14b" /></label>
+            <label>Model <input id="cfg-c-model" type="text" list="cfg-c-models" placeholder="qwen2.5:14b" /><datalist id="cfg-c-models"></datalist></label>
             <label>API Key Env Var <input id="cfg-c-env" type="text" placeholder="(blank for local)" /></label>
+            <div class="price-row">
+              <label>Input $/1M <input id="cfg-c-in-price" type="number" step="0.01" min="0" placeholder="0 (local)" /></label>
+              <label>Output $/1M <input id="cfg-c-out-price" type="number" step="0.01" min="0" placeholder="0 (local)" /></label>
+            </div>
             <label>Max Shadow Concurrency <input id="cfg-c-concurrency" type="number" step="1" min="1" max="64" placeholder="1 (local) / 4 (cloud)" /></label>
+            <div class="test-conn-row">
+              <button id="btn-test-candidate" type="button" class="btn btn-sm btn-ghost">Test Connection</button>
+              <span id="test-candidate-status" class="conn-status"></span>
+            </div>
           </fieldset>
         </div>
 
@@ -345,7 +373,8 @@
       </div>
       <div class="modal-body">
         <div id="dropzone" class="dropzone">
-          <p>Drag &amp; drop a <code>.jsonl</code> or <code>.csv</code> log file here, or click to select</p>
+          <p>Drag &amp; drop a <code>.jsonl</code>, <code>.json</code>, or <code>.csv</code> log file here, or click to select</p>
+          <p class="mono-muted" style="font-size:11px; margin-top:4px;">JSONL/JSON: <code>{"messages":[...],"response":"..."}</code> or <code>{"prompt":"...","output":"..."}</code> · CSV columns: <code>prompt,response</code></p>
           <input id="file-input" type="file" accept=".jsonl,.json,.csv,.txt" />
         </div>
         <label class="checkbox-row" style="margin-top: 12px;">

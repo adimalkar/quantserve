@@ -210,10 +210,15 @@ def cmd_status(args: Any) -> int:
         breakdown += f" · untested={summary['untested']} ({reasons or 'candidate busy'})"
     breakdown += f" · replay_cache_hits={summary['cache_hits']}"
     table.add_row("Breakdown", breakdown)
-    table.add_row(
-        "Est. Monthly Savings",
-        f"${summary['est_monthly_savings_usd']:,.2f}/mo ({summary['savings_pct']}% at {summary['monthly_request_volume']:,} req/mo)",
-    )
+    if summary.get("primary_pricing_unknown"):
+        note = summary.get("pricing_note") or f"Pricing unknown for {summary.get('observed_primary_model') or 'primary'} — set price in Configure or quantserve.yaml"
+        table.add_row("Est. Monthly Savings", f"[yellow]{note}[/yellow]")
+    else:
+        cand_tag = " · candidate: local ($0)" if summary.get("candidate_is_local") else ""
+        table.add_row(
+            "Est. Monthly Savings",
+            f"${summary['est_monthly_savings_usd']:,.2f}/mo ({summary['savings_pct']}% at {summary['monthly_request_volume']:,} req/mo{cand_tag})",
+        )
     if summary.get("latency_summary"):
         table.add_row(
             "P95 Latency",

@@ -834,3 +834,114 @@ async def test_shadow_concurrency_queue_retry_timeout_and_untested_exclusion(tmp
         c_srv.shutdown()
         c_srv.server_close()
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_pricing_unknown_presets_test_connection_and_malformed_upload(tmp_path: Path):
+    """Regression for #69, #46, #48 & finding #53: pricing unknown state, Studio presets/prices, test-connection, bad JSONL."""
+    from quantserve.agent.mcp_server import format_compact_summary
+    from quantserve.shadow.config import estimate_cost_usd, lookup_model_pricing
+
+    # 1. Expanded catalog (#48): deepseek-flash, deepseek-v4-pro, gpt-5, o3, qwen3-30b
+    assert estimate_cost_usd("deepseek-flash", "https://api.deepseek.com/v1", 1_000_000, 1_000_000) > 0
+    assert estimate_cost_usd("deepseek-v4-pro", "https://api.deepseek.com/v1", 1_000_000, 1_000_000) > 0
+    assert lookup_model_pricing("unknown-proprietary-v9", "https://api.example.com/v1") == (None, "unknown")
+    assert lookup_model_pricing("qwen4-35b", "http://127.0.0.1:8081/v1") == ((0.0, 0.0), "local")
+
+    # 2. Unknown primary pricing produces actionable pricing_unknown state (never misleading $0 savings)
+    store = CaptureStore(tmp_path / "pricing.db")
+    p_srv, p_url, _ = _start_upstream_llm("primary")
+    try:
+        cid = store.insert_capture(
+            primary_label="Custom Cloud",
+            primary_url="https://api.customcloud.example/v1",
+            primary_model="mystery-model-x",
+            messages=[{"role": "user", "content": "Hello"}],
+            primary_content="Hi there",
+            primary_e2e_ms=300.0,
+            primary_prompt_tokens=100,
+            primary_completion_tokens=50,
+            primary_cost_usd=0.0,
+        )
+        store.upsert_shadow_result(
+            capture_id=cid,
+            candidate_label="Local Qwen",
+            candidate_url="http://127.0.0.1:8081/v1",
+            candidate_model="qwen4-35b",
+            content="Hi there",
+            e2e_ms=600.0,
+            cost_usd=0.0,
+            diff_status="match",
+            failure_type="match",
+            similarity_score=1.0,
+            diff_details={"status": "match"},
+        )
+        summary = store.get_summary("Local Qwen")
+        assert summary["primary_pricing_unknown"] is True
+        assert "mystery-model-x" in (summary["pricing_note"] or "")
+        assert summary["candidate_is_local"] is True
+        compact = format_compact_summary(summary)
+        assert compact["pricing_unknown"] is True
+        assert "mystery-model-x" in compact["pricing_note"]
+
+        # 3. Studio UI Configure presets, price fields, Test Connection, and malformed JSONL upload -> HTTP 400
+        cfg = ShadowConfig(
+            primary=EndpointTarget(label="DeepSeek", base_url=p_url, model="primary-model"),
+            candidates=[EndpointTarget(label="Local Qwen", base_url=p_url, model="primary-model")],
+            db_path=str(tmp_path / "pricing.db"),
+        )
+        app = create_shadow_app(config=cfg, store=store, config_path=tmp_path / "quantserve.yaml")
+        async with TestClient(TestServer(app)) as client:
+            idx = await (await client.get("/")).text()
+            for marker in ("cfg-p-preset", "cfg-c-preset", "cfg-p-in-price", "cfg-c-in-price", "btn-test-primary", "btn-test-candidate"):
+                assert marker in idx
+
+            # Save custom prices via /api/config and verify round-trip
+            save_r = await client.post(
+                "/api/config",
+                json={
+                    "primary": {
+                        "label": "DeepSeek",
+                        "base_url": p_url,
+                        "model": "mystery-model-x",
+                        "api_key_env": "DEEPSEEK_API_KEY",
+                        "input_price_per_1m": 0.50,
+                        "output_price_per_1m": 1.50,
+                    },
+                    "save_yaml": True,
+                },
+            )
+            assert save_r.status == 200
+            got_cfg = (await (await client.get("/api/config")).json())
+            assert got_cfg["config"]["primary"]["input_price_per_1m"] == 0.50
+            assert got_cfg["config"]["primary"]["output_price_per_1m"] == 1.50
+            assert "deepseek-flash" in got_cfg["pricing_catalog"]
+
+            # Test Connection reaches live mock /v1/models and blocks non-*_API_KEY env probe
+            tc_ok = await (
+                await client.post("/api/test-connection", json={"base_url": p_url, "model": "primary-model", "api_key_env": ""})
+            ).json()
+            assert tc_ok["ok"] is True
+            assert "primary-model" in tc_ok["models"]
+            assert tc_ok["model_found"] is True
+
+            tc_bad_env = await client.post("/api/test-connection", json={"base_url": p_url, "model": "m", "api_key_env": "PATH"})
+            assert tc_bad_env.status == 400
+
+            # Upload Logs: 1 valid line + 1 malformed line imports valid line and reports skipped line number (no HTTP 500!)
+            mixed_jsonl = '{"prompt":"valid row","response":"ok"}\n{this is broken json\n'
+            up_mix = await client.post("/api/upload", json={"filename": "mixed.jsonl", "content": mixed_jsonl, "run_replay": False})
+            assert up_mix.status == 200
+            up_mix_data = await up_mix.json()
+            assert up_mix_data["imported"] == 1
+            assert up_mix_data["skipped"] == 1
+            assert any("Line 2" in w for w in up_mix_data["warnings"])
+
+            # Upload Logs: completely malformed file returns HTTP 400 with line number (never HTTP 500!)
+            up_bad = await client.post("/api/upload", json={"filename": "bad.jsonl", "content": "{broken json", "run_replay": False})
+            assert up_bad.status == 400
+            assert "Line 1" in (await up_bad.json())["error"]
+    finally:
+        p_srv.shutdown()
+        p_srv.server_close()
+        store.close()

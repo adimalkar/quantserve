@@ -28,11 +28,14 @@ from quantserve.shadow.anthropic import (
     is_anthropic_endpoint,
 )
 from quantserve.shadow.config import (
+    MODEL_PRICING_PER_1M,
     PROVIDER_PRESETS,
     EndpointTarget,
     ShadowConfig,
     discover_local_servers,
     estimate_cost_usd,
+    is_private_or_local_url,
+    lookup_model_pricing,
     normalize_v1_url,
     openrouter_extra_headers,
     redact_payload,
@@ -45,6 +48,7 @@ from quantserve.shadow.replay import (
     call_candidate_once,
     mirror_capture_to_candidates,
     parse_uploaded_logs,
+    parse_uploaded_logs_with_errors,
     replay_captures,
 )
 from quantserve.shadow.store import CaptureStore, extract_forwarded_request_params, make_cache_key
@@ -528,11 +532,12 @@ def create_shadow_app(
                     return aux_resp
 
         # 4. Auto Prompt-Cache Breakpoints (for OpenRouter anthropic/* and google/* models)
+        openai_bp_injected = 0
         if cfg.auto_prompt_cache:
-            upstream_body, injected = inject_prompt_cache_breakpoints(upstream_body, "openai", v1_url, req_model)
-            if injected > 0:
+            upstream_body, openai_bp_injected = inject_prompt_cache_breakpoints(upstream_body, "openai", v1_url, req_model)
+            if openai_bp_injected > 0:
                 state.store.record_savings_event(
-                    "prompt_cache_injected", tokens_saved=0, model=req_model, detail=f"{injected} OpenRouter breakpoints"
+                    "prompt_cache_injected", tokens_saved=0, model=req_model, detail=f"{openai_bp_injected} OpenRouter breakpoints"
                 )
 
         # Gradual Canary Traffic Split (0.0 = pure Shadow Mode, >0.0 = live canary with auto-fallback)
@@ -807,7 +812,9 @@ def create_shadow_app(
         comp_tok = int(usage.get("completion_tokens") or 0)
         cached_tok = int(((usage.get("prompt_tokens_details") or {}).get("cached_tokens")) or 0)
         if cached_tok > 0:
-            state.store.record_savings_event("prompt_cache_read", tokens_saved=cached_tok, model=req_model)
+            # Only attribute cache-read tokens to QuantServe savings when QuantServe injected breakpoints.
+            ev_type = "prompt_cache_read" if openai_bp_injected > 0 else "provider_cache_read"
+            state.store.record_savings_event(ev_type, tokens_saved=cached_tok, model=req_model)
         full_content = str((msg or {}).get("content") or "")
         full_tools = (msg or {}).get("tool_calls") or []
         if not isinstance(full_tools, list):
@@ -1003,11 +1010,12 @@ def create_shadow_app(
 
         # 4. Auto Prompt-Cache Breakpoints (native Anthropic ephemeral cache_control)
         upstream_anth_body = body
+        anth_bp_injected = 0
         if cfg.auto_prompt_cache:
-            upstream_anth_body, injected = inject_prompt_cache_breakpoints(body, "anthropic", primary_base, req_model)
-            if injected > 0:
+            upstream_anth_body, anth_bp_injected = inject_prompt_cache_breakpoints(body, "anthropic", primary_base, req_model)
+            if anth_bp_injected > 0:
                 state.store.record_savings_event(
-                    "prompt_cache_injected", tokens_saved=0, model=req_model, detail=f"{injected} Anthropic breakpoints"
+                    "prompt_cache_injected", tokens_saved=0, model=req_model, detail=f"{anth_bp_injected} Anthropic breakpoints"
                 )
 
         # --- Anthropic SSE Streaming pass-through ---
@@ -1171,7 +1179,8 @@ def create_shadow_app(
         data = upstream_resp.json()
         cache_read_in = int(((data.get("usage") or {}).get("cache_read_input_tokens")) or 0)
         if cache_read_in > 0:
-            state.store.record_savings_event("prompt_cache_read", tokens_saved=cache_read_in, model=req_model)
+            ev_type = "prompt_cache_read" if anth_bp_injected > 0 else "provider_cache_read"
+            state.store.record_savings_event(ev_type, tokens_saved=cache_read_in, model=req_model)
         full_content, full_tools, in_tok, out_tok = extract_anthropic_response(data)
         p_cost = estimate_cost_usd(req_model, primary_base, in_tok, out_tok, primary.input_price_per_1m, primary.output_price_per_1m)
         if anth_cache_key:
@@ -1234,12 +1243,23 @@ def create_shadow_app(
         summary = state.store.get_summary(candidate_label=cand, monthly_volume=max(100, vol))
         summary["primary_label"] = state.config.primary.label
         summary["primary_model"] = state.config.primary.model
+        summary["configured_candidates"] = [c.label for c in state.config.candidates]
         summary["proxy_url"] = f"http://{state.config.host}:{state.config.port}/v1"
         summary["max_daily_spend_usd"] = state.config.max_daily_spend_usd
         summary["sample_rate"] = state.config.sample_rate
         summary["canary_weight"] = state.config.canary_weight
         summary["canary_fallback_to_primary"] = state.config.canary_fallback_to_primary
         summary["redact_pii"] = state.config.redact_pii
+        # Check live configured primary pricing even before traffic arrives (or if custom price now configured)
+        _p_rates, p_price_src = lookup_model_pricing(
+            state.config.primary.model,
+            state.config.primary.base_url,
+            state.config.primary.input_price_per_1m,
+            state.config.primary.output_price_per_1m,
+        )
+        summary["primary_pricing_source"] = p_price_src
+        if state.config.candidates:
+            summary.setdefault("candidate_is_local", is_private_or_local_url(state.config.candidates[0].base_url))
         return web.json_response(summary)
 
     async def api_captures(request: web.Request) -> web.Response:
@@ -1285,6 +1305,89 @@ def create_shadow_app(
             {
                 "config": state.config.model_dump(mode="json"),
                 "presets": PROVIDER_PRESETS,
+                "pricing_catalog": {k: [v[0], v[1]] for k, v in MODEL_PRICING_PER_1M.items()},
+            }
+        )
+
+    async def api_test_connection(request: web.Request) -> web.Response:
+        """Probe an endpoint's /v1/models reachability, model presence, and env-var availability (no secrets returned)."""
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "Request body must be a JSON object"}, status=400)
+
+        base_url = str(body.get("base_url") or "").strip()
+        model = str(body.get("model") or "").strip()
+        api_key_env = str(body.get("api_key_env") or "").strip()
+        if not base_url:
+            return web.json_response({"ok": False, "error": "base_url is required"}, status=400)
+        parsed = urlparse(base_url)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            return web.json_response({"ok": False, "error": "base_url must be a valid http(s) URL"}, status=400)
+
+        env_err = _validate_api_key_env_name(api_key_env)
+        if env_err:
+            return web.json_response({"ok": False, "error": env_err}, status=400)
+
+        env_var_set = bool(os.environ.get(api_key_env)) if api_key_env else True
+        is_local = is_private_or_local_url(base_url)
+        is_anth = is_anthropic_endpoint(base_url)
+        v1_url = normalize_v1_url(base_url)
+        headers: Dict[str, str] = openrouter_extra_headers(base_url)
+        api_key = os.environ.get(api_key_env) if api_key_env else None
+        if is_anth:
+            headers["anthropic-version"] = ANTHROPIC_DEFAULT_VERSION
+            if api_key:
+                headers["x-api-key"] = api_key
+            probe_url = f"{base_url.rstrip('/')}/v1/models" if not base_url.rstrip("/").endswith("/v1") else f"{base_url.rstrip('/')}/models"
+        else:
+            if api_key:
+                headers["Authorization"] = f"Bearer {api_key}"
+            probe_url = f"{v1_url}/models"
+
+        models_found: List[str] = []
+        reachable = False
+        http_status: Optional[int] = None
+        err_msg: Optional[str] = None
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(6.0, connect=3.0)) as client:
+                resp = await client.get(probe_url, headers=headers)
+                http_status = resp.status_code
+                if resp.status_code == 200:
+                    reachable = True
+                    try:
+                        payload = resp.json()
+                        data_items = payload.get("data") or []
+                        models_found = [str(it["id"]) for it in data_items if isinstance(it, dict) and "id" in it][:50]
+                    except Exception:
+                        models_found = []
+                elif resp.status_code in {401, 403}:
+                    err_msg = f"Authentication failed (HTTP {resp.status_code}) — check {api_key_env or 'API key'}"
+                else:
+                    err_msg = f"Endpoint returned HTTP {resp.status_code}"
+        except Exception as exc:
+            err_msg = f"Connection failed: {type(exc).__name__}: {exc}"
+
+        model_found: Optional[bool] = None
+        if reachable and models_found and model:
+            model_found = model in models_found
+
+        rates, price_src = lookup_model_pricing(model, base_url)
+        return web.json_response(
+            {
+                "ok": reachable and (env_var_set or is_local),
+                "reachable": reachable,
+                "http_status": http_status,
+                "env_var": api_key_env or None,
+                "env_var_set": env_var_set,
+                "is_local": is_local,
+                "models": models_found,
+                "model_found": model_found,
+                "pricing_source": price_src,
+                "catalog_prices": list(rates) if rates is not None else None,
+                "error": err_msg if err_msg else (None if (env_var_set or is_local) else f"Environment variable '{api_key_env}' is not set"),
             }
         )
 
@@ -1410,13 +1513,19 @@ def create_shadow_app(
         return web.json_response({"ok": True, "capture_id": cid, "detail": state.store.get_capture_detail(cid)})
 
     async def api_upload(request: web.Request) -> web.Response:
-        body = await request.json()
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON request body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "Upload payload must be a JSON object"}, status=400)
         filename = str(body.get("filename") or "upload.jsonl")
         content = str(body.get("content") or "")
         run_replay = bool(body.get("run_replay", True))
-        rows = parse_uploaded_logs(content, filename=filename)
+        rows, warnings = parse_uploaded_logs_with_errors(content, filename=filename)
         if not rows:
-            return web.json_response({"error": "No valid rows found in uploaded file"}, status=400)
+            detail = "; ".join(warnings[:3]) if warnings else "No valid rows found in uploaded file (expected JSONL with 'messages'/'prompt' or CSV with 'prompt' column)."
+            return web.json_response({"error": detail, "warnings": warnings[:10]}, status=400)
 
         inserted_ids: List[str] = []
         for row in rows:
@@ -1449,7 +1558,15 @@ def create_shadow_app(
                 candidate=state.config.candidates[0],
                 limit=len(inserted_ids),
             )
-        return web.json_response({"ok": True, "imported": len(inserted_ids), "replay": replay_res})
+        return web.json_response(
+            {
+                "ok": True,
+                "imported": len(inserted_ids),
+                "skipped": len(warnings),
+                "warnings": warnings[:10],
+                "replay": replay_res,
+            }
+        )
 
     async def api_replay(request: web.Request) -> web.Response:
         body = await request.json()
@@ -1561,6 +1678,7 @@ def create_shadow_app(
     app.router.add_post("/api/captures/{capture_id}/verdict", api_verdict)
     app.router.add_get("/api/config", api_get_config)
     app.router.add_post("/api/config", api_set_config)
+    app.router.add_post("/api/test-connection", api_test_connection)
     app.router.add_get("/api/discover", api_discover)
     app.router.add_post("/api/playground", api_playground)
     app.router.add_post("/api/upload", api_upload)

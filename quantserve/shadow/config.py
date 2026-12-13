@@ -17,12 +17,17 @@ import yaml
 # Reference token pricing (USD per 1M tokens: input_usd, output_usd).
 # Local servers (localhost / 127.0.0.1) automatically default to (0.0, 0.0) unless overridden.
 MODEL_PRICING_PER_1M: Dict[str, Tuple[float, float]] = {
+    "gpt-5-nano": (0.05, 0.40),
+    "gpt-5-mini": (0.25, 2.00),
+    "gpt-5": (1.25, 10.00),
     "gpt-4o-mini": (0.15, 0.60),
     "gpt-4o": (2.50, 10.00),
     "gpt-4.1-nano": (0.10, 0.40),
     "gpt-4.1-mini": (0.40, 1.60),
     "gpt-4.1": (2.00, 8.00),
+    "o4-mini": (1.10, 4.40),
     "o3-mini": (1.10, 4.40),
+    "o3": (2.00, 8.00),
     "o1": (15.00, 60.00),
     "claude-3-5-haiku": (0.80, 4.00),
     "claude-haiku-4": (1.00, 5.00),
@@ -30,17 +35,26 @@ MODEL_PRICING_PER_1M: Dict[str, Tuple[float, float]] = {
     "claude-3-7-sonnet": (3.00, 15.00),
     "claude-sonnet-4": (3.00, 15.00),
     "claude-opus-4": (15.00, 75.00),
+    "deepseek-flash": (0.14, 0.28),
+    "deepseek-v4-pro": (0.55, 2.19),
+    "deepseek-reasoner": (0.55, 2.19),
     "deepseek-r1": (0.55, 2.19),
     "deepseek-v3": (0.27, 1.10),
     "deepseek-chat": (0.27, 1.10),
+    "gemini-2.5-flash-lite": (0.10, 0.40),
     "gemini-2.5-flash": (0.15, 0.60),
     "gemini-2.5-pro": (1.25, 10.00),
+    "qwen3-235b": (0.30, 1.20),
+    "qwen3-32b": (0.20, 0.60),
+    "qwen3-30b": (0.10, 0.30),
+    "qwen3-14b": (0.08, 0.24),
+    "qwen3-8b": (0.06, 0.18),
     "qwen2.5-72b": (0.40, 1.20),
     "qwen2.5-32b": (0.20, 0.60),
     "qwen2.5-14b": (0.12, 0.35),
     "qwen2.5-7b": (0.06, 0.18),
-    "qwen3-32b": (0.20, 0.60),
-    "qwen3-8b": (0.06, 0.18),
+    "llama-4-maverick": (0.20, 0.60),
+    "llama-4-scout": (0.11, 0.34),
     "llama-3.3-70b": (0.40, 1.20),
     "llama-3.1-70b": (0.40, 1.20),
     "llama-3.1-8b": (0.05, 0.15),
@@ -48,17 +62,17 @@ MODEL_PRICING_PER_1M: Dict[str, Tuple[float, float]] = {
 }
 
 PROVIDER_PRESETS: List[Dict[str, str]] = [
-    {"name": "OpenAI", "base_url": "https://api.openai.com/v1", "api_key_env": "OPENAI_API_KEY"},
-    {"name": "Anthropic (Claude)", "base_url": "https://api.anthropic.com", "api_key_env": "ANTHROPIC_API_KEY"},
-    {"name": "OpenRouter", "base_url": "https://openrouter.ai/api/v1", "api_key_env": "OPENROUTER_API_KEY"},
-    {"name": "DeepSeek", "base_url": "https://api.deepseek.com/v1", "api_key_env": "DEEPSEEK_API_KEY"},
-    {"name": "Groq", "base_url": "https://api.groq.com/openai/v1", "api_key_env": "GROQ_API_KEY"},
-    {"name": "Together AI", "base_url": "https://api.together.xyz/v1", "api_key_env": "TOGETHER_API_KEY"},
-    {"name": "Fireworks AI", "base_url": "https://api.fireworks.ai/inference/v1", "api_key_env": "FIREWORKS_API_KEY"},
-    {"name": "Ollama (Local)", "base_url": "http://127.0.0.1:11434/v1", "api_key_env": ""},
-    {"name": "vLLM (Local)", "base_url": "http://127.0.0.1:8000/v1", "api_key_env": ""},
-    {"name": "SGLang (Local)", "base_url": "http://127.0.0.1:30000/v1", "api_key_env": ""},
-    {"name": "llama.cpp (Local)", "base_url": "http://127.0.0.1:8081/v1", "api_key_env": ""},
+    {"name": "OpenAI", "base_url": "https://api.openai.com/v1", "api_key_env": "OPENAI_API_KEY", "default_model": "gpt-4o"},
+    {"name": "Anthropic (Claude)", "base_url": "https://api.anthropic.com", "api_key_env": "ANTHROPIC_API_KEY", "default_model": "claude-sonnet-4-5"},
+    {"name": "OpenRouter", "base_url": "https://openrouter.ai/api/v1", "api_key_env": "OPENROUTER_API_KEY", "default_model": "anthropic/claude-sonnet-4"},
+    {"name": "DeepSeek", "base_url": "https://api.deepseek.com/v1", "api_key_env": "DEEPSEEK_API_KEY", "default_model": "deepseek-chat"},
+    {"name": "Groq", "base_url": "https://api.groq.com/openai/v1", "api_key_env": "GROQ_API_KEY", "default_model": "llama-3.3-70b-versatile"},
+    {"name": "Together AI", "base_url": "https://api.together.xyz/v1", "api_key_env": "TOGETHER_API_KEY", "default_model": "meta-llama/Llama-3.3-70B-Instruct-Turbo"},
+    {"name": "Fireworks AI", "base_url": "https://api.fireworks.ai/inference/v1", "api_key_env": "FIREWORKS_API_KEY", "default_model": "accounts/fireworks/models/deepseek-v3"},
+    {"name": "Ollama (Local)", "base_url": "http://127.0.0.1:11434/v1", "api_key_env": "", "default_model": "qwen2.5:14b"},
+    {"name": "vLLM (Local)", "base_url": "http://127.0.0.1:8000/v1", "api_key_env": "", "default_model": "Qwen/Qwen2.5-14B-Instruct"},
+    {"name": "SGLang (Local)", "base_url": "http://127.0.0.1:30000/v1", "api_key_env": "", "default_model": "Qwen/Qwen2.5-14B-Instruct"},
+    {"name": "llama.cpp / llama-swap (Local)", "base_url": "http://127.0.0.1:8081/v1", "api_key_env": "", "default_model": "local-model"},
 ]
 
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
@@ -122,6 +136,32 @@ def openrouter_extra_headers(base_url: str) -> Dict[str, str]:
     return {}
 
 
+def lookup_model_pricing(
+    model: str,
+    base_url: str,
+    input_price_per_1m: Optional[float] = None,
+    output_price_per_1m: Optional[float] = None,
+) -> Tuple[Optional[Tuple[float, float]], str]:
+    """Resolve (input_usd_per_1m, output_usd_per_1m) and source ('custom'|'local'|'catalog'|'unknown')."""
+    if input_price_per_1m is not None or output_price_per_1m is not None:
+        return (float(input_price_per_1m or 0.0), float(output_price_per_1m or 0.0)), "custom"
+
+    if is_private_or_local_url(base_url):
+        return (0.0, 0.0), "local"
+
+    m_lower = (model or "").strip().lower()
+    # Longest key first so gpt-4o-mini beats gpt-4o. A key counts only as a
+    # whole segment (o1 matches openai/o1 and o1-2024-12-17, not demo1), while
+    # keys ending in a numeric version segment also allow dotted suffixes like
+    # anthropic/claude-sonnet-4.5.
+    for key in sorted(MODEL_PRICING_PER_1M.keys(), key=len, reverse=True):
+        version_suffix = r"(?:\.\d+)*" if re.search(r"[-_]\d+(?:\.\d+)*$", key) else ""
+        if re.search(rf"(?:^|[/:\-_]){re.escape(key)}{version_suffix}(?:$|[/:\-_])", m_lower):
+            return MODEL_PRICING_PER_1M[key], "catalog"
+
+    return None, "unknown"
+
+
 def estimate_cost_usd(
     model: str,
     base_url: str,
@@ -131,26 +171,11 @@ def estimate_cost_usd(
     output_price_per_1m: Optional[float] = None,
 ) -> float:
     """Estimate USD cost for a completion using custom rates, model catalog, or $0 for local servers."""
-    if input_price_per_1m is not None or output_price_per_1m is not None:
-        in_p = input_price_per_1m or 0.0
-        out_p = output_price_per_1m or 0.0
-        return round((prompt_tokens * in_p + completion_tokens * out_p) / 1_000_000.0, 6)
-
-    if is_local_url(base_url):
+    rates, _source = lookup_model_pricing(model, base_url, input_price_per_1m, output_price_per_1m)
+    if rates is None:
         return 0.0
-
-    m_lower = model.strip().lower()
-    # Longest key first so gpt-4o-mini beats gpt-4o. A key counts only as a
-    # whole segment (o1 matches openai/o1 and o1-2024-12-17, not demo1), while
-    # keys ending in a numeric version segment also allow dotted suffixes like
-    # anthropic/claude-sonnet-4.5.
-    for key in sorted(MODEL_PRICING_PER_1M.keys(), key=len, reverse=True):
-        version_suffix = r"(?:\.\d+)*" if re.search(r"[-_]\d+(?:\.\d+)*$", key) else ""
-        if re.search(rf"(?:^|[/:\-_]){re.escape(key)}{version_suffix}(?:$|[/:\-_])", m_lower):
-            in_p, out_p = MODEL_PRICING_PER_1M[key]
-            return round((prompt_tokens * in_p + completion_tokens * out_p) / 1_000_000.0, 6)
-
-    return 0.0
+    in_p, out_p = rates
+    return round((prompt_tokens * in_p + completion_tokens * out_p) / 1_000_000.0, 6)
 
 
 def redact_pii_text(text: str) -> str:
@@ -286,12 +311,19 @@ async def _probe_single_local(name: str, base_url: str, timeout_s: float = 0.45)
             resp = await client.get(f"{v1}/models")
             if resp.status_code == 200:
                 payload = resp.json()
+                data_items = payload.get("data") or []
                 models = [
                     str(item["id"])
-                    for item in (payload.get("data") or [])
+                    for item in data_items
                     if isinstance(item, dict) and "id" in item
                 ]
-                return {"name": name, "base_url": v1, "models": models, "status": "online"}
+                detected_name = name
+                # Detect llama-swap cleanly when it serves multiple models or identifies itself
+                owners = {str(item.get("owned_by") or "").lower() for item in data_items if isinstance(item, dict)}
+                srv_hdr = str(resp.headers.get("server") or "").lower()
+                if "llama-swap" in owners or "llama-swap" in srv_hdr or (name == "llama.cpp" and len(models) > 1):
+                    detected_name = "llama-swap"
+                return {"name": detected_name, "base_url": v1, "models": models, "status": "online"}
     except Exception:
         return None
     return None

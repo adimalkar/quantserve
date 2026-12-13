@@ -178,7 +178,12 @@ html, body {
 }
 .dropdown-menu button:hover { background: var(--surface-3); }
 .dropdown-menu hr { border: 0; border-top: 1px solid var(--border); margin: 6px 0; }
+.dropdown-section-label { font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); padding: 2px 10px 4px; font-weight: 700; }
 .dropdown-menu .danger-item { color: var(--red); }
+.price-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.test-conn-row { display: flex; align-items: center; gap: 8px; margin-top: 6px; flex-wrap: wrap; }
+.conn-status { font-size: 11.5px; font-family: var(--mono); color: var(--muted); }
+.link-btn { background: none; border: 0; padding: 0; color: var(--accent); text-decoration: underline; cursor: pointer; font: inherit; }
 
 /* KPI Strip */
 .kpi-strip {

@@ -296,12 +296,19 @@ class CaptureStore:
     def get_savings_summary(self) -> Dict[str, Any]:
         today = _utc_today()
         with self._lock:
+            # Exclude passive provider-native cache reads (`provider_cache_read`) so DeepSeek/OpenAI
+            # automatic cache hits are never inflated into QuantServe-attributed savings.
             totals = self._conn.execute(
-                "SELECT COALESCE(SUM(tokens_saved), 0) AS t, COALESCE(SUM(cost_saved_usd), 0.0) AS c FROM savings_ledger"
+                "SELECT COALESCE(SUM(tokens_saved), 0) AS t, COALESCE(SUM(cost_saved_usd), 0.0) AS c "
+                "FROM savings_ledger WHERE event_type != 'provider_cache_read'"
             ).fetchone()
             today_row = self._conn.execute(
-                "SELECT COALESCE(SUM(tokens_saved), 0) AS t, COALESCE(SUM(cost_saved_usd), 0.0) AS c FROM savings_ledger WHERE day = ?",
+                "SELECT COALESCE(SUM(tokens_saved), 0) AS t, COALESCE(SUM(cost_saved_usd), 0.0) AS c "
+                "FROM savings_ledger WHERE day = ? AND event_type != 'provider_cache_read'",
                 (today,),
+            ).fetchone()
+            prov_row = self._conn.execute(
+                "SELECT COALESCE(SUM(tokens_saved), 0) AS t FROM savings_ledger WHERE event_type = 'provider_cache_read'"
             ).fetchone()
             counts = {
                 str(r["event_type"]): int(r["cnt"])
@@ -318,6 +325,7 @@ class CaptureStore:
             "total_cost_saved_usd": round(float(totals["c"] or 0.0), 4),
             "today_tokens_saved": int(today_row["t"] or 0),
             "today_cost_saved_usd": round(float(today_row["c"] or 0.0), 4),
+            "provider_cached_tokens": int(prov_row["t"] or 0),
             "primary_cache_hits": counts.get("primary_cache_hit", 0),
             "loops_blocked": counts.get("loop_blocked", 0),
             "auxiliary_offloads": counts.get("auxiliary_offload", 0),
@@ -763,8 +771,9 @@ class CaptureStore:
                 rows = self._conn.execute(
                     """
                     SELECT
-                        c.id AS capture_id, c.primary_model, c.primary_e2e_ms, c.primary_cost_usd,
-                        s.candidate_label, s.candidate_model, s.e2e_ms AS cand_e2e_ms,
+                        c.id AS capture_id, c.primary_model, c.primary_url, c.primary_e2e_ms,
+                        c.primary_cost_usd, c.primary_prompt_tokens, c.primary_completion_tokens,
+                        s.candidate_label, s.candidate_model, s.candidate_url, s.e2e_ms AS cand_e2e_ms,
                         s.cost_usd AS cand_cost_usd, s.diff_status, s.failure_type,
                         s.diff_details_json, s.human_verdict, s.from_cache,
                         s.status AS cand_http_status, s.error AS cand_error
@@ -778,6 +787,8 @@ class CaptureStore:
             else:
                 rows = []
 
+        from quantserve.shadow.config import is_private_or_local_url, lookup_model_pricing
+
         matched = 0
         slow_matches = 0
         diverged = 0
@@ -790,6 +801,10 @@ class CaptureStore:
         c_e2es: List[float] = []
         p_costs: List[float] = []
         c_costs: List[float] = []
+        primary_models_seen: List[str] = []
+        primary_urls_seen: List[str] = []
+        candidate_urls_seen: List[str] = []
+        primary_zero_cost_remote_tokens = 0
 
         json_total, json_ok = 0, 0
         tool_total, tool_ok = 0, 0
@@ -820,6 +835,22 @@ class CaptureStore:
                 c_e2es.append(float(r["cand_e2e_ms"]))
             p_costs.append(float(r["primary_cost_usd"] or 0.0))
             c_costs.append(float(r["cand_cost_usd"] or 0.0))
+            p_model = str(r["primary_model"] or "")
+            p_url = str(r["primary_url"] or "")
+            c_url = str(r["candidate_url"] or "")
+            if p_model:
+                primary_models_seen.append(p_model)
+            if p_url:
+                primary_urls_seen.append(p_url)
+            if c_url:
+                candidate_urls_seen.append(c_url)
+            if (
+                float(r["primary_cost_usd"] or 0.0) == 0.0
+                and p_url
+                and not is_private_or_local_url(p_url)
+                and not p_url.startswith("uploaded://")
+            ):
+                primary_zero_cost_remote_tokens += int(r["primary_prompt_tokens"] or 0) + int(r["primary_completion_tokens"] or 0)
 
             if ft in {"broken_json", "missing_json_key", "json_type_mismatch", "json_value_mismatch"}:
                 json_total += 1
@@ -863,6 +894,19 @@ class CaptureStore:
             else 0.0
         )
 
+        # Detect when a non-local primary model had unknown pricing (never show misleading green "$0.00 saved")
+        observed_p_model = primary_models_seen[0] if primary_models_seen else None
+        observed_p_url = primary_urls_seen[0] if primary_urls_seen else ""
+        observed_c_url = candidate_urls_seen[0] if candidate_urls_seen else ""
+        candidate_is_local = bool(observed_c_url and is_private_or_local_url(observed_c_url))
+        primary_pricing_unknown = False
+        pricing_note: Optional[str] = None
+        if compared > 0 and est_primary_monthly == 0.0 and observed_p_url and not is_private_or_local_url(observed_p_url) and not observed_p_url.startswith("uploaded://"):
+            _rates, p_src = lookup_model_pricing(observed_p_model or "", observed_p_url)
+            if p_src == "unknown" or primary_zero_cost_remote_tokens > 0:
+                primary_pricing_unknown = True
+                pricing_note = f"Pricing unknown for {observed_p_model or 'primary model'} — set price in Configure or quantserve.yaml"
+
         p_p95 = round(percentile(p_e2es, 95), 1) if p_e2es else None
         c_p95 = round(percentile(c_e2es, 95), 1) if c_e2es else None
         speedup = round(p_p95 / c_p95, 2) if (p_p95 and c_p95 and c_p95 > 0) else None
@@ -890,7 +934,9 @@ class CaptureStore:
             verdict_parts.append(f"Correct {matched}/{compared} ({parity_pct:.1f}%)")
             if latency_summary:
                 verdict_parts.append(latency_summary)
-            if est_primary_monthly > 0:
+            if primary_pricing_unknown:
+                verdict_parts.append("pricing unknown")
+            elif est_primary_monthly > 0:
                 if est_monthly_savings >= 0:
                     verdict_parts.append(f"saves ${est_monthly_savings:,.2f}/mo")
                 else:
@@ -926,6 +972,10 @@ class CaptureStore:
             "est_candidate_monthly_usd": est_candidate_monthly,
             "est_monthly_savings_usd": est_monthly_savings,
             "savings_pct": savings_pct,
+            "primary_pricing_unknown": primary_pricing_unknown,
+            "pricing_note": pricing_note,
+            "candidate_is_local": candidate_is_local,
+            "observed_primary_model": observed_p_model,
             "today_shadow_spend_usd": round(self.get_today_spend_usd(), 4),
             "failure_clusters": sorted_clusters,
             "structural_issues": {"json_failures": json_total, "tool_failures": tool_total},

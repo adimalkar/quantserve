@@ -1753,22 +1753,28 @@ def create_shadow_app(
         q = request.query.get("q") or None
         limit = min(200, max(1, int(request.query.get("limit", "50"))))
         offset = max(0, int(request.query.get("offset", "0")))
-        return web.json_response(
-            state.store.list_captures(
-                candidate_label=cand,
-                status_filter=status_filter,
-                failure_type=failure_type,
-                query=q,
-                limit=limit,
-                offset=offset,
-            )
+        res = state.store.list_captures(
+            candidate_label=cand,
+            status_filter=status_filter,
+            failure_type=failure_type,
+            query=q,
+            limit=limit,
+            offset=offset,
         )
+        for item in res["items"]:
+            pos = state.queue_position(item["id"])
+            item["queue_position"] = pos
+            if pos is not None and item.get("diff_status") == "pending":
+                item["failure_type"] = "running" if pos == 0 else f"queued ({pos} ahead)"
+        return web.json_response(res)
 
     async def api_capture_detail(request: web.Request) -> web.Response:
         cid = request.match_info["capture_id"]
         detail = state.store.get_capture_detail(cid)
         if not detail:
             return web.json_response({"error": f"Capture '{cid}' not found"}, status=404)
+        detail["queue_position"] = state.queue_position(cid)
+        detail["queued_count"] = len(state._queued_captures)
         return web.json_response(detail)
 
     async def api_verdict(request: web.Request) -> web.Response:

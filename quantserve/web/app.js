@@ -284,7 +284,10 @@
     list.innerHTML = items.map((it) => {
       const sel = it.id === state.selectedId ? " selected" : "";
       const verdictIcon = it.human_verdict === "acceptable" ? " 👍" : (it.human_verdict === "regression" ? " 👎" : "");
-      const latTxt = it.candidate_e2e_ms ? `${Math.round(it.primary_e2e_ms || 0)}→${Math.round(it.candidate_e2e_ms)}ms` : "pending";
+      const qPos = it.queue_position;
+      const latTxt = it.candidate_e2e_ms
+        ? `${Math.round(it.primary_e2e_ms || 0)}→${Math.round(it.candidate_e2e_ms)}ms`
+        : (qPos === 0 ? "running…" : (qPos > 0 ? `queued (${qPos} ahead)` : "pending"));
       return `
         <div class="capture-row${sel}" data-id="${esc(it.id)}" role="option" aria-selected="${it.id === state.selectedId}">
           <div class="row-top">
@@ -354,7 +357,9 @@
 
     $("detail-id").textContent = detail.id;
     const badge = $("detail-failure-badge");
-    badge.textContent = cand ? cand.failure_type : "pending";
+    const qPos = detail.queue_position;
+    const isQueued = !cand && qPos !== null && qPos !== undefined;
+    badge.textContent = cand ? cand.failure_type : (isQueued ? (qPos === 0 ? "running" : `queued (${qPos} ahead)`) : "pending");
     badge.className = `status-badge ${effStatus}`;
     $("detail-cache-badge").classList.toggle("hidden", !(cand && cand.from_cache));
 
@@ -379,12 +384,14 @@
 
     // Side-by-side Primary vs Candidate
     $("primary-model-tag").textContent = `${detail.primary.model}`;
-    $("candidate-model-tag").textContent = cand ? `${cand.model}` : "not mirrored";
+    $("candidate-model-tag").textContent = cand ? `${cand.model}` : (isQueued ? "queued" : "not mirrored");
     const missingKeys = (cand && cand.diff_details && cand.diff_details.json_diff && cand.diff_details.json_diff.missing_keys) || [];
     $("primary-output").innerHTML = formatOutputBlock(detail.primary.content, detail.primary.tool_calls);
     $("candidate-output").innerHTML = cand
       ? (cand.error ? `<span style="color:var(--red);">${esc(cand.error)}</span>` : formatOutputBlock(cand.content, cand.tool_calls, missingKeys))
-      : `<div class="mono-muted">Pending — no candidate output yet. Click <strong>Replay Diverged Cases</strong> or <button type="button" id="btn-replay-pending-inline" class="btn btn-sm btn-secondary" style="margin-left:6px;">Replay All Now</button> to test.</div>`;
+      : (isQueued
+          ? `<div class="mono-muted">${qPos === 0 ? "Queued — running on candidate now…" : `Queued — ${qPos} ahead of this one.`} Updates automatically when ready.</div>`
+          : `<div class="mono-muted">Pending — no candidate output yet. Click <strong>Replay Diverged Cases</strong> or <button type="button" id="btn-replay-pending-inline" class="btn btn-sm btn-secondary" style="margin-left:6px;">Replay All Now</button> to test.</div>`);
     const repPendingBtn = $("btn-replay-pending-inline");
     if (repPendingBtn) {
       repPendingBtn.addEventListener("click", async () => {

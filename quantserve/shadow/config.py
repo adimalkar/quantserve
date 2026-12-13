@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import ipaddress
 import os
 from pathlib import Path
 import re
@@ -75,6 +76,25 @@ def is_local_url(base_url: str) -> bool:
     try:
         host = (urlparse(base_url).hostname or "").lower()
         return host in _LOCAL_HOSTS
+    except ValueError:
+        return False
+
+
+def is_private_or_local_url(base_url: str) -> bool:
+    """Return True for loopback, RFC1918/private LAN IPs, Tailscale CGNAT, or .local hosts."""
+    if is_local_url(base_url):
+        return True
+    try:
+        host = (urlparse(base_url).hostname or "").lower()
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if host.endswith(".local") or host.endswith(".internal") or host.endswith(".lan"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return bool(ip.is_loopback or ip.is_private or ip.is_link_local)
     except ValueError:
         return False
 
@@ -163,6 +183,19 @@ class EndpointTarget(BaseModel):
     api_key: Optional[str] = Field(default=None, exclude=True)
     input_price_per_1m: Optional[float] = None
     output_price_per_1m: Optional[float] = None
+    max_concurrency: Optional[int] = Field(default=None, ge=1, le=64)
+    max_queue: int = Field(default=32, ge=0, le=1000)
+    timeout_s: Optional[float] = Field(default=None, ge=0.1, le=3600.0)
+
+    def resolved_max_concurrency(self) -> int:
+        if self.max_concurrency is not None:
+            return max(1, int(self.max_concurrency))
+        return 1 if is_private_or_local_url(self.base_url) else 4
+
+    def resolved_timeout_s(self, default_timeout_s: float = 120.0) -> float:
+        if self.timeout_s is not None:
+            return float(self.timeout_s)
+        return float(default_timeout_s)
 
     def resolved_api_key(self, fallback_header: Optional[str] = None) -> Optional[str]:
         if self.api_key:
@@ -201,6 +234,8 @@ class ShadowConfig(BaseModel):
         ]
     )
     sample_rate: float = Field(default=1.0, ge=0.0, le=1.0)
+    shadow_every_n: int = Field(default=1, ge=1, le=1000)
+    candidate_timeout_s: float = Field(default=120.0, ge=0.1, le=3600.0)
     canary_weight: float = Field(default=0.0, ge=0.0, le=1.0)
     canary_fallback_to_primary: bool = True
     max_daily_spend_usd: float = Field(default=2.0, ge=0.0)

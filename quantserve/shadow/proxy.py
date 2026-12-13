@@ -41,6 +41,7 @@ from quantserve.shadow.config import (
 from quantserve.shadow.demo_data import load_demo_dataset
 from quantserve.shadow.judge import run_judge_on_ambiguous
 from quantserve.shadow.replay import (
+    CandidateConcurrencyLimiter,
     call_candidate_once,
     mirror_capture_to_candidates,
     parse_uploaded_logs,
@@ -191,6 +192,18 @@ class ShadowServerState:
         self.bg_tasks: Set[asyncio.Task[Any]] = set()
         self.loop_guard = LoopGuard(window_s=120.0)
         self.prefix_tracker = PrefixStabilityTracker()
+        self.candidate_limiter = CandidateConcurrencyLimiter()
+        self._shadow_turn_counter = 0
+
+    def should_mirror_turn(self) -> bool:
+        cfg = self.config
+        if not cfg.candidates or cfg.sample_rate <= 0.0:
+            return False
+        self._shadow_turn_counter += 1
+        every_n = max(1, int(cfg.shadow_every_n))
+        if every_n > 1 and ((self._shadow_turn_counter - 1) % every_n != 0):
+            return False
+        return random.random() <= cfg.sample_rate
 
     def spawn_background(self, coro: Any) -> asyncio.Task[Any]:
         task = asyncio.create_task(coro)
@@ -600,7 +613,7 @@ def create_shadow_app(
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
-        should_mirror = bool(cfg.candidates) and (random.random() <= cfg.sample_rate)
+        should_mirror = state.should_mirror_turn()
         t_start = time.perf_counter()
 
         # --- Streaming pass-through (zero blocking delay to caller) ---
@@ -701,6 +714,7 @@ def create_shadow_app(
                             tools=tools,
                             temperature=temperature,
                             extra_params=extra_params,
+                            limiter=state.candidate_limiter,
                         )
                     )
 
@@ -835,6 +849,7 @@ def create_shadow_app(
                     tools=tools,
                     temperature=temperature,
                     extra_params=extra_params,
+                    limiter=state.candidate_limiter,
                 )
             )
         return web.Response(
@@ -890,7 +905,7 @@ def create_shadow_app(
             anth_extra_params["stop"] = body["stop_sequences"]
         if body.get("tool_choice") is not None:
             anth_extra_params["tool_choice"] = body["tool_choice"]
-        should_mirror = bool(cfg.candidates) and (random.random() <= cfg.sample_rate)
+        should_mirror = state.should_mirror_turn()
         route_header = "primary"
         t_start = time.perf_counter()
 
@@ -1083,6 +1098,7 @@ def create_shadow_app(
                             tools=tools,
                             temperature=temperature,
                             extra_params=anth_extra_params,
+                            limiter=state.candidate_limiter,
                         )
                     )
 
@@ -1191,6 +1207,7 @@ def create_shadow_app(
                     tools=tools,
                     temperature=temperature,
                     extra_params=anth_extra_params,
+                    limiter=state.candidate_limiter,
                 )
             )
         return web.Response(
@@ -1294,6 +1311,8 @@ def create_shadow_app(
             "primary",
             "candidates",
             "sample_rate",
+            "shadow_every_n",
+            "candidate_timeout_s",
             "canary_weight",
             "canary_fallback_to_primary",
             "max_daily_spend_usd",

@@ -147,8 +147,17 @@ def compare_outputs(
     candidate_e2e_ms: Optional[float] = None,
     candidate_error: Optional[str] = None,
     tools_requested: bool = False,
+    candidate_untested_reason: Optional[str] = None,
 ) -> DiffOutcome:
     """Deterministically diff Primary vs Candidate outputs at $0 cost."""
+    if candidate_untested_reason:
+        return DiffOutcome(
+            status="untested",
+            failure_type=candidate_untested_reason,
+            similarity_score=0.0,
+            details=[candidate_error or f"Candidate untested ({candidate_untested_reason})."],
+        )
+
     if candidate_error:
         return DiffOutcome(
             status="error",

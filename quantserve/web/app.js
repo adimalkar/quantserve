@@ -112,7 +112,9 @@
       s.verdict === "REVIEW_DIVERGENCES" ? "warn" :
       s.verdict === "DO_NOT_SWITCH" ? "bad" : "neutral"
     );
-    $("kpi-sub-parity").textContent = `${s.matched}/${s.compared} matched · ${s.diverged} diverged · ${s.errors} errors`;
+    const errLabel = s.errors === 1 ? "1 error" : `${s.errors} errors`;
+    const untestedPart = s.untested > 0 ? ` · ${s.untested} untested (candidate busy/timeout)` : "";
+    $("kpi-sub-parity").textContent = `${s.matched}/${s.compared} matched · ${s.diverged} diverged · ${errLabel}${untestedPart}`;
 
     $("volume-label").textContent = fmtVol(state.monthlyVolume);
     if (s.compared > 0) {
@@ -383,7 +385,9 @@
       $("cfg-c-url").value = c0.base_url || "";
       $("cfg-c-model").value = c0.model || "";
       $("cfg-c-env").value = c0.api_key_env || "";
+      if ($("cfg-c-concurrency")) $("cfg-c-concurrency").value = c0.max_concurrency ?? "";
       $("cfg-sample").value = config.sample_rate;
+      if ($("cfg-timeout")) $("cfg-timeout").value = config.candidate_timeout_s ?? 120;
       $("cfg-canary").value = config.canary_weight ?? 0;
       $("cfg-spend").value = config.max_daily_spend_usd;
       $("cfg-fallback").checked = config.canary_fallback_to_primary !== false;
@@ -524,9 +528,11 @@
               base_url: $("cfg-c-url").value.trim(),
               model: $("cfg-c-model").value.trim(),
               api_key_env: $("cfg-c-env").value.trim(),
+              max_concurrency: $("cfg-c-concurrency") && $("cfg-c-concurrency").value ? Number($("cfg-c-concurrency").value) : null,
             },
           ],
           sample_rate: Number($("cfg-sample").value),
+          candidate_timeout_s: $("cfg-timeout") && $("cfg-timeout").value ? Number($("cfg-timeout").value) : 120,
           canary_weight: Number($("cfg-canary").value),
           canary_fallback_to_primary: $("cfg-fallback").checked,
           max_daily_spend_usd: Number($("cfg-spend").value),

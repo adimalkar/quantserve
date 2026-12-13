@@ -766,7 +766,7 @@ class CaptureStore:
                         c.id AS capture_id, c.primary_model, c.primary_e2e_ms, c.primary_cost_usd,
                         s.candidate_label, s.candidate_model, s.e2e_ms AS cand_e2e_ms,
                         s.cost_usd AS cand_cost_usd, s.diff_status, s.failure_type,
-                        s.human_verdict, s.from_cache
+                        s.human_verdict, s.from_cache, s.status AS cand_http_status, s.error AS cand_error
                     FROM shadow_results s
                     JOIN captures c ON c.id = s.capture_id
                     WHERE s.candidate_label = ?
@@ -777,10 +777,11 @@ class CaptureStore:
             else:
                 rows = []
 
-        compared = len(rows)
         matched = 0
         diverged = 0
         errors = 0
+        untested = 0
+        untested_reasons: Dict[str, int] = {}
         cache_hits = 0
         clusters: Dict[str, Dict[str, Any]] = {}
         p_e2es: List[float] = []
@@ -794,6 +795,23 @@ class CaptureStore:
         for r in rows:
             if r["from_cache"]:
                 cache_hits += 1
+
+            eff, ft = _effective_diff(r)
+            # Treat explicit `untested` rows (and legacy 429/timeout error rows) as untested,
+            # never letting candidate availability/burst issues drag down correctness parity.
+            is_untested = eff == "untested"
+            if not is_untested and eff == "error" and r["human_verdict"] is None:
+                http_st = int(r["cand_http_status"] or 0)
+                err_txt = str(r["cand_error"] or "")
+                if http_st in {429, 504} or "Timeout" in err_txt or "timed out" in err_txt.lower():
+                    is_untested = True
+                    ft = "candidate_timeout" if ("Timeout" in err_txt or "timed out" in err_txt.lower() or http_st == 504) else "candidate_busy"
+
+            if is_untested:
+                untested += 1
+                untested_reasons[ft] = untested_reasons.get(ft, 0) + 1
+                continue
+
             if r["primary_e2e_ms"] is not None:
                 p_e2es.append(float(r["primary_e2e_ms"]))
             if r["cand_e2e_ms"] is not None:
@@ -801,7 +819,6 @@ class CaptureStore:
             p_costs.append(float(r["primary_cost_usd"] or 0.0))
             c_costs.append(float(r["cand_cost_usd"] or 0.0))
 
-            eff, ft = _effective_diff(r)
             if ft in {"broken_json", "missing_json_key", "json_type_mismatch"}:
                 json_total += 1
             if ft in {"wrong_tool_name", "tool_markup_leak", "tool_arg_mismatch"}:
@@ -820,6 +837,7 @@ class CaptureStore:
                 if len(bucket["sample_ids"]) < 3:
                     bucket["sample_ids"].append(str(r["capture_id"]))
 
+        compared = matched + diverged + errors
         parity_pct = round((matched / compared) * 100.0, 1) if compared > 0 else 0.0
         avg_p_cost = (sum(p_costs) / compared) if compared > 0 else 0.0
         avg_c_cost = (sum(c_costs) / compared) if compared > 0 else 0.0
@@ -855,6 +873,8 @@ class CaptureStore:
             "matched": matched,
             "diverged": diverged,
             "errors": errors,
+            "untested": untested,
+            "untested_reasons": untested_reasons,
             "cache_hits": cache_hits,
             "parity_pct": parity_pct,
             "verdict": verdict,

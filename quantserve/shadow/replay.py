@@ -6,7 +6,7 @@ import csv
 import io
 import json
 import time
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -22,12 +22,82 @@ from quantserve.shadow.config import (
     ShadowConfig,
     estimate_cost_usd,
     is_local_url,
+    is_private_or_local_url,
     normalize_v1_url,
     openrouter_extra_headers,
     redact_payload,
 )
 from quantserve.shadow.diff_engine import compare_outputs
 from quantserve.shadow.store import CaptureStore, extract_forwarded_request_params, make_cache_key
+
+
+class _CandidateSlot:
+    def __init__(self, limit: int) -> None:
+        self.limit = max(1, limit)
+        self.sem = asyncio.Semaphore(self.limit)
+        self.in_flight = 0
+        self.waiting = 0
+
+
+class CandidateConcurrencyLimiter:
+    """Per-candidate-endpoint concurrency semaphore + bounded queue for live shadow mirroring.
+
+    Prevents bursting single-slot local GPU servers (llama-swap, llama.cpp -np 1, Ollama) with
+    concurrent shadow requests that cause spurious HTTP 429s and read timeouts.
+    """
+
+    def __init__(self) -> None:
+        self._slots: Dict[str, _CandidateSlot] = {}
+
+    def _slot_for(self, key: str, max_concurrency: int) -> _CandidateSlot:
+        slot = self._slots.get(key)
+        desired = max(1, int(max_concurrency))
+        if slot is None or (slot.limit != desired and slot.in_flight == 0 and slot.waiting == 0):
+            slot = _CandidateSlot(desired)
+            self._slots[key] = slot
+        return slot
+
+    async def run(
+        self,
+        key: str,
+        max_concurrency: int,
+        max_queue: int,
+        coro_factory: Callable[[], Any],
+    ) -> Tuple[bool, Any]:
+        """Run `coro_factory()` within the endpoint's concurrency limit.
+
+        Returns `(True, result)` when executed, or `(False, None)` if the queue was full.
+        """
+        slot = self._slot_for(key, max_concurrency)
+        if slot.in_flight >= slot.limit and slot.waiting >= max(0, int(max_queue)):
+            return False, None
+
+        slot.waiting += 1
+        try:
+            async with slot.sem:
+                slot.waiting -= 1
+                slot.in_flight += 1
+                try:
+                    return True, await coro_factory()
+                finally:
+                    slot.in_flight -= 1
+        except BaseException:
+            # If cancelled while still waiting for the semaphore
+            if slot.waiting > 0:
+                slot.waiting -= 1
+            raise
+
+
+def _parse_retry_after_s(raw_header: Optional[str], fallback_s: float) -> float:
+    if not raw_header:
+        return fallback_s
+    try:
+        val = float(raw_header.strip())
+        if val >= 0:
+            return min(30.0, val)
+    except ValueError:
+        pass
+    return fallback_s
 
 
 async def call_candidate_once(
@@ -39,15 +109,18 @@ async def call_candidate_once(
     max_tokens: Optional[int] = None,
     use_cache: bool = True,
     max_daily_spend_usd: float = 2.0,
-    timeout_s: float = 90.0,
+    timeout_s: float = 120.0,
     fallback_api_key: Optional[str] = None,
     redact_pii: bool = False,
     cache_ttl_s: Optional[int] = None,
     response_format: Optional[Any] = None,
     tool_choice: Optional[Any] = None,
     extra_params: Optional[Dict[str, Any]] = None,
+    max_retries_429: int = 3,
+    retry_base_delay_s: float = 0.5,
 ) -> Dict[str, Any]:
-    """Invoke a candidate OpenAI-compatible or Anthropic endpoint with SQLite caching and spend guard."""
+    """Invoke a candidate OpenAI-compatible or Anthropic endpoint with SQLite caching, 429 retry, and spend guard."""
+    effective_timeout_s = target.resolved_timeout_s(timeout_s)
     use_anthropic = is_anthropic_endpoint(target.base_url, target.protocol)
     target_url = anthropic_messages_url(target.base_url) if use_anthropic else normalize_v1_url(target.base_url)
     forwarded_params = extract_forwarded_request_params(extra_params)
@@ -72,8 +145,8 @@ async def call_candidate_once(
         if cached is not None:
             return {**cached, "from_cache": True}
 
-    # Circuit-breaker: protect user's paid cloud API spend (local $0 servers are never blocked)
-    is_paid = not is_local_url(target_url) or bool(target.input_price_per_1m or target.output_price_per_1m)
+    # Circuit-breaker: protect user's paid cloud API spend (local/private $0 servers are never blocked)
+    is_paid = not is_private_or_local_url(target_url) or bool(target.input_price_per_1m or target.output_price_per_1m)
     if is_paid and max_daily_spend_usd >= 0 and store.get_today_spend_usd() >= max_daily_spend_usd:
         return {
             "ok": False,
@@ -86,6 +159,7 @@ async def call_candidate_once(
             "completion_tokens": 0,
             "cost_usd": 0.0,
             "error": f"Daily shadow spend limit (${max_daily_spend_usd:.2f}) reached; paused to protect billing.",
+            "untested_reason": "spend_limit",
             "from_cache": False,
         }
 
@@ -121,11 +195,31 @@ async def call_candidate_once(
 
     t0 = time.perf_counter()
     try:
-        async with httpx.AsyncClient(timeout=httpx.Timeout(timeout_s, connect=10.0)) as client:
-            resp = await client.post(post_url, headers=headers, json=payload)
+        async with httpx.AsyncClient(timeout=httpx.Timeout(effective_timeout_s, connect=min(10.0, effective_timeout_s))) as client:
+            resp: Optional[httpx.Response] = None
+            attempts = max(0, int(max_retries_429)) + 1
+            for attempt in range(attempts):
+                resp = await client.post(post_url, headers=headers, json=payload)
+                if resp.status_code != 429 or attempt + 1 >= attempts:
+                    break
+                delay_s = _parse_retry_after_s(
+                    resp.headers.get("Retry-After"),
+                    min(15.0, float(retry_base_delay_s) * (2 ** attempt)),
+                )
+                await asyncio.sleep(delay_s)
+        assert resp is not None
         e2e_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
         if resp.status_code != 200:
+            untested_reason: Optional[str] = None
+            if resp.status_code == 429:
+                untested_reason = "candidate_busy"
+                err_msg = f"HTTP 429 (candidate busy/rate-limited after {max(0, int(max_retries_429))} retries): {resp.text[:180]}"
+            elif resp.status_code in {503, 504, 529}:
+                untested_reason = "candidate_busy"
+                err_msg = f"HTTP {resp.status_code} (candidate overloaded/unavailable): {resp.text[:180]}"
+            else:
+                err_msg = f"HTTP {resp.status_code}: {resp.text[:240]}"
             return {
                 "ok": False,
                 "status": resp.status_code,
@@ -136,7 +230,8 @@ async def call_candidate_once(
                 "prompt_tokens": 0,
                 "completion_tokens": 0,
                 "cost_usd": 0.0,
-                "error": f"HTTP {resp.status_code}: {resp.text[:240]}",
+                "error": err_msg,
+                "untested_reason": untested_reason,
                 "from_cache": False,
             }
 
@@ -176,6 +271,7 @@ async def call_candidate_once(
             "completion_tokens": comp_tok,
             "cost_usd": cost_usd,
             "error": None,
+            "untested_reason": None,
             "from_cache": False,
         }
         if use_cache:
@@ -190,7 +286,26 @@ async def call_candidate_once(
             )
             store.put_cached_response(cache_key, cached_payload)
         return result
-    except Exception as exc:
+    except httpx.TimeoutException as exc:
+        e2e_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        return {
+            "ok": False,
+            "status": 504,
+            "content": "",
+            "tool_calls": [],
+            "ttft_ms": None,
+            "e2e_ms": e2e_ms,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cost_usd": 0.0,
+            "error": (
+                f"Candidate timed out after {effective_timeout_s:g}s ({type(exc).__name__} — "
+                f"increase candidate_timeout_s in quantserve.yaml or Configure)"
+            ),
+            "untested_reason": "candidate_timeout",
+            "from_cache": False,
+        }
+    except httpx.ConnectError as exc:
         e2e_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return {
             "ok": False,
@@ -202,7 +317,25 @@ async def call_candidate_once(
             "prompt_tokens": 0,
             "completion_tokens": 0,
             "cost_usd": 0.0,
-            "error": f"{type(exc).__name__}: {exc}",
+            "error": f"Candidate unreachable ({type(exc).__name__}: {exc or target_url})",
+            "untested_reason": "candidate_unreachable",
+            "from_cache": False,
+        }
+    except Exception as exc:
+        e2e_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+        detail_msg = str(exc).strip() or f"after {effective_timeout_s:g}s"
+        return {
+            "ok": False,
+            "status": 502,
+            "content": "",
+            "tool_calls": [],
+            "ttft_ms": None,
+            "e2e_ms": e2e_ms,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cost_usd": 0.0,
+            "error": f"{type(exc).__name__}: {detail_msg}",
+            "untested_reason": None,
             "from_cache": False,
         }
 
@@ -220,25 +353,72 @@ async def mirror_capture_to_candidates(
     candidates: Optional[List[EndpointTarget]] = None,
     extra_params: Optional[Dict[str, Any]] = None,
     use_cache: Optional[bool] = None,
+    limiter: Optional[CandidateConcurrencyLimiter] = None,
+    timeout_s: Optional[float] = None,
 ) -> List[Dict[str, Any]]:
     """Run candidate(s) against a captured primary request and persist deterministic diffs."""
     targets = candidates if candidates is not None else config.candidates
     if not targets:
         return []
     effective_use_cache = config.use_cache if use_cache is None else use_cache
+    base_timeout = float(timeout_s) if timeout_s is not None else float(config.candidate_timeout_s)
 
     async def _run_one(cand: EndpointTarget) -> Dict[str, Any]:
-        res = await call_candidate_once(
-            target=cand,
-            messages=messages,
-            store=store,
-            tools=tools,
-            temperature=temperature,
-            use_cache=effective_use_cache,
-            max_daily_spend_usd=config.max_daily_spend_usd,
-            redact_pii=config.redact_pii,
-            extra_params=extra_params,
-        )
+        use_anth = is_anthropic_endpoint(cand.base_url, cand.protocol)
+        t_url = anthropic_messages_url(cand.base_url) if use_anth else normalize_v1_url(cand.base_url)
+        forwarded = extract_forwarded_request_params(extra_params)
+
+        # Serve cache hits immediately without consuming a candidate concurrency slot
+        res: Optional[Dict[str, Any]] = None
+        if effective_use_cache:
+            ck = make_cache_key(t_url, cand.model, messages, tools, temperature, extra_params=forwarded)
+            cached = store.get_cached_response(ck)
+            if cached is not None:
+                res = {**cached, "from_cache": True}
+
+        if res is None:
+            async def _invoke() -> Dict[str, Any]:
+                return await call_candidate_once(
+                    target=cand,
+                    messages=messages,
+                    store=store,
+                    tools=tools,
+                    temperature=temperature,
+                    use_cache=effective_use_cache,
+                    max_daily_spend_usd=config.max_daily_spend_usd,
+                    timeout_s=cand.resolved_timeout_s(base_timeout),
+                    redact_pii=config.redact_pii,
+                    extra_params=extra_params,
+                )
+
+            if limiter is not None:
+                ran, maybe_res = await limiter.run(
+                    key=t_url,
+                    max_concurrency=cand.resolved_max_concurrency(),
+                    max_queue=cand.max_queue,
+                    coro_factory=_invoke,
+                )
+                if not ran:
+                    res = {
+                        "ok": False,
+                        "status": 429,
+                        "content": "",
+                        "tool_calls": [],
+                        "ttft_ms": None,
+                        "e2e_ms": 0.0,
+                        "prompt_tokens": 0,
+                        "completion_tokens": 0,
+                        "cost_usd": 0.0,
+                        "error": f"Skipped shadow — candidate busy (queue full: max_queue={cand.max_queue})",
+                        "untested_reason": "candidate_busy",
+                        "from_cache": False,
+                    }
+                else:
+                    res = maybe_res
+            else:
+                res = await _invoke()
+
+        assert res is not None
         content_to_store = redact_payload(res["content"]) if config.redact_pii else res["content"]
         tc_to_store = redact_payload(res["tool_calls"]) if config.redact_pii else res["tool_calls"]
 
@@ -251,6 +431,7 @@ async def mirror_capture_to_candidates(
             candidate_e2e_ms=res["e2e_ms"],
             candidate_error=res["error"],
             tools_requested=bool(tools),
+            candidate_untested_reason=res.get("untested_reason"),
         )
         store.upsert_shadow_result(
             capture_id=capture_id,
@@ -290,7 +471,7 @@ async def replay_captures(
     only_diverged: bool = False,
     source_candidate_label: Optional[str] = None,
     limit: Optional[int] = None,
-    concurrency: int = 4,
+    concurrency: Optional[int] = None,
     use_cache: Optional[bool] = None,
     on_progress: Optional[Callable[[int, int, str, Dict[str, Any]], None]] = None,
 ) -> Dict[str, Any]:
@@ -306,7 +487,8 @@ async def replay_captures(
     # When replaying diverged cases (typically after a prompt/server/param fix), bypass stale cache
     # by default unless the caller explicitly asked to reuse cache.
     effective_use_cache = (False if only_diverged else config.use_cache) if use_cache is None else use_cache
-    sem = asyncio.Semaphore(max(1, concurrency))
+    eff_concurrency = max(1, int(concurrency)) if concurrency is not None else candidate.resolved_max_concurrency()
+    sem = asyncio.Semaphore(eff_concurrency)
     total = len(rows)
     completed = 0
 

@@ -199,7 +199,12 @@ def cmd_status(args: Any) -> int:
     table.add_column("Metric", style="bold cyan")
     table.add_column("Value")
     table.add_row("Verdict", f"[bold]{summary['verdict']}[/bold] ({summary['parity_pct']}% parity across {summary['compared']} reqs)")
-    table.add_row("Breakdown", f"matched={summary['matched']} · diverged={summary['diverged']} · errors={summary['errors']} · cache_hits={summary['cache_hits']}")
+    breakdown = f"matched={summary['matched']} · diverged={summary['diverged']} · errors={summary['errors']}"
+    if summary.get("untested", 0) > 0:
+        reasons = ", ".join(f"{k}:{v}" for k, v in (summary.get("untested_reasons") or {}).items())
+        breakdown += f" · untested={summary['untested']} ({reasons or 'candidate busy'})"
+    breakdown += f" · replay_cache_hits={summary['cache_hits']}"
+    table.add_row("Breakdown", breakdown)
     table.add_row(
         "Est. Monthly Savings",
         f"${summary['est_monthly_savings_usd']:,.2f}/mo ({summary['savings_pct']}% at {summary['monthly_request_volume']:,} req/mo)",

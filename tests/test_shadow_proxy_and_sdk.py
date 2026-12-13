@@ -629,3 +629,208 @@ async def test_shadow_and_replay_forward_all_generation_params_and_cache_key(tmp
         c_srv.shutdown()
         c_srv.server_close()
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_shadow_concurrency_queue_retry_timeout_and_untested_exclusion(tmp_path: Path):
+    """Regression for #67: 14 burst requests on 1-slot local server serialize cleanly; 429/timeouts are untested."""
+    import threading as _th
+
+    lock = _th.Lock()
+    stats = {"in_flight": 0, "peak_in_flight": 0, "calls": 0, "429s": 0}
+
+    class SingleSlotHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            with lock:
+                stats["in_flight"] += 1
+                stats["calls"] += 1
+                stats["peak_in_flight"] = max(stats["peak_in_flight"], stats["in_flight"])
+                overloaded = stats["in_flight"] > 1
+            try:
+                if overloaded:
+                    with lock:
+                        stats["429s"] += 1
+                    raw = json.dumps({"error": {"code": "concurrency_limit"}}).encode("utf-8")
+                    self.send_response(429)
+                    self.send_header("Retry-After", "0.02")
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+
+                time.sleep(0.015)
+                content = json.dumps({"invoice_id": "INV-42", "discount": 5.0, "total": 95.0})
+                raw = json.dumps(
+                    {
+                        "id": "cmpl-1slot",
+                        "model": body.get("model", "qwen4"),
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 20, "completion_tokens": 12},
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+            finally:
+                with lock:
+                    stats["in_flight"] -= 1
+
+    p_srv, p_url, _ = _start_upstream_llm("primary")
+    c_srv = ThreadingHTTPServer(("127.0.0.1", 0), SingleSlotHandler)
+    c_url = f"http://127.0.0.1:{c_srv.server_address[1]}/v1"
+    threading.Thread(target=c_srv.serve_forever, daemon=True).start()
+
+    store = CaptureStore(tmp_path / "conc.db")
+    try:
+        # 1. 14 concurrent live requests against a 1-slot local candidate (max_concurrency defaults to 1!)
+        cfg = ShadowConfig(
+            primary=EndpointTarget(label="Primary", base_url=p_url, model="deepseek-flash"),
+            candidates=[EndpointTarget(label="Local 1-Slot", base_url=c_url, model="qwen4")],
+            db_path=str(tmp_path / "conc.db"),
+            use_cache=False,
+        )
+        assert cfg.candidates[0].resolved_max_concurrency() == 1
+        app = create_shadow_app(config=cfg, store=store)
+
+        async with TestClient(TestServer(app)) as client:
+            reqs = [
+                client.post(
+                    "/v1/chat/completions",
+                    json={"model": "quantserve", "messages": [{"role": "user", "content": f"Invoice #{i}"}]},
+                )
+                for i in range(14)
+            ]
+            resps = await asyncio.gather(*reqs)
+            assert all(r.status == 200 for r in resps)
+            state = app[STATE_KEY]
+            if state.bg_tasks:
+                await asyncio.gather(*list(state.bg_tasks), return_exceptions=True)
+
+        assert stats["peak_in_flight"] == 1
+        assert stats["429s"] == 0
+        assert stats["calls"] == 14
+        summary = store.get_summary("Local 1-Slot")
+        assert summary["compared"] == 14
+        assert summary["errors"] == 0
+        assert summary["untested"] == 0
+
+        # 2. Retry-After 429 backoff succeeds on transient 429
+        retry_calls = {"n": 0}
+
+        class Flaky429Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                retry_calls["n"] += 1
+                if retry_calls["n"] == 1:
+                    self.send_response(429)
+                    self.send_header("Retry-After", "0.01")
+                    self.end_headers()
+                    self.wfile.write(b'{"error":"busy"}')
+                    return
+                raw = json.dumps(
+                    {
+                        "id": "cmpl-ok",
+                        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 5, "completion_tokens": 2},
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        f_srv = ThreadingHTTPServer(("127.0.0.1", 0), Flaky429Handler)
+        f_url = f"http://127.0.0.1:{f_srv.server_address[1]}/v1"
+        threading.Thread(target=f_srv.serve_forever, daemon=True).start()
+        try:
+            res_retry = await call_candidate_once(
+                target=EndpointTarget(label="Retry", base_url=f_url, model="m"),
+                messages=[{"role": "user", "content": "hello"}],
+                store=store,
+                use_cache=False,
+                max_retries_429=2,
+                retry_base_delay_s=0.01,
+            )
+            assert res_retry["ok"] is True
+            assert retry_calls["n"] == 2
+        finally:
+            f_srv.shutdown()
+            f_srv.server_close()
+
+        # 3. Timeout produces clear message naming candidate_timeout_s AND counts as untested (never lowers parity!)
+        class SlowHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                time.sleep(0.35)
+                self.send_response(200)
+                self.end_headers()
+
+        s_srv = ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
+        s_url = f"http://127.0.0.1:{s_srv.server_address[1]}/v1"
+        threading.Thread(target=s_srv.serve_forever, daemon=True).start()
+        try:
+            from quantserve.shadow.replay import mirror_capture_to_candidates
+
+            cid_slow = store.insert_capture(
+                primary_label="Primary",
+                primary_url=p_url,
+                primary_model="deepseek-flash",
+                messages=[{"role": "user", "content": "Parse ISO-8601 duration"}],
+                primary_content="def parse(): pass",
+                primary_e2e_ms=500.0,
+            )
+            slow_cfg = ShadowConfig(
+                primary=cfg.primary,
+                candidates=[EndpointTarget(label="Local 1-Slot", base_url=s_url, model="qwen4")],
+                candidate_timeout_s=0.1,
+                use_cache=False,
+            )
+            out_slow = await mirror_capture_to_candidates(
+                store=store,
+                config=slow_cfg,
+                capture_id=cid_slow,
+                messages=[{"role": "user", "content": "Parse ISO-8601 duration"}],
+                primary_content="def parse(): pass",
+                primary_tool_calls=[],
+                primary_e2e_ms=500.0,
+            )
+            assert out_slow[0]["status"] == "untested"
+            assert out_slow[0]["failure_type"] == "candidate_timeout"
+            det = store.get_capture_detail(cid_slow)
+            assert det is not None
+            err_text = det["candidates"][0]["error"]
+            assert "0.1s" in err_text
+            assert "candidate_timeout_s" in err_text
+
+            # Parity across the 14 compared requests must NOT be dragged down by the 1 timed-out untested row
+            summary_after = store.get_summary("Local 1-Slot")
+            assert summary_after["compared"] == 14
+            assert summary_after["untested"] == 1
+            assert summary_after["untested_reasons"].get("candidate_timeout") == 1
+            assert summary_after["errors"] == 0
+        finally:
+            s_srv.shutdown()
+            s_srv.server_close()
+    finally:
+        p_srv.shutdown()
+        p_srv.server_close()
+        c_srv.shutdown()
+        c_srv.server_close()
+        store.close()

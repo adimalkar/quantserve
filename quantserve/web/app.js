@@ -55,6 +55,7 @@
 
   async function api(path, opts = {}) {
     const res = await fetch(path, {
+      cache: "no-store",
       headers: { "Content-Type": "application/json", ...(opts.headers || {}) },
       ...opts,
     });
@@ -461,20 +462,46 @@
     renderCaptureList(data.items || []);
   }
 
+  let _refreshInFlight = false;
+  let _refreshPending = false;
+  let _refreshTimer = null;
+
   async function refreshAll() {
-    const params = new URLSearchParams();
-    if (state.candidate) params.set("candidate", state.candidate);
-    params.set("monthly_volume", String(state.monthlyVolume));
-    const summary = await api(`/api/summary?${params.toString()}`);
-    renderSummary(summary);
-    await refreshCaptures();
-    await refreshSessions();
-    if (state.selectedId) {
-      try {
-        const d = await api(`/api/captures/${encodeURIComponent(state.selectedId)}`);
-        renderDetail(d);
-      } catch {}
+    if (_refreshInFlight) {
+      _refreshPending = true;
+      return;
     }
+    _refreshInFlight = true;
+    try {
+      const params = new URLSearchParams();
+      if (state.candidate) params.set("candidate", state.candidate);
+      params.set("monthly_volume", String(state.monthlyVolume));
+      const summary = await api(`/api/summary?${params.toString()}`);
+      renderSummary(summary);
+      await Promise.allSettled([refreshCaptures(), refreshSessions()]);
+      if (state.selectedId) {
+        try {
+          const d = await api(`/api/captures/${encodeURIComponent(state.selectedId)}`);
+          renderDetail(d);
+        } catch {}
+      }
+    } catch (err) {
+      console.warn("QuantServe Studio refresh failed:", err);
+    } finally {
+      _refreshInFlight = false;
+      if (_refreshPending) {
+        _refreshPending = false;
+        scheduleRefresh(150);
+      }
+    }
+  }
+
+  function scheduleRefresh(delayMs = 150) {
+    if (_refreshTimer !== null) return;
+    _refreshTimer = setTimeout(() => {
+      _refreshTimer = null;
+      refreshAll();
+    }, delayMs);
   }
 
   async function setVerdict(verdict) {
@@ -992,10 +1019,49 @@
     }
   });
 
-  // Initial Load & Gentle Polling
+  // Initial Load, Real-Time SSE Push (/api/events), Focus Refresh & Fallback Polling
   updateSnippets();
   refreshAll();
-  setInterval(() => {
-    if (document.visibilityState === "visible") refreshAll().catch(() => {});
-  }, 5000);
+
+  let _evtSrc = null;
+  let _sseRetryTimer = null;
+  function connectLiveEvents() {
+    if (typeof EventSource === "undefined") return;
+    if (_evtSrc) {
+      try { _evtSrc.close(); } catch {}
+      _evtSrc = null;
+    }
+    try {
+      const es = new EventSource("/api/events");
+      _evtSrc = es;
+      es.addEventListener("update", () => scheduleRefresh(120));
+      es.onmessage = () => scheduleRefresh(120);
+      es.onerror = () => {
+        if (_evtSrc === es) {
+          try { es.close(); } catch {}
+          _evtSrc = null;
+        }
+        if (_sseRetryTimer === null) {
+          _sseRetryTimer = setTimeout(() => {
+            _sseRetryTimer = null;
+            connectLiveEvents();
+          }, 3000);
+        }
+      };
+    } catch {}
+  }
+  connectLiveEvents();
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") scheduleRefresh(0);
+  });
+  window.addEventListener("focus", () => scheduleRefresh(0));
+  window.addEventListener("beforeunload", () => {
+    if (_evtSrc) {
+      try { _evtSrc.close(); } catch {}
+    }
+  });
+
+  // Fallback polling runs even if SSE disconnects or the window was backgrounded
+  setInterval(() => scheduleRefresh(0), 3000);
 })();

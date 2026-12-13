@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 import sqlite3
 import threading
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 import uuid
 
 from quantserve.workload.fingerprint import percentile
@@ -110,9 +110,28 @@ class CaptureStore:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
+        self._listeners: List[Callable[[str], None]] = []
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
+
+    def add_change_listener(self, callback: Callable[[str], None]) -> None:
+        with self._lock:
+            if callback not in self._listeners:
+                self._listeners.append(callback)
+
+    def remove_change_listener(self, callback: Callable[[str], None]) -> None:
+        with self._lock:
+            self._listeners = [cb for cb in self._listeners if cb is not callback]
+
+    def _notify_change(self, kind: str) -> None:
+        with self._lock:
+            listeners = list(self._listeners)
+        for cb in listeners:
+            try:
+                cb(kind)
+            except Exception:
+                pass
 
     def close(self) -> None:
         with self._lock:
@@ -423,6 +442,7 @@ class CaptureStore:
                 ),
             )
             self._conn.commit()
+        self._notify_change("capture")
         return cid
 
     # --- Agent Sessions & Task-Level Outcomes ---
@@ -471,6 +491,7 @@ class CaptureStore:
                 ),
             )
             self._conn.commit()
+        self._notify_change("session")
 
     def set_session_outcome(
         self,
@@ -486,7 +507,10 @@ class CaptureStore:
                 (outcome, note, _utc_now_iso(), session_id),
             )
             self._conn.commit()
-            return cur.rowcount > 0
+            updated = cur.rowcount > 0
+        if updated:
+            self._notify_change("session")
+        return updated
 
     def list_sessions(self, limit: int = 50, route: Optional[str] = None) -> List[Dict[str, Any]]:
         with self._lock:
@@ -630,6 +654,7 @@ class CaptureStore:
                 ),
             )
             self._conn.commit()
+        self._notify_change("shadow")
         return rid
 
     def set_human_verdict(
@@ -653,7 +678,10 @@ class CaptureStore:
                     (verdict, note, capture_id),
                 )
             self._conn.commit()
-            return cur.rowcount > 0
+            updated = cur.rowcount > 0
+        if updated:
+            self._notify_change("verdict")
+        return updated
 
     def clear_captures(self, session_tag: Optional[str] = None) -> int:
         with self._lock:
@@ -663,7 +691,9 @@ class CaptureStore:
                 cur = self._conn.execute("DELETE FROM captures")
                 self._conn.execute("DELETE FROM agent_sessions")
             self._conn.commit()
-            return cur.rowcount
+            deleted = cur.rowcount
+        self._notify_change("clear")
+        return deleted
 
     def list_ambiguous_text_pairs(
         self,

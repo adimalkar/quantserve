@@ -945,3 +945,48 @@ async def test_pricing_unknown_presets_test_connection_and_malformed_upload(tmp_
         p_srv.shutdown()
         p_srv.server_close()
         store.close()
+
+
+@pytest.mark.asyncio
+async def test_studio_live_sse_events_and_no_store_headers(tmp_path: Path):
+    """Regression for QA-1: /api/events pushes live SSE updates and /api/* disables browser caching."""
+    db_path = tmp_path / "live_sse.db"
+    store = CaptureStore(db_path)
+    cfg = ShadowConfig(db_path=str(db_path))
+    app = create_shadow_app(config=cfg, store=store)
+
+    try:
+        async with TestClient(TestServer(app)) as client:
+            # 1. /api/summary must send Cache-Control: no-store
+            sum_r = await client.get("/api/summary")
+            assert sum_r.status == 200
+            assert "no-store" in sum_r.headers.get("Cache-Control", "").lower()
+
+            # 2. app.js must subscribe to /api/events and use cache: "no-store"
+            js_txt = await (await client.get("/static/app.js")).text()
+            assert 'new EventSource("/api/events")' in js_txt
+            assert 'cache: "no-store"' in js_txt
+
+            # 3. /api/events receives live SSE push as soon as a capture is inserted
+            async with client.get("/api/events") as ev_resp:
+                assert ev_resp.status == 200
+                first_line = await asyncio.wait_for(ev_resp.content.readline(), timeout=2.0)
+                assert b": connected" in first_line
+                # Consume blank line after SSE comment
+                await asyncio.wait_for(ev_resp.content.readline(), timeout=2.0)
+
+                # Trigger a store mutation (as happens when a proxied request completes)
+                store.insert_capture(
+                    primary_label="Primary",
+                    primary_url="https://api.deepseek.com/v1",
+                    primary_model="deepseek-flash",
+                    messages=[{"role": "user", "content": "ping"}],
+                    primary_content="pong",
+                )
+
+                ev_line = await asyncio.wait_for(ev_resp.content.readline(), timeout=2.0)
+                data_line = await asyncio.wait_for(ev_resp.content.readline(), timeout=2.0)
+                assert ev_line.strip() == b"event: update"
+                assert b'"type":"capture"' in data_line
+    finally:
+        store.close()

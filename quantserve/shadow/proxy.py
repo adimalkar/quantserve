@@ -257,6 +257,53 @@ class ShadowServerState:
         self.prefix_tracker = PrefixStabilityTracker()
         self.candidate_limiter = CandidateConcurrencyLimiter()
         self._shadow_turn_counter = 0
+        self.sse_clients: Set[asyncio.Queue[Optional[str]]] = set()
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
+
+    def notify_ui(self, event_type: str = "update") -> None:
+        """Push a lightweight live-refresh signal to all open Studio SSE clients."""
+        if not self.sse_clients:
+            return
+
+        def _dispatch() -> None:
+            for q in list(self.sse_clients):
+                try:
+                    q.put_nowait(event_type)
+                except asyncio.QueueFull:
+                    pass
+
+        loop = self._loop
+        if loop is None:
+            try:
+                loop = asyncio.get_running_loop()
+                self._loop = loop
+            except RuntimeError:
+                return
+        if loop.is_closed():
+            return
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            _dispatch()
+        else:
+            try:
+                loop.call_soon_threadsafe(_dispatch)
+            except RuntimeError:
+                pass
+
+    def close_sse_clients(self) -> None:
+        for q in list(self.sse_clients):
+            try:
+                while not q.empty():
+                    q.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                q.put_nowait(None)
+            except asyncio.QueueFull:
+                pass
 
     def should_mirror_turn(self) -> bool:
         cfg = self.config
@@ -344,17 +391,35 @@ def create_shadow_app(
     app = web.Application(client_max_size=16 * 1024 * 1024, middlewares=[security_and_cors_middleware])
     app[STATE_KEY] = state
 
-    async def _attach_v1_cors(request: web.Request, response: web.StreamResponse) -> None:
+    async def _attach_response_headers(request: web.Request, response: web.StreamResponse) -> None:
         if request.path.startswith("/v1/"):
             response.headers.setdefault("Access-Control-Allow-Origin", "*")
             response.headers.setdefault("Access-Control-Expose-Headers", "X-QuantServe-Capture-Id, X-QuantServe-Route, X-QuantServe-Session")
+        elif request.path.startswith("/api/"):
+            response.headers.setdefault("Cache-Control", "no-store, no-cache, must-revalidate")
+            response.headers.setdefault("Pragma", "no-cache")
 
-    app.on_response_prepare.append(_attach_v1_cors)
+    app.on_response_prepare.append(_attach_response_headers)
+
+    def _on_store_change(kind: str) -> None:
+        state.notify_ui(kind)
+
+    state.store.add_change_listener(_on_store_change)
+
+    async def on_startup(_app: web.Application) -> None:
+        state._loop = asyncio.get_running_loop()
+
+    async def on_shutdown(_app: web.Application) -> None:
+        state.close_sse_clients()
 
     async def on_cleanup(_app: web.Application) -> None:
+        state.store.remove_change_listener(_on_store_change)
+        state.close_sse_clients()
         if state.bg_tasks:
             await asyncio.gather(*list(state.bg_tasks), return_exceptions=True)
 
+    app.on_startup.append(on_startup)
+    app.on_shutdown.append(on_shutdown)
     app.on_cleanup.append(on_cleanup)
 
     # =========================================================================
@@ -1589,6 +1654,39 @@ def create_shadow_app(
     async def api_health(_request: web.Request) -> web.Response:
         return web.json_response({"ok": True, "proxy_url": f"http://{state.config.host}:{state.config.port}/v1"})
 
+    async def api_events(request: web.Request) -> web.StreamResponse:
+        """Server-Sent Events push stream so the Studio UI updates live as traffic arrives."""
+        state._loop = asyncio.get_running_loop()
+        q: asyncio.Queue[Optional[str]] = asyncio.Queue(maxsize=4)
+        state.sse_clients.add(q)
+        resp = web.StreamResponse(
+            status=200,
+            headers={
+                "Content-Type": "text/event-stream",
+                "Cache-Control": "no-cache, no-store",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+        await resp.prepare(request)
+        try:
+            ok = await _safe_write_chunk(resp, b": connected\n\n", label="ui-sse")
+            while ok:
+                try:
+                    ev_type = await asyncio.wait_for(q.get(), timeout=15.0)
+                except asyncio.TimeoutError:
+                    ok = await _safe_write_chunk(resp, b": ping\n\n", label="ui-sse")
+                    continue
+                if ev_type is None:
+                    break
+                payload = json.dumps({"type": ev_type}, separators=(",", ":"))
+                ok = await _safe_write_chunk(resp, f"event: update\ndata: {payload}\n\n".encode("utf-8"), label="ui-sse")
+        except (asyncio.CancelledError, ConnectionResetError):
+            pass
+        finally:
+            state.sse_clients.discard(q)
+        return resp
+
     async def api_summary(request: web.Request) -> web.Response:
         cand = request.query.get("candidate") or None
         vol_raw = request.query.get("monthly_volume")
@@ -1836,6 +1934,7 @@ def create_shadow_app(
         state.config = new_cfg
         if body.get("save_yaml") and state.config_path:
             save_shadow_config(new_cfg, state.config_path)
+        state.notify_ui("config")
         return web.json_response({"ok": True, "config": new_cfg.model_dump(mode="json")})
 
     async def api_discover(_request: web.Request) -> web.Response:
@@ -2035,7 +2134,11 @@ def create_shadow_app(
     # =========================================================================
     async def handle_index(_request: web.Request) -> web.Response:
         html_file = WEB_DIR / "index.html"
-        return web.Response(text=html_file.read_text(encoding="utf-8"), content_type="text/html")
+        return web.Response(
+            text=html_file.read_text(encoding="utf-8"),
+            content_type="text/html",
+            headers={"Cache-Control": "no-cache, no-store"},
+        )
 
     async def handle_static(request: web.Request) -> web.Response:
         name = request.match_info["filename"]
@@ -2045,7 +2148,11 @@ def create_shadow_app(
         if not target.is_file():
             raise web.HTTPNotFound()
         ctype = "text/css" if name.endswith(".css") else ("application/javascript" if name.endswith(".js") else "text/plain")
-        return web.Response(text=target.read_text(encoding="utf-8"), content_type=ctype)
+        return web.Response(
+            text=target.read_text(encoding="utf-8"),
+            content_type=ctype,
+            headers={"Cache-Control": "no-cache, no-store"},
+        )
 
     app.router.add_get("/", handle_index)
     app.router.add_get("/static/{filename}", handle_static)
@@ -2055,6 +2162,7 @@ def create_shadow_app(
     app.router.add_post("/v1/messages", handle_v1_messages)
 
     app.router.add_get("/api/health", api_health)
+    app.router.add_get("/api/events", api_events)
     app.router.add_get("/api/summary", api_summary)
     app.router.add_get("/api/captures", api_captures)
     app.router.add_get("/api/captures/{capture_id}", api_capture_detail)

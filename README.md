@@ -318,7 +318,7 @@ Prevent model upgrades, quantization changes, or serving-flag tweaks from silent
 
 ```yaml
 - name: QuantServe Regression Gate
-  uses: adimalkar/quantserve@v2.1.0
+  uses: adimalkar/quantserve@v2.2.0
   with:
     baseline: benchmarks/baseline.json
     candidate: benchmarks/candidate.json

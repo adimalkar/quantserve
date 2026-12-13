@@ -177,7 +177,9 @@
       const sign = s.est_monthly_savings_usd >= 0 ? "Save " : "+";
       $("kpi-savings").textContent = `${sign}${fmtUsd(Math.abs(s.est_monthly_savings_usd))}/mo`;
       $("kpi-savings").className = "kpi-value " + (s.est_monthly_savings_usd > 0 ? "accent-green" : "");
-      $("kpi-savings-pct").textContent = s.savings_pct ? `(${s.savings_pct > 0 ? "-" : "+"}${Math.abs(s.savings_pct)}%)` : "";
+      $("kpi-savings-pct").textContent = s.savings_pct
+        ? `(${Math.abs(s.savings_pct)}% ${s.savings_pct > 0 ? "cheaper" : "more"})`
+        : "";
       if (priceActionEl) {
         if (s.candidate_is_local) {
           priceActionEl.textContent = "Candidate: local ($0)";

@@ -2140,14 +2140,19 @@ def create_shadow_app(
             headers={"Cache-Control": "no-cache, no-store"},
         )
 
+    _static_assets: Dict[str, tuple[Path, str]] = {
+        "app.js": (WEB_DIR / "app.js", "application/javascript"),
+        "styles.css": (WEB_DIR / "styles.css", "text/css"),
+    }
+
     async def handle_static(request: web.Request) -> web.Response:
         name = request.match_info["filename"]
-        if "/" in name or "\\" in name or ".." in name:
-            raise web.HTTPForbidden()
-        target = WEB_DIR / name
+        entry = _static_assets.get(name)
+        if entry is None:
+            raise web.HTTPNotFound()
+        target, ctype = entry
         if not target.is_file():
             raise web.HTTPNotFound()
-        ctype = "text/css" if name.endswith(".css") else ("application/javascript" if name.endswith(".js") else "text/plain")
         return web.Response(
             text=target.read_text(encoding="utf-8"),
             content_type=ctype,

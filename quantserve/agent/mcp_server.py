@@ -18,6 +18,7 @@ from quantserve.shadow.replay import replay_captures
 from quantserve.shadow.store import CaptureStore
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+MCP_LOG_LEVELS = ("debug", "info", "notice", "warning", "error", "critical", "alert", "emergency")
 MCP_SERVER_INSTRUCTIONS = (
     "Always call quantserve_summary first (~150 tokens) to inspect migration parity, quota_saved, and "
     "failure_clusters before calling quantserve_inspect on 1-2 failing sample_ids. Only invoke "
@@ -363,6 +364,7 @@ class QuantServeMCPServer:
     ):
         self.config = config or load_shadow_config()
         self.store = store or CaptureStore(self.config.db_path)
+        self._log_level: Optional[str] = None  # Clients opt in with logging/setLevel.
         self._audit_stream = audit_stream
         self._notify = notify
 
@@ -373,6 +375,27 @@ class QuantServeMCPServer:
             stream.flush()
         except Exception:
             pass
+
+        if self._notify is None or self._log_level is None:
+            return
+        if event["ok"]:
+            level = "info"
+        elif event.get("code") == -32602:
+            level = "warning"
+        else:
+            level = "error"
+        if MCP_LOG_LEVELS.index(level) < MCP_LOG_LEVELS.index(self._log_level):
+            return
+
+        # Only expose public tool names, outcome and timing. Never forward raw audit records.
+        tool = next((t["name"] for t in MCP_TOOLS if t["name"] == event["tool"]), "unknown")
+        data = {"event": "mcp_tool_call", "tool": tool, "ok": event["ok"], "ms": event["ms"]}
+        with contextlib.suppress(Exception):  # A diagnostic failure must not change the tool result.
+            self._notify({
+                "jsonrpc": "2.0",
+                "method": "notifications/message",
+                "params": {"level": level, "logger": "quantserve", "data": data},
+            })
 
     async def handle_request(self, msg: Any) -> Optional[Dict[str, Any]]:
         if not isinstance(msg, dict):
@@ -424,13 +447,24 @@ class QuantServeMCPServer:
                 "id": req_id,
                 "result": {
                     "protocolVersion": proto,
-                    "capabilities": {"tools": {}},
+                    "capabilities": {"tools": {}, "logging": {}},
                     "serverInfo": {"name": "quantserve", "version": __version__},
                     "instructions": MCP_SERVER_INSTRUCTIONS,
                 },
             }
 
         if method == "ping":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+        if method == "logging/setLevel":
+            level = params.get("level")
+            if level not in MCP_LOG_LEVELS:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": "Invalid params: expected a standard MCP log level"},
+                }
+            self._log_level = level
             return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
         if method == "tools/list":

@@ -188,13 +188,14 @@ async def run_benchmark(
 
         # 3. Deterministic quantization-canary quality probes (if requested)
         quality_summary: Optional[QualitySummary] = None
-        if probes or custom_probe_dataset:
-            from quantserve.probes.registry import run_probe_suites
+        from quantserve.probes.registry import resolve_probe_names, run_probe_suites
 
+        probe_names = resolve_probe_names(probes or [])
+        if probe_names or custom_probe_dataset:
             quality_summary = await run_probe_suites(
                 client=client,
                 model=resolved_model,
-                probe_names=probes or [],
+                probe_names=probe_names,
                 tier=probe_tier,
                 custom_dataset_path=custom_probe_dataset,
             )

@@ -499,7 +499,7 @@
     state.sessions = items || [];
     const el = $("session-list");
     if (!el) return;
-    const isAgentSession = (s) => s.route === "canary" || Number(s.turns || 0) > 1 || Number(s.tool_calls || 0) > 0;
+    const isAgentSession = (s) => s.route === "canary" || Number(s.turns || 0) > 1;
     const multiCount = state.sessions.filter(isAgentSession).length;
     const singleCount = state.sessions.length - multiCount;
     if ($("single-sessions-count")) $("single-sessions-count").textContent = String(singleCount);
@@ -516,7 +516,7 @@
     }
     el.innerHTML = visible.map((s) => {
       const isCanary = s.route === "canary";
-      const isSingle = !isCanary && Number(s.turns || 0) <= 1 && Number(s.tool_calls || 0) === 0;
+      const isSingle = !isCanary && Number(s.turns || 0) <= 1;
       const routeCls = isCanary ? "ok" : "neutral";
       const routeLabel = isCanary ? "canary" : (isSingle ? "single request" : "primary");
       const outIcon = s.outcome === "pass" ? "👍 task pass" : (s.outcome === "fail" ? "👎 task fail" : (isCanary ? "unreviewed" : "shadow only"));

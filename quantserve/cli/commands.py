@@ -174,7 +174,13 @@ def cmd_init(args: Any) -> int:
     if found:
         first = found[0]
         local_models = first.get("models") or []
-        model = local_models[0] if local_models else "local-model"
+        prev_cand_model = cfg.candidates[0].model if (existed and cfg.candidates) else None
+        if prev_cand_model and prev_cand_model in local_models:
+            default_idx = local_models.index(prev_cand_model) + 1
+            model = prev_cand_model
+        else:
+            default_idx = 1
+            model = local_models[0] if local_models else "local-model"
         if (
             len(local_models) > 1
             and not getattr(args, "candidate_model", None)
@@ -182,13 +188,18 @@ def cmd_init(args: Any) -> int:
             and not getattr(args, "json", False)
             and os.sys.stdin.isatty()
         ):
+            shown_models = list(local_models[:12])
+            if prev_cand_model and prev_cand_model in local_models and prev_cand_model not in shown_models:
+                shown_models[-1] = prev_cand_model
+                default_idx = len(shown_models)
             console.print(f"[bold]{first['name']} ({first['base_url']}) serves {len(local_models)} models:[/bold]")
-            for idx, m_id in enumerate(local_models[:12], start=1):
-                console.print(f"  [{idx}] {m_id}")
+            for idx, m_id in enumerate(shown_models, start=1):
+                tag = " [dim](current)[/dim]" if prev_cand_model and m_id == prev_cand_model else ""
+                console.print(f"  [{idx}] {m_id}{tag}")
             try:
-                raw_m = input(f"Choose Candidate model [1-{min(12, len(local_models))}, default 1]: ").strip()
-                if raw_m.isdigit() and 1 <= int(raw_m) <= min(12, len(local_models)):
-                    model = local_models[int(raw_m) - 1]
+                raw_m = input(f"Choose Candidate model [1-{len(shown_models)}, default {default_idx}]: ").strip()
+                if raw_m.isdigit() and 1 <= int(raw_m) <= len(shown_models):
+                    model = shown_models[int(raw_m) - 1]
             except (EOFError, KeyboardInterrupt):
                 pass
         cfg.candidates = [

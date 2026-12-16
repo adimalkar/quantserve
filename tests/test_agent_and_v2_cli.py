@@ -244,3 +244,44 @@ def test_init_auto_detects_provider_env_key_and_warns_when_missing(tmp_path: Pat
     out_bak = json.loads(capsys.readouterr().out)
     bak_file = Path(out_bak["backup"])
     assert bak_file.is_file() and "# custom user edit" in bak_file.read_text(encoding="utf-8")
+
+
+def test_reinit_preserves_previously_configured_candidate_model_as_default(tmp_path: Path, monkeypatch, capsys):
+    """Regression for QA-18: confirmed re-init defaults to the previously selected candidate model if still served."""
+    from quantserve.cli import commands as cli_commands
+    from quantserve.shadow.config import load_shadow_config
+
+    fake_servers = [
+        {
+            "name": "llama-swap",
+            "base_url": "http://127.0.0.1:8081/v1",
+            "models": ["qwen3.6-35b", "qwen4-35b", "gemma3-27b", "llama3-8b"],
+        }
+    ]
+
+    async def _fake_discover():
+        return fake_servers
+
+    monkeypatch.setattr(cli_commands, "discover_local_servers", _fake_discover)
+    monkeypatch.setenv("DEEPSEEK_API_KEY", "sk-test-dummy")
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+
+    cfg_path = tmp_path / "quantserve.yaml"
+    # 1. First init selects model #2 (qwen4-35b)
+    assert cli_main(["init", "--config", str(cfg_path), "--candidate-model", "qwen4-35b", "--json"]) == 0
+    capsys.readouterr()
+    assert load_shadow_config(cfg_path).candidates[0].model == "qwen4-35b"
+
+    # 2. Re-init in interactive TTY: answer 'y' to overwrite, press Enter (default) at candidate model prompt
+    prompts_seen = []
+    answers = iter(["y", ""])
+    monkeypatch.setattr("builtins.input", lambda p="": (prompts_seen.append(p), next(answers))[1])
+    monkeypatch.setattr(cli_commands.os.sys.stdin, "isatty", lambda: True)
+
+    assert cli_main(["init", "--config", str(cfg_path)]) == 0
+    capsys.readouterr()
+    assert any("default 2" in p for p in prompts_seen)
+    assert load_shadow_config(cfg_path).candidates[0].model == "qwen4-35b"
+    assert cfg_path.with_name("quantserve.yaml.bak").is_file()

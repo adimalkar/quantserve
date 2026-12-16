@@ -1421,3 +1421,43 @@ async def test_successful_canary_traffic_clears_outage_warning_across_reload(tmp
         assert s_down_again["candidate_down_warning"] and "Candidate looks down" in s_down_again["candidate_down_warning"]
     finally:
         store.close()
+
+
+def test_upload_parser_extracts_transcript_assistant_baseline_and_rejects_empty_baseline():
+    """Regression for QA-19: transcript-only JSONL uses trailing assistant turn as baseline; missing baselines are flagged."""
+    from quantserve.shadow.replay import parse_uploaded_logs_with_errors
+
+    jsonl = "\n".join(
+        [
+            json.dumps(
+                {
+                    "messages": [
+                        {"role": "user", "content": "Name the largest planet."},
+                        {"role": "assistant", "content": "Jupiter."},
+                    ]
+                }
+            ),
+            json.dumps(
+                {
+                    "messages": [
+                        {"role": "user", "content": "Check weather in Tokyo."},
+                        {
+                            "role": "assistant",
+                            "content": "",
+                            "tool_calls": [{"function": {"name": "get_weather", "arguments": '{"city":"Tokyo"}'}}],
+                        },
+                    ]
+                }
+            ),
+            json.dumps({"messages": [{"role": "user", "content": "Prompt without any baseline answer"}]}),
+        ]
+    )
+    rows, warnings = parse_uploaded_logs_with_errors(jsonl, filename="transcripts.jsonl")
+    assert len(rows) == 2
+    assert rows[0]["messages"] == [{"role": "user", "content": "Name the largest planet."}]
+    assert rows[0]["expected_content"] == "Jupiter."
+    assert rows[1]["messages"] == [{"role": "user", "content": "Check weather in Tokyo."}]
+    assert len(rows[1]["expected_tool_calls"]) == 1
+    assert rows[1]["expected_tool_calls"][0]["function"]["name"] == "get_weather"
+    assert len(warnings) == 1
+    assert "Line 3" in warnings[0] and "missing baseline response" in warnings[0]

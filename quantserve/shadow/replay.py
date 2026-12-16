@@ -582,6 +582,9 @@ def parse_uploaded_logs_with_errors(raw_text: str, filename: str = "upload.jsonl
                 if not prompt:
                     warnings.append(f"Row {idx}: missing prompt/input/user column")
                     continue
+                if not str(expected).strip():
+                    warnings.append(f"Row {idx}: missing baseline response (response/expected_content/output column); skipped")
+                    continue
                 msgs = []
                 if row.get("system"):
                     msgs.append({"role": "system", "content": row["system"]})
@@ -644,6 +647,29 @@ def parse_uploaded_logs_with_errors(raw_text: str, filename: str = "upload.jsonl
             or obj.get("output")
             or ""
         )
+        expected_tool_calls = obj.get("expected_tool_calls") or obj.get("tool_calls") or []
+        if not isinstance(expected_tool_calls, list):
+            expected_tool_calls = []
+
+        # QA-19: Support transcript-only JSONL records where the baseline is the trailing assistant turn
+        if not str(expected).strip() and not expected_tool_calls:
+            if len(msgs) >= 2 and isinstance(msgs[-1], dict) and str(msgs[-1].get("role") or "").lower() == "assistant":
+                last_asst = msgs[-1]
+                asst_content = str(last_asst.get("content") or "")
+                asst_tools = last_asst.get("tool_calls") or []
+                if not isinstance(asst_tools, list):
+                    asst_tools = []
+                if asst_content.strip() or asst_tools:
+                    expected = asst_content
+                    expected_tool_calls = asst_tools
+                    msgs = msgs[:-1]
+
+        if not str(expected).strip() and not expected_tool_calls:
+            warnings.append(
+                f"Line {lineno}: missing baseline response (provide 'response'/'expected_content' or end 'messages' with an 'assistant' turn); skipped"
+            )
+            continue
+
         # Preserve forwarded generation params from uploaded JSONL (either nested extra_params or top-level)
         upload_extras = extract_forwarded_request_params(obj.get("extra_params") if isinstance(obj.get("extra_params"), dict) else None)
         for pkey in (
@@ -670,7 +696,7 @@ def parse_uploaded_logs_with_errors(raw_text: str, filename: str = "upload.jsonl
                 "temperature": obj.get("temperature"),
                 "extra_params": upload_extras or None,
                 "expected_content": str(expected),
-                "expected_tool_calls": obj.get("expected_tool_calls") or obj.get("tool_calls") or [],
+                "expected_tool_calls": expected_tool_calls,
                 "primary_model": str(obj.get("model") or obj.get("primary_model") or "uploaded-baseline"),
             }
         )

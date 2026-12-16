@@ -224,6 +224,7 @@ def _render_shadow_markdown(summary: Dict[str, Any], primary_label: str) -> str:
         f"- **Primary:** `{primary_label}`",
         f"- **Candidate:** `{summary.get('active_candidate') or '—'}`",
         f"- **Verdict:** `{summary['verdict']}` (**{summary['parity_pct']}%** parity across {summary['compared']} real requests"
+        + (f"; **{summary['queued_count']} queued**" if summary.get("queued_count") else "")
         + (f"; **{summary['incompatible']} incompatible**" if summary.get("incompatible") else "")
         + ")",
         f"- **Projected Monthly Savings ({summary['monthly_request_volume']:,} req/mo):** "
@@ -262,11 +263,13 @@ class ShadowServerState:
         self.sse_clients: Set[asyncio.Queue[Optional[str]]] = set()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._queued_captures: List[str] = []
+        self.store.clear_stale_shadow_queue()
 
     def spawn_shadow(self, capture_id: str, coro: Any) -> asyncio.Task[Any]:
-        """Track a queued/in-flight background shadow task so Studio shows live queue depth."""
+        """Track a queued/in-flight background shadow task so Studio, CLI, and MCP share live queue state."""
         if capture_id not in self._queued_captures:
             self._queued_captures.append(capture_id)
+        self.store.enqueue_shadow(capture_id)
         self.notify_ui("queue")
 
         async def _wrapped() -> Any:
@@ -277,6 +280,7 @@ class ShadowServerState:
                     self._queued_captures.remove(capture_id)
                 except ValueError:
                     pass
+                self.store.dequeue_shadow(capture_id)
                 self.notify_ui("queue")
 
         return self.spawn_background(_wrapped())
@@ -1734,8 +1738,12 @@ def create_shadow_app(
         summary["canary_comparison_sample_rate"] = state.config.canary_comparison_sample_rate
         summary["canary_fallback_to_primary"] = state.config.canary_fallback_to_primary
         summary["redact_pii"] = state.config.redact_pii
-        summary["queued_count"] = len(state._queued_captures)
-        summary["queued_ids"] = list(state._queued_captures)
+        if state._queued_captures:
+            merged_q = list(dict.fromkeys([*state._queued_captures, *(summary.get("queued_ids") or [])]))
+            summary["queued_ids"] = merged_q
+            summary["queued_count"] = len(merged_q)
+            if summary["queued_count"] > 0:
+                summary["verdict"] = "TESTING"
         # Check live configured primary pricing even before traffic arrives (or if custom price now configured)
         _p_rates, p_price_src = lookup_model_pricing(
             state.config.primary.model,

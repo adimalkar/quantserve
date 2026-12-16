@@ -1,7 +1,7 @@
 """Zero-config SQLite capture store, content-addressed cache, and spend ledger."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -254,6 +254,17 @@ class CaptureStore:
                     cost_saved_usd REAL NOT NULL DEFAULT 0.0,
                     model TEXT NOT NULL DEFAULT '',
                     detail TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS shadow_queue (
+                    capture_id TEXT PRIMARY KEY REFERENCES captures(id) ON DELETE CASCADE,
+                    queued_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS candidate_health (
+                    candidate_label TEXT PRIMARY KEY,
+                    last_ok_at TEXT NOT NULL,
+                    last_ok_source TEXT NOT NULL DEFAULT 'shadow'
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_captures_created ON captures(created_at DESC);
@@ -514,7 +525,84 @@ class CaptureStore:
                 ),
             )
             self._conn.commit()
+        if (route or "") == "canary" and not is_error:
+            health_lbl = (label or model or "").strip()
+            if health_lbl:
+                self.record_candidate_health(health_lbl, source="canary")
         self._notify_change("session")
+
+    # --- Shadow Queue & Candidate Health (shared across Proxy, Studio, CLI, MCP) ---
+    def enqueue_shadow(self, capture_id: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO shadow_queue (capture_id, queued_at) VALUES (?, ?)",
+                (capture_id, _utc_now_iso()),
+            )
+            self._conn.commit()
+
+    def dequeue_shadow(self, capture_id: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM shadow_queue WHERE capture_id = ?", (capture_id,))
+            self._conn.commit()
+
+    def clear_stale_shadow_queue(self) -> int:
+        with self._lock:
+            cur = self._conn.execute("DELETE FROM shadow_queue")
+            self._conn.commit()
+            return int(cur.rowcount)
+
+    def list_queued_capture_ids(
+        self,
+        candidate_label: Optional[str] = None,
+        max_age_s: float = 1800.0,
+    ) -> List[str]:
+        cutoff = (datetime.now(timezone.utc) - timedelta(seconds=max(1.0, float(max_age_s)))).isoformat()
+        with self._lock:
+            if candidate_label:
+                rows = self._conn.execute(
+                    """
+                    SELECT q.capture_id
+                    FROM shadow_queue q
+                    WHERE q.queued_at >= ?
+                      AND NOT EXISTS (
+                          SELECT 1 FROM shadow_results s
+                          WHERE s.capture_id = q.capture_id AND s.candidate_label = ?
+                      )
+                    ORDER BY q.queued_at ASC
+                    """,
+                    (cutoff, candidate_label),
+                ).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """
+                    SELECT q.capture_id
+                    FROM shadow_queue q
+                    WHERE q.queued_at >= ?
+                      AND NOT EXISTS (
+                          SELECT 1 FROM shadow_results s
+                          WHERE s.capture_id = q.capture_id
+                      )
+                    ORDER BY q.queued_at ASC
+                    """,
+                    (cutoff,),
+                ).fetchall()
+        return [str(r["capture_id"]) for r in rows]
+
+    def record_candidate_health(self, candidate_label: str, source: str = "shadow") -> None:
+        if not candidate_label:
+            return
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO candidate_health (candidate_label, last_ok_at, last_ok_source)
+                VALUES (?, ?, ?)
+                ON CONFLICT(candidate_label) DO UPDATE SET
+                    last_ok_at = excluded.last_ok_at,
+                    last_ok_source = excluded.last_ok_source
+                """,
+                (candidate_label, _utc_now_iso(), source),
+            )
+            self._conn.commit()
 
     def set_session_outcome(
         self,
@@ -677,6 +765,8 @@ class CaptureStore:
                 ),
             )
             self._conn.commit()
+        if diff_status not in {"untested", "error", "incompatible"}:
+            self.record_candidate_health(candidate_label, source="shadow")
         self._notify_change("shadow")
         return rid
 
@@ -730,6 +820,8 @@ class CaptureStore:
             else:
                 cur = self._conn.execute("DELETE FROM captures")
                 self._conn.execute("DELETE FROM agent_sessions")
+                self._conn.execute("DELETE FROM shadow_queue")
+                self._conn.execute("DELETE FROM candidate_health")
             self._conn.commit()
             deleted = cur.rowcount
         self._notify_change("clear")
@@ -998,6 +1090,7 @@ class CaptureStore:
         self,
         candidate_label: Optional[str] = None,
         monthly_volume: int = 100_000,
+        min_ready_samples: int = 5,
     ) -> Dict[str, Any]:
         """Compute KPI verdict, parity %, projected monthly savings, and failure clusters."""
         labels = self.list_candidate_labels()
@@ -1011,6 +1104,7 @@ class CaptureStore:
                     SELECT
                         c.id AS capture_id, c.primary_model, c.primary_url, c.primary_e2e_ms,
                         c.primary_cost_usd, c.primary_prompt_tokens, c.primary_completion_tokens,
+                        s.created_at AS shadow_created_at,
                         s.candidate_label, s.candidate_model, s.candidate_url, s.e2e_ms AS cand_e2e_ms,
                         s.cost_usd AS cand_cost_usd, s.diff_status, s.failure_type,
                         s.diff_details_json, s.human_verdict, s.from_cache,
@@ -1023,8 +1117,13 @@ class CaptureStore:
                     """,
                     (active_label,),
                 ).fetchall()
+                health_row = self._conn.execute(
+                    "SELECT last_ok_at, last_ok_source FROM candidate_health WHERE candidate_label = ?",
+                    (active_label,),
+                ).fetchone()
             else:
                 rows = []
+                health_row = None
 
         from quantserve.shadow.config import is_private_or_local_url, lookup_model_pricing
 
@@ -1038,6 +1137,7 @@ class CaptureStore:
         consecutive_failures = 0
         still_counting_consec = True
         last_failure_reason: Optional[str] = None
+        latest_failure_at: Optional[str] = None
         cache_hits = 0
         clusters: Dict[str, Dict[str, Any]] = {}
         p_e2es: List[float] = []
@@ -1091,6 +1191,8 @@ class CaptureStore:
                         consecutive_failures += 1
                         if last_failure_reason is None:
                             last_failure_reason = ft
+                        if latest_failure_at is None:
+                            latest_failure_at = str(r["shadow_created_at"] or "")
                     else:
                         still_counting_consec = False
                 continue
@@ -1100,6 +1202,8 @@ class CaptureStore:
                     consecutive_failures += 1
                     if last_failure_reason is None:
                         last_failure_reason = ft
+                    if latest_failure_at is None:
+                        latest_failure_at = str(r["shadow_created_at"] or "")
                 else:
                     still_counting_consec = False
 
@@ -1194,12 +1298,29 @@ class CaptureStore:
             else:
                 latency_summary = "~1.0x P95"
 
-        if compared == 0 and incompatible > 0:
+        # QA-20: If the candidate has served healthy traffic (e.g. live canary 200s) more recently
+        # than the latest shadow failure, clear the stale outage warning.
+        if (
+            consecutive_failures >= 3
+            and health_row is not None
+            and latest_failure_at
+            and str(health_row["last_ok_at"] or "") > latest_failure_at
+        ):
+            consecutive_failures = 0
+            last_failure_reason = None
+
+        queued_ids = self.list_queued_capture_ids(active_label)
+        queued_count = len(queued_ids)
+        min_ready = max(1, int(min_ready_samples))
+
+        if queued_count > 0:
+            verdict = "TESTING"
+        elif compared == 0 and incompatible > 0:
             verdict = "DO_NOT_SWITCH"
         elif compared == 0:
             verdict = "NO_DATA"
         elif parity_pct >= 95.0 and errors == 0 and incompatible == 0:
-            verdict = "READY_TO_SWITCH"
+            verdict = "READY_TO_SWITCH" if compared >= min_ready else "LOW_SAMPLE"
         elif parity_pct >= 85.0:
             verdict = "REVIEW_DIVERGENCES"
         else:
@@ -1208,6 +1329,10 @@ class CaptureStore:
         verdict_parts: List[str] = []
         if compared > 0:
             verdict_parts.append(f"Correct {matched}/{compared} ({parity_pct:.1f}%)")
+            if queued_count > 0:
+                verdict_parts.append(f"{queued_count} queued")
+            elif verdict == "LOW_SAMPLE":
+                verdict_parts.append(f"need {min_ready}+ tested")
             if incompatible > 0:
                 verdict_parts.append(f"{incompatible} incompatible")
             if latency_summary:
@@ -1219,6 +1344,8 @@ class CaptureStore:
                     verdict_parts.append(f"saves ${est_monthly_savings:,.2f}/mo")
                 else:
                     verdict_parts.append(f"+${abs(est_monthly_savings):,.2f}/mo")
+        elif queued_count > 0:
+            verdict_parts.append(f"Testing ({queued_count} queued)")
         elif incompatible > 0:
             verdict_parts.append(f"{incompatible} request(s) incompatible with candidate")
         else:
@@ -1239,6 +1366,9 @@ class CaptureStore:
             "incompatible": incompatible,
             "untested": untested,
             "untested_reasons": untested_reasons,
+            "queued_count": queued_count,
+            "queued_ids": queued_ids,
+            "min_ready_samples": min_ready,
             "consecutive_candidate_failures": consecutive_failures,
             "candidate_down_warning": (
                 f"Candidate looks down — last {consecutive_failures} consecutive shadow requests failed "

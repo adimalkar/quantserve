@@ -302,6 +302,7 @@ def cmd_status(args: Any) -> int:
             or summary["parity_pct"] < min_parity
             or summary["errors"] > 0
             or summary.get("incompatible", 0) > 0
+            or summary.get("queued_count", 0) > 0
         ):
             exit_code = 1
 
@@ -325,6 +326,8 @@ def cmd_status(args: Any) -> int:
     breakdown += f" · diverged={summary['diverged']} · errors={summary['errors']}"
     if summary.get("incompatible", 0) > 0:
         breakdown += f" · incompatible={summary['incompatible']}"
+    if summary.get("queued_count", 0) > 0:
+        breakdown += f" · queued={summary['queued_count']}"
     if summary.get("untested", 0) > 0:
         reason_labels = {
             "primary_empty": "primary returned empty",

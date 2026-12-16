@@ -1036,8 +1036,8 @@ async def test_candidate_http_502_outage_is_untested_and_preserves_verdict(tmp_p
     )
 
     try:
-        # 3 clean matches while candidate is healthy
-        for i in range(3):
+        # 5 clean matches while candidate is healthy (minimum sample size for READY_TO_SWITCH)
+        for i in range(5):
             cid = store.insert_capture(
                 primary_label="DeepSeek",
                 primary_url="https://api.deepseek.com/v1",
@@ -1078,8 +1078,8 @@ async def test_candidate_http_502_outage_is_untested_and_preserves_verdict(tmp_p
             )
 
         summary = store.get_summary(candidate_label="Local Qwen4")
-        assert summary["compared"] == 3
-        assert summary["matched"] == 3
+        assert summary["compared"] == 5
+        assert summary["matched"] == 5
         assert summary["errors"] == 0
         assert summary["untested"] == 4
         assert summary["untested_reasons"].get("candidate_unavailable") == 4
@@ -1105,8 +1105,8 @@ async def test_candidate_http_502_outage_is_untested_and_preserves_verdict(tmp_p
             )
             assert resp_v.status == 400
             s_after = await (await client.get("/api/summary?candidate=Local+Qwen4")).json()
-            assert s_after["compared"] == 3
-            assert s_after["matched"] == 3
+            assert s_after["compared"] == 5
+            assert s_after["matched"] == 5
             assert s_after["untested"] == 4
 
         # Defense-in-depth: even if a legacy DB row has human_verdict='acceptable' on an untested row,
@@ -1117,8 +1117,8 @@ async def test_candidate_http_502_outage_is_untested_and_preserves_verdict(tmp_p
         )
         store._conn.commit()
         s_legacy = store.get_summary(candidate_label="Local Qwen4")
-        assert s_legacy["compared"] == 3
-        assert s_legacy["matched"] == 3
+        assert s_legacy["compared"] == 5
+        assert s_legacy["matched"] == 5
         assert s_legacy["untested"] == 4
         assert store.set_human_verdict(latest_id, "Local Qwen4", None) is True
     finally:
@@ -1237,4 +1237,187 @@ async def test_http_400_request_incompatibility_separated_from_parity_but_blocks
     finally:
         c_srv.shutdown()
         c_srv.server_close()
+        store.close()
+
+
+def test_cli_status_and_export_share_testing_queue_and_low_sample_readiness(tmp_path: Path, capsys):
+    """Regression for QA-5 (reopened): CLI `quantserve status`, Markdown export, MCP, and Studio share TESTING/LOW_SAMPLE readiness."""
+    from quantserve.agent.mcp_server import format_compact_summary
+    from quantserve.cli import main as cli_main
+    from quantserve.shadow.proxy import _render_shadow_markdown
+
+    db_path = tmp_path / "unified_readiness.db"
+    store = CaptureStore(db_path)
+    try:
+        # 1. With 3/3 matches (below 5-sample minimum), all surfaces report LOW_SAMPLE (not READY_TO_SWITCH)
+        for i in range(3):
+            cid = store.insert_capture(
+                primary_label="DeepSeek",
+                primary_url="https://api.deepseek.com/v1",
+                primary_model="deepseek-flash",
+                messages=[{"role": "user", "content": f"q {i}"}],
+                primary_content='{"ok": true}',
+                primary_e2e_ms=100.0,
+            )
+            store.upsert_shadow_result(
+                capture_id=cid,
+                candidate_label="Local Qwen4",
+                candidate_url="http://127.0.0.1:8081/v1",
+                candidate_model="qwen4-35b",
+                content='{"ok": true}',
+                diff_status="match",
+                failure_type="match",
+                similarity_score=1.0,
+                diff_details={},
+            )
+        s3 = store.get_summary("Local Qwen4")
+        assert s3["verdict"] == "LOW_SAMPLE"
+        assert format_compact_summary(s3)["verdict"] == "LOW_SAMPLE"
+
+        # 2. Add 2 more matches (5/5) + 3 queued captures -> CLI, MCP, and Markdown all report TESTING + 3 queued!
+        for i in range(3, 5):
+            cid = store.insert_capture(
+                primary_label="DeepSeek",
+                primary_url="https://api.deepseek.com/v1",
+                primary_model="deepseek-flash",
+                messages=[{"role": "user", "content": f"q {i}"}],
+                primary_content='{"ok": true}',
+                primary_e2e_ms=100.0,
+            )
+            store.upsert_shadow_result(
+                capture_id=cid,
+                candidate_label="Local Qwen4",
+                candidate_url="http://127.0.0.1:8081/v1",
+                candidate_model="qwen4-35b",
+                content='{"ok": true}',
+                diff_status="match",
+                failure_type="match",
+                similarity_score=1.0,
+                diff_details={},
+            )
+        queued_cids = []
+        for i in range(3):
+            qcid = store.insert_capture(
+                primary_label="DeepSeek",
+                primary_url="https://api.deepseek.com/v1",
+                primary_model="deepseek-flash",
+                messages=[{"role": "user", "content": f"queued {i}"}],
+                primary_content='{"ok": true}',
+                primary_e2e_ms=100.0,
+            )
+            store.enqueue_shadow(qcid)
+            queued_cids.append(qcid)
+
+        s_queued = store.get_summary("Local Qwen4")
+        assert s_queued["verdict"] == "TESTING"
+        assert s_queued["queued_count"] == 3
+        assert "3 queued" in s_queued["verdict_summary"]
+        assert "3 queued" in _render_shadow_markdown(s_queued, "DeepSeek")
+        assert format_compact_summary(s_queued)["queued_count"] == 3
+
+        # CLI status (both --agent JSON and human table) reports TESTING + queued_count=3 and fails --min-parity
+        rc = cli_main(["status", "--db", str(db_path), "--candidate", "Local Qwen4", "--min-parity", "95", "--agent"])
+        assert rc == 1
+        agent_out = json.loads(capsys.readouterr().out)
+        assert agent_out["verdict"] == "TESTING"
+        assert agent_out["queued_count"] == 3
+
+        rc_human = cli_main(["status", "--db", str(db_path), "--candidate", "Local Qwen4"])
+        assert rc_human == 0
+        human_out = capsys.readouterr().out
+        assert "TESTING" in human_out and "queued=3" in human_out
+
+        # 3. Once queued shadows finish/dequeue, verdict transitions cleanly to READY_TO_SWITCH and gate passes
+        for qcid in queued_cids:
+            store.dequeue_shadow(qcid)
+        assert store.get_summary("Local Qwen4")["verdict"] == "READY_TO_SWITCH"
+        assert cli_main(["status", "--db", str(db_path), "--candidate", "Local Qwen4", "--min-parity", "95", "--agent"]) == 0
+        capsys.readouterr()
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_successful_canary_traffic_clears_outage_warning_across_reload(tmp_path: Path):
+    """Regression for QA-20: healthy HTTP 200 canary traffic clears the 'Candidate looks down' banner persistently."""
+    import time as _time
+
+    db_path = tmp_path / "canary_health.db"
+    store = CaptureStore(db_path)
+    try:
+        # 1. Trigger 3 consecutive 502 outages -> banner appears
+        for i in range(3):
+            cid = store.insert_capture(
+                primary_label="DeepSeek",
+                primary_url="https://api.deepseek.com/v1",
+                primary_model="deepseek-flash",
+                messages=[{"role": "user", "content": f"down {i}"}],
+                primary_content="ok",
+                primary_e2e_ms=100.0,
+            )
+            store.upsert_shadow_result(
+                capture_id=cid,
+                candidate_label="Local Qwen4",
+                candidate_url="http://127.0.0.1:8081/v1",
+                candidate_model="qwen4-35b",
+                content="",
+                status=502,
+                error="Candidate unreachable (HTTP 502 from proxy, 6 ms) — is the server running?",
+                diff_status="untested",
+                failure_type="candidate_unavailable",
+                similarity_score=0.0,
+                diff_details={},
+            )
+        s_down = store.get_summary("Local Qwen4")
+        assert s_down["consecutive_candidate_failures"] == 3
+        assert s_down["candidate_down_warning"] and "Candidate looks down" in s_down["candidate_down_warning"]
+
+        # 2. Candidate recovers and serves live canary traffic (HTTP 200, 0% comparison rate -> no new shadow rows)
+        _time.sleep(0.01)
+        store.record_session_turn(
+            session_id="sess-canary-1",
+            route="canary",
+            model="qwen4-35b",
+            label="Local Qwen4",
+            first_prompt="hello canary",
+            is_error=False,
+            e2e_ms=300.0,
+        )
+        s_recovered = store.get_summary("Local Qwen4")
+        assert s_recovered["consecutive_candidate_failures"] == 0
+        assert s_recovered["candidate_down_warning"] is None
+
+        # Persists across store reopen / page reload
+        store.close()
+        store = CaptureStore(db_path)
+        s_reloaded = store.get_summary("Local Qwen4")
+        assert s_reloaded["candidate_down_warning"] is None
+
+        # 3. If candidate crashes again later (3 new 502s after recovery), banner reappears
+        _time.sleep(0.01)
+        for i in range(3):
+            cid = store.insert_capture(
+                primary_label="DeepSeek",
+                primary_url="https://api.deepseek.com/v1",
+                primary_model="deepseek-flash",
+                messages=[{"role": "user", "content": f"down again {i}"}],
+                primary_content="ok",
+                primary_e2e_ms=100.0,
+            )
+            store.upsert_shadow_result(
+                capture_id=cid,
+                candidate_label="Local Qwen4",
+                candidate_url="http://127.0.0.1:8081/v1",
+                candidate_model="qwen4-35b",
+                content="",
+                status=502,
+                error="Candidate unreachable (HTTP 502)",
+                diff_status="untested",
+                failure_type="candidate_unavailable",
+                similarity_score=0.0,
+                diff_details={},
+            )
+        s_down_again = store.get_summary("Local Qwen4")
+        assert s_down_again["candidate_down_warning"] and "Candidate looks down" in s_down_again["candidate_down_warning"]
+    finally:
         store.close()

@@ -122,10 +122,10 @@
     const queuedCnt = Number(s.queued_count || 0);
     $("kpi-parity").textContent = s.compared > 0 ? `${s.parity_pct.toFixed(1)}%` : "—";
     const badge = $("kpi-verdict-badge");
-    if (queuedCnt > 0) {
+    if (s.verdict === "TESTING" || queuedCnt > 0) {
       badge.textContent = `TESTING (${queuedCnt} QUEUED)`;
       badge.className = "verdict-pill neutral";
-    } else if (s.verdict === "READY_TO_SWITCH" && s.compared > 0 && s.compared < 5) {
+    } else if (s.verdict === "LOW_SAMPLE") {
       badge.textContent = `LOW SAMPLE (${s.compared} TESTED)`;
       badge.className = "verdict-pill warn";
     } else {

@@ -9,7 +9,7 @@ import json
 import os
 import sys
 import time
-from typing import Any, Dict, List, Optional, Sequence, TextIO
+from typing import Any, Callable, Dict, List, Optional, Sequence, TextIO
 from urllib.parse import urlparse
 
 from quantserve import __version__
@@ -18,6 +18,7 @@ from quantserve.shadow.replay import replay_captures
 from quantserve.shadow.store import CaptureStore
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+MCP_LOG_LEVELS = ("debug", "info", "notice", "warning", "error", "critical", "alert", "emergency")
 MCP_SERVER_INSTRUCTIONS = (
     "Always call quantserve_summary first (~150 tokens) to inspect migration parity, quota_saved, and "
     "failure_clusters before calling quantserve_inspect on 1-2 failing sample_ids. Only invoke "
@@ -359,10 +360,15 @@ class QuantServeMCPServer:
         config: Optional[ShadowConfig] = None,
         store: Optional[CaptureStore] = None,
         audit_stream: Optional[TextIO] = None,
+        notify: Optional[Callable[[Dict[str, Any]], None]] = None,
     ):
         self.config = config or load_shadow_config()
+        self._active: Dict[Any, Optional[asyncio.Task]] = {}
+        self._tool_lock = asyncio.Lock()
         self.store = store or CaptureStore(self.config.db_path)
+        self._log_level: Optional[str] = None  # Clients opt in with logging/setLevel.
         self._audit_stream = audit_stream
+        self._notify = notify
 
     def _audit_log(self, event: Dict[str, Any]) -> None:
         stream = self._audit_stream if self._audit_stream is not None else sys.stderr
@@ -371,6 +377,27 @@ class QuantServeMCPServer:
             stream.flush()
         except Exception:
             pass
+
+        if self._notify is None or self._log_level is None:
+            return
+        if event["ok"]:
+            level = "info"
+        elif event.get("code") == -32602:
+            level = "warning"
+        else:
+            level = "error"
+        if MCP_LOG_LEVELS.index(level) < MCP_LOG_LEVELS.index(self._log_level):
+            return
+
+        # Only expose public tool names, outcome and timing. Never forward raw audit records.
+        tool = next((t["name"] for t in MCP_TOOLS if t["name"] == event["tool"]), "unknown")
+        data = {"event": "mcp_tool_call", "tool": tool, "ok": event["ok"], "ms": event["ms"]}
+        with contextlib.suppress(Exception):  # A diagnostic failure must not change the tool result.
+            self._notify({
+                "jsonrpc": "2.0",
+                "method": "notifications/message",
+                "params": {"level": level, "logger": "quantserve", "data": data},
+            })
 
     async def handle_request(self, msg: Any) -> Optional[Dict[str, Any]]:
         if not isinstance(msg, dict):
@@ -400,6 +427,15 @@ class QuantServeMCPServer:
 
         # JSON-RPC 2.0 §4.1: notifications (no id / id is null) MUST NOT receive a response
         if not has_id:
+            if method == "notifications/cancelled" and "id" not in msg:
+                params = msg.get("params")
+                if isinstance(params, dict) and isinstance(params.get("reason", ""), str):
+                    target = params.get("requestId")
+                    # False and 0 compare equal in Python. Only exact MCP IDs can cancel.
+                    task = self._active.get(target) if type(target) in (int, str) else None
+                    if task is not None:
+                        self._active[target] = None  # Ignore repeats while cleanup runs.
+                        task.cancel()
             return None
 
         raw_params = msg.get("params")
@@ -414,6 +450,29 @@ class QuantServeMCPServer:
                 "error": {"code": -32602, "message": "Invalid params: params must be an object"},
             }
 
+        if method != "tools/call":
+            return await self._dispatch(method, req_id, params)
+
+        if type(req_id) not in (int, str) or req_id in self._active:
+            return {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid or duplicate active tool request ID"},
+            }
+        self._active[req_id] = asyncio.current_task()
+        try:
+            # Serialize tools as before. Queued calls are cancellable too.
+            async with self._tool_lock:
+                response = await self._dispatch(method, req_id, params)
+            return response if self._active[req_id] is not None else None
+        except asyncio.CancelledError:
+            if self._active[req_id] is not None:
+                raise  # Preserve cancellation from the enclosing task.
+            return None
+        finally:
+            del self._active[req_id]
+
+    async def _dispatch(self, method: str, req_id: Any, params: Dict[str, Any]) -> Dict[str, Any]:
         if method == "initialize":
             req_ver = str(params.get("protocolVersion") or "")
             proto = req_ver if req_ver in SUPPORTED_PROTOCOL_VERSIONS else SUPPORTED_PROTOCOL_VERSIONS[0]
@@ -422,13 +481,24 @@ class QuantServeMCPServer:
                 "id": req_id,
                 "result": {
                     "protocolVersion": proto,
-                    "capabilities": {"tools": {}},
+                    "capabilities": {"tools": {}, "logging": {}},
                     "serverInfo": {"name": "quantserve", "version": __version__},
                     "instructions": MCP_SERVER_INSTRUCTIONS,
                 },
             }
 
         if method == "ping":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+        if method == "logging/setLevel":
+            level = params.get("level")
+            if level not in MCP_LOG_LEVELS:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": "Invalid params: expected a standard MCP log level"},
+                }
+            self._log_level = level
             return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
         if method == "tools/list":
@@ -456,7 +526,9 @@ class QuantServeMCPServer:
 
             t0 = time.perf_counter()
             try:
-                payload = await self._call_tool(tool_name, args)
+                meta = params.get("_meta")
+                token = meta.get("progressToken") if isinstance(meta, dict) else None
+                payload = await self._call_tool(tool_name, args, progress_token=token)
                 self._audit_log(
                     {
                         "event": "mcp_tool_call",
@@ -514,7 +586,9 @@ class QuantServeMCPServer:
             "error": {"code": -32601, "message": f"Method not found: {method}"},
         }
 
-    async def _call_tool(self, name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    async def _call_tool(
+        self, name: str, args: Dict[str, Any], *, progress_token: Any = None
+    ) -> Dict[str, Any]:
         if name == "quantserve_summary":
             _check_allowed_keys(args, {"candidate", "monthly_volume"}, name)
             cand_label = args.get("candidate")
@@ -572,13 +646,37 @@ class QuantServeMCPServer:
                 cand = self.config.candidates[0]
             else:
                 raise ValueError("No candidate configured. Run `quantserve init` or pass candidate_url & candidate_model.")
-            res = await replay_captures(
-                store=self.store,
-                config=self.config,
-                candidate=cand,
-                only_diverged=only_div,
-                limit=limit,
-            )
+            # Tokens belong to one request. Zero is valid, but JSON booleans are not integers.
+            notify = self._notify if type(progress_token) in (str, int) else None
+            last_sent: Optional[float] = None
+
+            def report(done: int, total: int, _capture_id: str, _outcome: Dict[str, Any]) -> None:
+                nonlocal last_sent
+                if notify is None:
+                    return
+                now = time.monotonic()
+                # Send the first and final counts even for a burst of cache hits.
+                if done != total and last_sent is not None and now - last_sent < 0.25:
+                    return
+                last_sent = now
+                notify({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/progress",
+                    "params": {"progressToken": progress_token, "progress": done, "total": total},
+                })
+
+            try:
+                res = await replay_captures(
+                    store=self.store,
+                    config=self.config,
+                    candidate=cand,
+                    only_diverged=only_div,
+                    limit=limit,
+                    on_progress=report if notify is not None else None,
+                )
+            finally:
+                # Other rows in asyncio.gather can finish after a sibling fails.
+                notify = None
             return {
                 "replayed": res["replayed"],
                 "cache_hits": res.get("cache_hits", 0),
@@ -595,10 +693,30 @@ def run_stdio_mcp_server(
     stderr: TextIO = sys.stderr,
 ) -> int:
     """Serve strict JSON-RPC 2.0 MCP messages over line-delimited stdio (stdout strictly isolated)."""
-    server = QuantServeMCPServer(config=config, audit_stream=stderr)
-    loop = asyncio.new_event_loop()
-    try:
-        for line in stdin:
+    def send(frame: Dict[str, Any]) -> None:
+        stdout.write(json.dumps(frame, separators=(",", ":")) + "\n")
+        stdout.flush()
+
+    server = QuantServeMCPServer(config=config, audit_stream=stderr, notify=send)
+
+    async def respond(msg: Any) -> None:
+        resp = await server.handle_request(msg)
+        if resp is not None:
+            send(resp)
+
+    async def serve() -> None:
+        pending = set()
+        failures = []
+
+        def finished(task: asyncio.Task) -> None:
+            pending.discard(task)
+            if not task.cancelled() and task.exception() is not None:
+                failures.append(task.exception())
+
+        # Only the blocking read runs off-loop. SQLite and all writes stay on this thread.
+        while line := await asyncio.to_thread(stdin.readline):
+            if failures:
+                raise failures[0]
             stripped = line.strip()
             if not stripped:
                 continue
@@ -610,17 +728,24 @@ def run_stdio_mcp_server(
                     "id": None,
                     "error": {"code": -32700, "message": "Parse error: invalid JSON"},
                 }
-                stdout.write(json.dumps(err_resp, separators=(",", ":")) + "\n")
-                stdout.flush()
+                send(err_resp)
                 continue
-            # Isolate stdout during handler execution so accidental prints never corrupt JSON-RPC framing
-            with contextlib.redirect_stdout(stderr):
-                resp = loop.run_until_complete(server.handle_request(msg))
-            if resp is not None:
-                stdout.write(json.dumps(resp, separators=(",", ":")) + "\n")
-                stdout.flush()
+            if isinstance(msg, dict) and msg.get("method") == "tools/call":
+                task = asyncio.create_task(respond(msg))
+                pending.add(task)
+                task.add_done_callback(finished)
+            else:
+                await respond(msg)
+        if pending:
+            await asyncio.gather(*pending)
+        if failures:
+            raise failures[0]
+
+    try:
+        # stdout redirection is process-wide. Never nest it across concurrent calls.
+        with contextlib.redirect_stdout(stderr):
+            asyncio.run(serve())
     finally:
-        loop.close()
         server.store.close()
     return 0
 

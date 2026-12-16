@@ -146,19 +146,6 @@ def evaluate_gate(
                 detail=f"{cand_q - base_q:+.1f} pp vs baseline.",
             )
         )
-        if pol.min_overall_quality_pct is not None:
-            floor_ok = cand_q >= pol.min_overall_quality_pct
-            checks.append(
-                GateCheckItem(
-                    rule="overall_quality_floor",
-                    passed=floor_ok,
-                    baseline_value=f"{base_q:.1f}%",
-                    candidate_value=f"{cand_q:.1f}%",
-                    threshold=f">= {pol.min_overall_quality_pct:.1f}%",
-                    detail="Meets minimum quality floor." if floor_ok else f"Below {pol.min_overall_quality_pct:.1f}% floor.",
-                )
-            )
-
         # 8. Per-probe quantization regression checks (e.g. tool_calling, json_schema)
         shared_probes = sorted(set(baseline.quality.suites) & set(candidate.quality.suites))
         for probe_name in shared_probes:
@@ -178,20 +165,62 @@ def evaluate_gate(
                 )
             )
 
-        for probe_name, min_pct in sorted(pol.min_probe_score_pct.items()):
-            if probe_name in candidate.quality.suites:
-                c_score = candidate.quality.suites[probe_name].pass_rate * 100.0
-                floor_ok = c_score >= min_pct
-                checks.append(
-                    GateCheckItem(
-                        rule=f"probe_floor:{probe_name}",
-                        passed=floor_ok,
-                        baseline_value=None,
-                        candidate_value=f"{c_score:.1f}%",
-                        threshold=f">= {min_pct:.1f}%",
-                        detail="Meets probe floor." if floor_ok else f"Below {min_pct:.1f}% floor.",
-                    )
+    # 9. Absolute quality floors. A floor the policy asks for fails when the
+    # candidate has no quality results or lacks the probe, instead of being skipped.
+    cand_quality = candidate.quality
+    if pol.min_overall_quality_pct is not None:
+        if cand_quality is None:
+            checks.append(
+                GateCheckItem(
+                    rule="overall_quality_floor",
+                    passed=False,
+                    baseline_value=None,
+                    candidate_value="not measured",
+                    threshold=f">= {pol.min_overall_quality_pct:.1f}%",
+                    detail="The policy sets a quality floor, but the candidate report has no quality results.",
                 )
+            )
+        else:
+            cand_q = cand_quality.overall_pass_rate * 100.0
+            base_q = baseline.quality.overall_pass_rate * 100.0 if baseline.quality is not None else None
+            floor_ok = cand_q >= pol.min_overall_quality_pct
+            checks.append(
+                GateCheckItem(
+                    rule="overall_quality_floor",
+                    passed=floor_ok,
+                    baseline_value=f"{base_q:.1f}%" if base_q is not None else None,
+                    candidate_value=f"{cand_q:.1f}%",
+                    threshold=f">= {pol.min_overall_quality_pct:.1f}%",
+                    detail="Meets minimum quality floor." if floor_ok else f"Below {pol.min_overall_quality_pct:.1f}% floor.",
+                )
+            )
+
+    for probe_name, min_pct in sorted(pol.min_probe_score_pct.items()):
+        suite = cand_quality.suites.get(probe_name) if cand_quality is not None else None
+        if suite is None:
+            checks.append(
+                GateCheckItem(
+                    rule=f"probe_floor:{probe_name}",
+                    passed=False,
+                    baseline_value=None,
+                    candidate_value="not measured",
+                    threshold=f">= {min_pct:.1f}%",
+                    detail=f"The policy sets a floor for '{probe_name}', but the candidate report has no results for it.",
+                )
+            )
+            continue
+        c_score = suite.pass_rate * 100.0
+        floor_ok = c_score >= min_pct
+        checks.append(
+            GateCheckItem(
+                rule=f"probe_floor:{probe_name}",
+                passed=floor_ok,
+                baseline_value=None,
+                candidate_value=f"{c_score:.1f}%",
+                threshold=f">= {min_pct:.1f}%",
+                detail="Meets probe floor." if floor_ok else f"Below {min_pct:.1f}% floor.",
+            )
+        )
 
     failed_rules = [c.rule for c in checks if not c.passed]
     passed = len(failed_rules) == 0

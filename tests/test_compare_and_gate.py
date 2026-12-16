@@ -151,3 +151,39 @@ def test_gate_blocks_latency_vram_and_zero_success_runs():
     res_zero = evaluate_gate(base, zero_ok, policy=policy)
     assert res_zero.passed is False
     assert any(c.rule == "measured_evidence" and not c.passed for c in res_zero.checks)
+
+
+def test_gate_fails_quality_floors_that_were_not_measured():
+    base = _make_report("Base", "bf16", ttft_p95=300, tpot_p95=25, out_tps=150, vram_gb=40.0, tool_rate=1.0, json_rate=1.0)
+    cand = _make_report("Cand", "fp8", ttft_p95=260, tpot_p95=20, out_tps=220, vram_gb=23.0, tool_rate=1.0, json_rate=1.0)
+    policy = GatePolicy(min_overall_quality_pct=90.0, min_probe_score_pct={"tool_calling": 90.0, "long_context": 80.0})
+
+    res = evaluate_gate(base, cand, policy=policy)
+    failed = {c.rule for c in res.checks if not c.passed}
+    assert failed == {"probe_floor:long_context"}
+    assert res.passed is False
+
+    no_quality = cand.model_copy(update={"quality": None})
+    res_none = evaluate_gate(base, no_quality, policy=policy)
+    failed_none = {c.rule for c in res_none.checks if not c.passed}
+    assert failed_none == {"overall_quality_floor", "probe_floor:tool_calling", "probe_floor:long_context"}
+
+    # Without floors in the policy, missing quality results are not a failure.
+    assert evaluate_gate(base, no_quality, policy=GatePolicy()).passed is True
+
+
+def test_pareto_ignores_failed_runs_and_missing_data():
+    good = _make_report("Good", "fp8", ttft_p95=240, tpot_p95=19, out_tps=210, vram_gb=24.0, tool_rate=1.0, json_rate=1.0)
+    dead = _make_report("Dead", "fp8", ttft_p95=200, tpot_p95=20, out_tps=0.0, vram_gb=20.0, tool_rate=1.0, json_rate=1.0, error_rate=100.0, ok_reqs=0)
+    dead = dead.model_copy(update={"serving": dead.serving.model_copy(update={"ttft_p95_ms": None}), "quality": None})
+    skipped = good.model_copy(update={"label": "Skipped probes", "quality": None})
+
+    comp = compare_reports(good, [dead, skipped])
+    by_label = {e.label: e for e in comp.entries}
+    assert by_label["Good"].is_pareto_optimal is True
+    assert by_label["Dead"].is_pareto_optimal is False
+    assert by_label["Skipped probes"].is_pareto_optimal is False
+
+    no_ttft = good.model_copy(update={"label": "No TTFT", "serving": good.serving.model_copy(update={"ttft_p95_ms": None})})
+    comp2 = compare_reports(good, [no_ttft])
+    assert {e.label: e.is_pareto_optimal for e in comp2.entries} == {"Good": True, "No TTFT": False}

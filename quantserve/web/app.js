@@ -137,6 +137,8 @@
       );
     }
     const errLabel = s.errors === 1 ? "1 error" : `${s.errors} errors`;
+    const incompatCnt = Number(s.incompatible || 0);
+    const incompatPart = incompatCnt > 0 ? ` · ${incompatCnt} incompatible` : "";
     const slowPart = s.slow_matches > 0 ? ` (${s.slow_matches} slow)` : "";
     const reasonLabels = {
       primary_empty: "primary returned empty",
@@ -155,8 +157,8 @@
     const untestedPart = s.untested > 0 ? ` · ${s.untested} untested (${untestedReasonTxt})` : "";
     const queuedPart = queuedCnt > 0 ? ` · ${s.compared} tested · ${queuedCnt} queued` : "";
     $("kpi-sub-parity").textContent = queuedCnt > 0
-      ? `${s.compared} tested (${s.matched} matched${slowPart}, ${s.diverged} diverged) · ${queuedCnt} queued${untestedPart}`
-      : `${s.matched}/${s.compared} matched${slowPart} · ${s.diverged} diverged · ${errLabel}${untestedPart}${queuedPart}`;
+      ? `${s.compared} tested (${s.matched} matched${slowPart}, ${s.diverged} diverged${incompatPart}) · ${queuedCnt} queued${untestedPart}`
+      : `${s.matched}/${s.compared} matched${slowPart} · ${s.diverged} diverged · ${errLabel}${incompatPart}${untestedPart}${queuedPart}`;
 
     $("volume-label").textContent = fmtVol(state.monthlyVolume);
     const priceActionEl = $("kpi-pricing-action");
@@ -353,7 +355,15 @@
     $("inspector-body").classList.remove("hidden");
 
     const cand = (detail.candidates || []).find((c) => c.label === state.candidate) || (detail.candidates || [])[0] || null;
-    const effStatus = cand ? (cand.human_verdict === "acceptable" ? "match" : (cand.human_verdict === "regression" ? "diverged" : cand.diff_status)) : "pending";
+    const isNonGradable = !cand
+      || cand.diff_status === "untested"
+      || cand.diff_status === "incompatible"
+      || cand.diff_status === "pending"
+      || cand.diff_status === "queued"
+      || (cand.diff_status === "error" && !((cand.content || "").trim()) && !(cand.tool_calls && cand.tool_calls.length));
+    const effStatus = cand
+      ? (isNonGradable ? cand.diff_status : (cand.human_verdict === "acceptable" ? "match" : (cand.human_verdict === "regression" ? "diverged" : cand.diff_status)))
+      : "pending";
 
     $("detail-id").textContent = detail.id;
     const badge = $("detail-failure-badge");
@@ -425,6 +435,51 @@
     $("insp-sim").textContent = cand ? `${Math.round((cand.similarity_score || 0) * 100)}%` : "—";
 
     $("btn-mark-clear").classList.toggle("hidden", !(cand && cand.human_verdict));
+
+    // QA-6 & QA-21: Disable human correctness grading when row is queued, pending, untested, or has no candidate answer
+    const canGrade = !isQueued && !isNonGradable;
+    state.canGradeSelected = canGrade;
+    const okBtn = $("btn-mark-acceptable");
+    const badBtn = $("btn-mark-regression");
+    const hintEl = $("verdict-disabled-hint");
+    let disableMsg = "";
+    if (isQueued) {
+      disableMsg = qPos === 0
+        ? "Running on candidate — grading and replay unlock when finished."
+        : `Queued (${qPos} ahead) — grading and replay unlock when finished.`;
+    } else if (!cand) {
+      disableMsg = "Pending — no candidate answer yet to grade.";
+    } else if (cand.diff_status === "untested") {
+      disableMsg = "Untested (no candidate answer) — correctness grading is disabled.";
+    } else if (cand.diff_status === "incompatible") {
+      disableMsg = "Request incompatible (candidate rejected this request) — correctness grading is disabled.";
+    } else if (isNonGradable) {
+      disableMsg = "No candidate answer returned — correctness grading is disabled.";
+    }
+    if (okBtn) {
+      okBtn.disabled = !canGrade;
+      okBtn.title = canGrade ? "Mark candidate answer acceptable (a)" : disableMsg;
+    }
+    if (badBtn) {
+      badBtn.disabled = !canGrade;
+      badBtn.title = canGrade ? "Mark candidate answer as regression (r)" : disableMsg;
+    }
+    if (hintEl) {
+      hintEl.textContent = disableMsg;
+      hintEl.classList.toggle("hidden", !disableMsg);
+    }
+
+    // QA-6: Do not expose active Replay Diverged / AI Judge actions while viewing an in-flight queued/running row
+    const replayBtn = $("btn-replay-diverged");
+    const judgeBtn = $("btn-run-judge");
+    if (replayBtn) {
+      replayBtn.disabled = isQueued;
+      replayBtn.title = isQueued ? "Wait for this queued shadow request to finish before replaying" : "";
+    }
+    if (judgeBtn) {
+      judgeBtn.disabled = isQueued;
+      judgeBtn.title = isQueued ? "Wait for this queued shadow request to finish before judging" : "";
+    }
   }
 
   async function selectCapture(id) {
@@ -566,6 +621,10 @@
 
   async function setVerdict(verdict) {
     if (!state.selectedId) return;
+    if (verdict !== "clear" && !state.canGradeSelected) {
+      showToast("Cannot grade a queued, untested, or no-output row");
+      return;
+    }
     try {
       await api(`/api/captures/${encodeURIComponent(state.selectedId)}/verdict`, {
         method: "POST",

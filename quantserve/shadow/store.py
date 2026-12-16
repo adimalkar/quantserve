@@ -92,10 +92,33 @@ def make_cache_key(
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
+def _is_non_gradable_row(row: sqlite3.Row) -> bool:
+    """Return True if a shadow row has no candidate answer and must never be graded as a match."""
+    keys = row.keys()
+    status = row["diff_status"] or "pending"
+    if status in {"untested", "incompatible", "pending", "queued"}:
+        return True
+    if status == "error":
+        http_st = int(row["cand_http_status"] if "cand_http_status" in keys else (row["status"] if "status" in keys else 0) or 0)
+        err_txt = str((row["cand_error"] if "cand_error" in keys else (row["error"] if "error" in keys else "")) or "")
+        content = str((row["cand_content"] if "cand_content" in keys else (row["content"] if "content" in keys else "")) or "").strip()
+        tc_raw = (row["cand_tool_calls_json"] if "cand_tool_calls_json" in keys else (row["tool_calls_json"] if "tool_calls_json" in keys else None))
+        if not content and not tc_raw and (err_txt or http_st != 200):
+            return True
+    return False
+
+
 def _effective_diff(row: sqlite3.Row) -> tuple[str, str]:
     """Keep the summary and its capture filters aligned without changing the stored diff."""
+    keys = row.keys()
     status = row["diff_status"] or "pending"
     failure = row["failure_type"] or "pending"
+    if status == "error":
+        http_st = int((row["cand_http_status"] if "cand_http_status" in keys else (row["status"] if "status" in keys else 0)) or 0)
+        if 400 <= http_st < 500 and http_st != 429:
+            return "incompatible", "request_incompatible"
+    if _is_non_gradable_row(row):
+        return status, failure
     if row["human_verdict"] == "acceptable":
         return "match", "match"
     if row["human_verdict"] == "regression":
@@ -667,6 +690,23 @@ class CaptureStore:
         if verdict not in {None, "acceptable", "regression"}:
             raise ValueError("verdict must be 'acceptable', 'regression', or None")
         with self._lock:
+            if verdict is not None:
+                if candidate_label:
+                    target_rows = self._conn.execute(
+                        "SELECT diff_status, failure_type, status, error, content, tool_calls_json FROM shadow_results WHERE capture_id = ? AND candidate_label = ?",
+                        (capture_id, candidate_label),
+                    ).fetchall()
+                else:
+                    target_rows = self._conn.execute(
+                        "SELECT diff_status, failure_type, status, error, content, tool_calls_json FROM shadow_results WHERE capture_id = ?",
+                        (capture_id,),
+                    ).fetchall()
+                if not target_rows:
+                    return False
+                if any(_is_non_gradable_row(r) for r in target_rows):
+                    raise ValueError(
+                        "Cannot grade an untested, incompatible, or no-output row — there is no candidate answer to mark acceptable or regression."
+                    )
             if candidate_label:
                 cur = self._conn.execute(
                     "UPDATE shadow_results SET human_verdict = ?, human_note = ? WHERE capture_id = ? AND candidate_label = ?",
@@ -815,7 +855,9 @@ class CaptureStore:
                     c.tools_json, c.primary_e2e_ms, c.primary_cost_usd,
                     s.candidate_label, s.candidate_model, s.e2e_ms AS cand_e2e_ms,
                     s.cost_usd AS cand_cost_usd, s.diff_status, s.failure_type,
-                    s.similarity_score, s.human_verdict, s.from_cache
+                    s.similarity_score, s.human_verdict, s.from_cache,
+                    s.status AS cand_http_status, s.error AS cand_error,
+                    s.content AS cand_content, s.tool_calls_json AS cand_tool_calls_json
                 FROM captures c
                 LEFT JOIN shadow_results s ON s.capture_id = c.id
                     AND (? IS NULL OR s.candidate_label = ?)
@@ -862,7 +904,7 @@ class CaptureStore:
             }
 
             if status_filter and status_filter != "all":
-                if status_filter == "diverged" and eff_status not in {"diverged", "error"}:
+                if status_filter == "diverged" and eff_status not in {"diverged", "error", "incompatible"}:
                     continue
                 elif status_filter != "diverged" and eff_status != status_filter:
                     continue
@@ -972,7 +1014,8 @@ class CaptureStore:
                         s.candidate_label, s.candidate_model, s.candidate_url, s.e2e_ms AS cand_e2e_ms,
                         s.cost_usd AS cand_cost_usd, s.diff_status, s.failure_type,
                         s.diff_details_json, s.human_verdict, s.from_cache,
-                        s.status AS cand_http_status, s.error AS cand_error
+                        s.status AS cand_http_status, s.error AS cand_error,
+                        s.content AS cand_content, s.tool_calls_json AS cand_tool_calls_json
                     FROM shadow_results s
                     JOIN captures c ON c.id = s.capture_id
                     WHERE s.candidate_label = ?
@@ -989,6 +1032,7 @@ class CaptureStore:
         slow_matches = 0
         diverged = 0
         errors = 0
+        incompatible = 0
         untested = 0
         untested_reasons: Dict[str, int] = {}
         consecutive_failures = 0
@@ -1029,6 +1073,15 @@ class CaptureStore:
                 elif http_st >= 500 or http_st == 0 or "connect" in err_low or "unreachable" in err_low or "bad gateway" in err_low:
                     is_untested = True
                     ft = "candidate_unavailable"
+
+            if eff == "incompatible":
+                incompatible += 1
+                still_counting_consec = False
+                bucket = clusters.setdefault(ft, {"type": ft, "count": 0, "sample_ids": []})
+                bucket["count"] += 1
+                if len(bucket["sample_ids"]) < 3:
+                    bucket["sample_ids"].append(str(r["capture_id"]))
+                continue
 
             if is_untested:
                 untested += 1
@@ -1141,9 +1194,11 @@ class CaptureStore:
             else:
                 latency_summary = "~1.0x P95"
 
-        if compared == 0:
+        if compared == 0 and incompatible > 0:
+            verdict = "DO_NOT_SWITCH"
+        elif compared == 0:
             verdict = "NO_DATA"
-        elif parity_pct >= 95.0 and errors == 0:
+        elif parity_pct >= 95.0 and errors == 0 and incompatible == 0:
             verdict = "READY_TO_SWITCH"
         elif parity_pct >= 85.0:
             verdict = "REVIEW_DIVERGENCES"
@@ -1153,6 +1208,8 @@ class CaptureStore:
         verdict_parts: List[str] = []
         if compared > 0:
             verdict_parts.append(f"Correct {matched}/{compared} ({parity_pct:.1f}%)")
+            if incompatible > 0:
+                verdict_parts.append(f"{incompatible} incompatible")
             if latency_summary:
                 verdict_parts.append(latency_summary)
             if primary_pricing_unknown:
@@ -1162,6 +1219,8 @@ class CaptureStore:
                     verdict_parts.append(f"saves ${est_monthly_savings:,.2f}/mo")
                 else:
                     verdict_parts.append(f"+${abs(est_monthly_savings):,.2f}/mo")
+        elif incompatible > 0:
+            verdict_parts.append(f"{incompatible} request(s) incompatible with candidate")
         else:
             verdict_parts.append("No compared captures yet")
         verdict_summary = " · ".join(verdict_parts)
@@ -1177,6 +1236,7 @@ class CaptureStore:
             "slow_matches": slow_matches,
             "diverged": diverged,
             "errors": errors,
+            "incompatible": incompatible,
             "untested": untested,
             "untested_reasons": untested_reasons,
             "consecutive_candidate_failures": consecutive_failures,

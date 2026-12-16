@@ -268,6 +268,7 @@ def format_compact_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
         "verdict": summary.get("verdict"),
         "verdict_summary": summary.get("verdict_summary", ""),
         "compared": summary.get("compared", 0),
+        "incompatible": summary.get("incompatible", 0),
         "untested": summary.get("untested", 0),
         "slow_matches": summary.get("slow_matches", 0),
         "parity_pct": summary.get("parity_pct", 0.0),

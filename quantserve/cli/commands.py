@@ -297,7 +297,12 @@ def cmd_status(args: Any) -> int:
     min_parity = getattr(args, "min_parity", None)
     exit_code = 0
     if min_parity is not None:
-        if summary["compared"] == 0 or summary["parity_pct"] < min_parity or summary["errors"] > 0:
+        if (
+            summary["compared"] == 0
+            or summary["parity_pct"] < min_parity
+            or summary["errors"] > 0
+            or summary.get("incompatible", 0) > 0
+        ):
             exit_code = 1
 
     if getattr(args, "agent", False):
@@ -318,6 +323,8 @@ def cmd_status(args: Any) -> int:
     if summary.get("slow_matches", 0) > 0:
         breakdown += f" ({summary['slow_matches']} slow)"
     breakdown += f" · diverged={summary['diverged']} · errors={summary['errors']}"
+    if summary.get("incompatible", 0) > 0:
+        breakdown += f" · incompatible={summary['incompatible']}"
     if summary.get("untested", 0) > 0:
         reason_labels = {
             "primary_empty": "primary returned empty",

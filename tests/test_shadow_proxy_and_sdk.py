@@ -1092,6 +1092,148 @@ async def test_candidate_http_502_outage_is_untested_and_preserves_verdict(tmp_p
         det = store.get_capture_detail(latest_id)
         err_msg = det["candidates"][0]["error"]
         assert "Candidate unreachable" in err_msg and "HTTP 502" in err_msg and "is the server running?" in err_msg
+
+        # QA-21: Untested outage row MUST reject human correctness grading (store + HTTP API + defense-in-depth)
+        with pytest.raises(ValueError, match="untested|incompatible|no-output"):
+            store.set_human_verdict(latest_id, "Local Qwen4", "acceptable")
+
+        app = create_shadow_app(config=cfg, store=store)
+        async with TestClient(TestServer(app)) as client:
+            resp_v = await client.post(
+                f"/api/captures/{latest_id}/verdict",
+                json={"candidate": "Local Qwen4", "verdict": "acceptable"},
+            )
+            assert resp_v.status == 400
+            s_after = await (await client.get("/api/summary?candidate=Local+Qwen4")).json()
+            assert s_after["compared"] == 3
+            assert s_after["matched"] == 3
+            assert s_after["untested"] == 4
+
+        # Defense-in-depth: even if a legacy DB row has human_verdict='acceptable' on an untested row,
+        # get_summary() must NOT promote it into a correctness match.
+        store._conn.execute(
+            "UPDATE shadow_results SET human_verdict = 'acceptable' WHERE capture_id = ?",
+            (latest_id,),
+        )
+        store._conn.commit()
+        s_legacy = store.get_summary(candidate_label="Local Qwen4")
+        assert s_legacy["compared"] == 3
+        assert s_legacy["matched"] == 3
+        assert s_legacy["untested"] == 4
+        assert store.set_human_verdict(latest_id, "Local Qwen4", None) is True
+    finally:
+        c_srv.shutdown()
+        c_srv.server_close()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_http_400_request_incompatibility_separated_from_parity_but_blocks_readiness(tmp_path: Path):
+    """Regression for QA-2 (reopened) + QA-21: HTTP 400 does not lower answer parity, blocks READY_TO_SWITCH, and cannot be graded."""
+    from quantserve.cli import main as cli_main
+    from quantserve.shadow.replay import mirror_capture_to_candidates
+
+    c_state = {"mode": "ok"}
+
+    class _CompatHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            if c_state["mode"] == "400":
+                payload = json.dumps({"error": {"message": "Unsupported option: reasoning_effort"}}).encode("utf-8")
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
+            payload = json.dumps(
+                {
+                    "id": "chatcmpl-c",
+                    "object": "chat.completion",
+                    "model": "qwen4-35b",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": '{"ok": true}'}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15},
+                }
+            ).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    c_srv = ThreadingHTTPServer(("127.0.0.1", 0), _CompatHandler)
+    threading.Thread(target=c_srv.serve_forever, daemon=True).start()
+    c_url = f"http://127.0.0.1:{c_srv.server_address[1]}/v1"
+
+    db_path = tmp_path / "compat.db"
+    store = CaptureStore(db_path)
+    cfg = ShadowConfig(
+        db_path=str(db_path),
+        use_cache=False,
+        primary=EndpointTarget(label="DeepSeek", base_url="https://api.deepseek.com/v1", model="deepseek-flash"),
+        candidates=[EndpointTarget(label="Local Qwen4", base_url=c_url, model="qwen4-35b")],
+    )
+    try:
+        for i in range(5):
+            cid = store.insert_capture(
+                primary_label="DeepSeek",
+                primary_url="https://api.deepseek.com/v1",
+                primary_model="deepseek-flash",
+                messages=[{"role": "user", "content": f"ok {i}"}],
+                primary_content='{"ok": true}',
+                primary_e2e_ms=100.0,
+            )
+            await mirror_capture_to_candidates(
+                store=store,
+                config=cfg,
+                capture_id=cid,
+                messages=[{"role": "user", "content": f"ok {i}"}],
+                primary_content='{"ok": true}',
+                primary_tool_calls=[],
+                primary_e2e_ms=100.0,
+            )
+
+        c_state["mode"] = "400"
+        cid_400 = store.insert_capture(
+            primary_label="DeepSeek",
+            primary_url="https://api.deepseek.com/v1",
+            primary_model="deepseek-flash",
+            messages=[{"role": "user", "content": "unsupported param request"}],
+            primary_content='{"ok": true}',
+            primary_e2e_ms=100.0,
+        )
+        await mirror_capture_to_candidates(
+            store=store,
+            config=cfg,
+            capture_id=cid_400,
+            messages=[{"role": "user", "content": "unsupported param request"}],
+            primary_content='{"ok": true}',
+            primary_tool_calls=[],
+            primary_e2e_ms=100.0,
+        )
+
+        summary = store.get_summary(candidate_label="Local Qwen4")
+        # Answer parity denominator stays 5/5 (100.0%), NOT 5/6!
+        assert summary["compared"] == 5
+        assert summary["matched"] == 5
+        assert summary["parity_pct"] == 100.0
+        assert summary["errors"] == 0
+        assert summary["incompatible"] == 1
+        # Readiness MUST NOT be hidden: HTTP 400 blocks READY_TO_SWITCH and appears in clusters
+        assert summary["verdict"] == "REVIEW_DIVERGENCES"
+        assert "1 incompatible" in summary["verdict_summary"]
+        assert any(c["type"] == "request_incompatible" and c["count"] == 1 for c in summary["failure_clusters"])
+
+        # CLI parity gate must also fail when incompatible requests exist
+        assert cli_main(["status", "--db", str(db_path), "--candidate", "Local Qwen4", "--min-parity", "95", "--agent"]) == 1
+
+        # Incompatible row cannot be marked acceptable
+        with pytest.raises(ValueError, match="untested|incompatible|no-output"):
+            store.set_human_verdict(cid_400, "Local Qwen4", "acceptable")
     finally:
         c_srv.shutdown()
         c_srv.server_close()

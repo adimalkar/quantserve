@@ -137,6 +137,12 @@ html, body {
   white-space: nowrap;
 }
 .btn:hover { border-color: #3b4f73; background: var(--surface-3); }
+.btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+  filter: grayscale(0.35);
+}
+.btn:disabled:hover { border-color: var(--border); background: var(--surface-2); }
 .btn-primary { background: var(--accent-strong); border-color: var(--accent); color: #fff; }
 .btn-primary:hover { background: #0369a1; }
 .btn-secondary { background: var(--surface-2); }
@@ -439,7 +445,15 @@ html, body {
 }
 .status-badge.match { background: var(--green-bg); color: var(--green); }
 .status-badge.diverged { background: var(--amber-bg); color: var(--amber); }
+.status-badge.incompatible { background: rgba(245, 158, 11, 0.22); color: #fbbf24; }
+.status-badge.untested { background: rgba(148, 163, 184, 0.16); color: var(--muted); }
 .status-badge.error { background: var(--red-bg); color: var(--red); }
+.verdict-hint {
+  margin-top: 6px;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--muted);
+}
 .cache-badge {
   font-family: var(--mono);
   font-size: 11px;

@@ -223,7 +223,9 @@ def _render_shadow_markdown(summary: Dict[str, Any], primary_label: str) -> str:
         "",
         f"- **Primary:** `{primary_label}`",
         f"- **Candidate:** `{summary.get('active_candidate') or '—'}`",
-        f"- **Verdict:** `{summary['verdict']}` (**{summary['parity_pct']}%** parity across {summary['compared']} real requests)",
+        f"- **Verdict:** `{summary['verdict']}` (**{summary['parity_pct']}%** parity across {summary['compared']} real requests"
+        + (f"; **{summary['incompatible']} incompatible**" if summary.get("incompatible") else "")
+        + ")",
         f"- **Projected Monthly Savings ({summary['monthly_request_volume']:,} req/mo):** "
         f"**${summary['est_monthly_savings_usd']:,.2f}/mo** ({summary['savings_pct']}% reduction: "
         f"${summary['est_primary_monthly_usd']:,.2f} → ${summary['est_candidate_monthly_usd']:,.2f})",
@@ -1785,7 +1787,10 @@ def create_shadow_app(
             verdict = None
         cand = body.get("candidate")
         note = body.get("note")
-        updated = state.store.set_human_verdict(cid, cand, verdict, note)
+        try:
+            updated = state.store.set_human_verdict(cid, cand, verdict, note)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
         if not updated:
             return web.json_response({"error": "Capture or candidate not found"}, status=404)
         return web.json_response({"ok": True, "capture_id": cid, "verdict": verdict})

@@ -468,6 +468,7 @@ async def mirror_capture_to_candidates(
             strict_json_values=config.strict_json_values,
             candidate_finish_reason=res.get("finish_reason"),
             candidate_completion_tokens=int(res.get("completion_tokens") or 0),
+            candidate_http_status=res.get("status"),
         )
         store.upsert_shadow_result(
             capture_id=capture_id,

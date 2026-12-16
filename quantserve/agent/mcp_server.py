@@ -363,6 +363,8 @@ class QuantServeMCPServer:
         notify: Optional[Callable[[Dict[str, Any]], None]] = None,
     ):
         self.config = config or load_shadow_config()
+        self._active: Dict[Any, Optional[asyncio.Task]] = {}
+        self._tool_lock = asyncio.Lock()
         self.store = store or CaptureStore(self.config.db_path)
         self._log_level: Optional[str] = None  # Clients opt in with logging/setLevel.
         self._audit_stream = audit_stream
@@ -425,6 +427,15 @@ class QuantServeMCPServer:
 
         # JSON-RPC 2.0 §4.1: notifications (no id / id is null) MUST NOT receive a response
         if not has_id:
+            if method == "notifications/cancelled" and "id" not in msg:
+                params = msg.get("params")
+                if isinstance(params, dict) and isinstance(params.get("reason", ""), str):
+                    target = params.get("requestId")
+                    # False and 0 compare equal in Python. Only exact MCP IDs can cancel.
+                    task = self._active.get(target) if type(target) in (int, str) else None
+                    if task is not None:
+                        self._active[target] = None  # Ignore repeats while cleanup runs.
+                        task.cancel()
             return None
 
         raw_params = msg.get("params")
@@ -439,6 +450,29 @@ class QuantServeMCPServer:
                 "error": {"code": -32602, "message": "Invalid params: params must be an object"},
             }
 
+        if method != "tools/call":
+            return await self._dispatch(method, req_id, params)
+
+        if type(req_id) not in (int, str) or req_id in self._active:
+            return {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid or duplicate active tool request ID"},
+            }
+        self._active[req_id] = asyncio.current_task()
+        try:
+            # Serialize tools as before. Queued calls are cancellable too.
+            async with self._tool_lock:
+                response = await self._dispatch(method, req_id, params)
+            return response if self._active[req_id] is not None else None
+        except asyncio.CancelledError:
+            if self._active[req_id] is not None:
+                raise  # Preserve cancellation from the enclosing task.
+            return None
+        finally:
+            del self._active[req_id]
+
+    async def _dispatch(self, method: str, req_id: Any, params: Dict[str, Any]) -> Dict[str, Any]:
         if method == "initialize":
             req_ver = str(params.get("protocolVersion") or "")
             proto = req_ver if req_ver in SUPPORTED_PROTOCOL_VERSIONS else SUPPORTED_PROTOCOL_VERSIONS[0]
@@ -664,9 +698,25 @@ def run_stdio_mcp_server(
         stdout.flush()
 
     server = QuantServeMCPServer(config=config, audit_stream=stderr, notify=send)
-    loop = asyncio.new_event_loop()
-    try:
-        for line in stdin:
+
+    async def respond(msg: Any) -> None:
+        resp = await server.handle_request(msg)
+        if resp is not None:
+            send(resp)
+
+    async def serve() -> None:
+        pending = set()
+        failures = []
+
+        def finished(task: asyncio.Task) -> None:
+            pending.discard(task)
+            if not task.cancelled() and task.exception() is not None:
+                failures.append(task.exception())
+
+        # Only the blocking read runs off-loop. SQLite and all writes stay on this thread.
+        while line := await asyncio.to_thread(stdin.readline):
+            if failures:
+                raise failures[0]
             stripped = line.strip()
             if not stripped:
                 continue
@@ -680,13 +730,22 @@ def run_stdio_mcp_server(
                 }
                 send(err_resp)
                 continue
-            # Isolate stdout during handler execution so accidental prints never corrupt JSON-RPC framing
-            with contextlib.redirect_stdout(stderr):
-                resp = loop.run_until_complete(server.handle_request(msg))
-            if resp is not None:
-                send(resp)
+            if isinstance(msg, dict) and msg.get("method") == "tools/call":
+                task = asyncio.create_task(respond(msg))
+                pending.add(task)
+                task.add_done_callback(finished)
+            else:
+                await respond(msg)
+        if pending:
+            await asyncio.gather(*pending)
+        if failures:
+            raise failures[0]
+
+    try:
+        # stdout redirection is process-wide. Never nest it across concurrent calls.
+        with contextlib.redirect_stdout(stderr):
+            asyncio.run(serve())
     finally:
-        loop.close()
         server.store.close()
     return 0
 

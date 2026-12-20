@@ -1540,8 +1540,12 @@ def create_shadow_app(
             anth_extra_params["top_k"] = body["top_k"]
         if body.get("stop_sequences"):
             anth_extra_params["stop"] = body["stop_sequences"]
-        if body.get("tool_choice") is not None:
-            anth_extra_params["tool_choice"] = body["tool_choice"]
+        if normalized.get("tool_choice") is not None:
+            anth_extra_params["tool_choice"] = normalized["tool_choice"]
+        if normalized.get("parallel_tool_calls") is not None:
+            anth_extra_params["parallel_tool_calls"] = normalized["parallel_tool_calls"]
+        if normalized.get("response_format") is not None:
+            anth_extra_params["response_format"] = normalized["response_format"]
         if controls["shadow_mode"] == "off":
             should_mirror = False
         elif controls["shadow_mode"] == "force":

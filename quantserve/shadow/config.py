@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import copy
 import ipaddress
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -292,6 +294,49 @@ def redact_payload(obj: Any) -> Any:
     return copy.deepcopy(obj)
 
 
+class BridgeProfile(BaseModel):
+    """Transparent, zero-code compatibility & self-healing adapter for a Candidate endpoint."""
+
+    enabled: bool = False
+    drop_params: List[str] = Field(default_factory=list)
+    min_max_tokens: Optional[int] = Field(default=None, ge=64, le=131072)
+    inject_json_schema: bool = False
+    inferred_json_schema: Optional[Dict[str, Any]] = None
+    system_overlay: Optional[str] = None
+    parse_tool_markup: bool = False
+    strip_json_fences: bool = False
+    coerce_json_types: bool = False
+    rationale: List[str] = Field(default_factory=list)
+
+    def has_rules(self) -> bool:
+        return bool(
+            self.drop_params
+            or self.min_max_tokens is not None
+            or (self.inject_json_schema and self.inferred_json_schema)
+            or (self.system_overlay and self.system_overlay.strip())
+            or self.parse_tool_markup
+            or self.strip_json_fences
+            or self.coerce_json_types
+        )
+
+    def is_active(self) -> bool:
+        return bool(self.enabled and self.has_rules())
+
+    def fingerprint(self) -> str:
+        """Stable hash of active bridge transforms for SQLite cache-key isolation."""
+        payload = {
+            "drop_params": sorted(set(self.drop_params)),
+            "min_max_tokens": self.min_max_tokens,
+            "inject_json_schema": self.inject_json_schema,
+            "inferred_json_schema": self.inferred_json_schema if self.inject_json_schema else None,
+            "system_overlay": (self.system_overlay or "").strip() or None,
+            "parse_tool_markup": self.parse_tool_markup,
+            "strip_json_fences": self.strip_json_fences,
+            "coerce_json_types": self.coerce_json_types,
+        }
+        return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+
+
 class EndpointTarget(BaseModel):
     """Configuration for a Primary or Shadow Candidate OpenAI-compatible model endpoint."""
 
@@ -306,6 +351,7 @@ class EndpointTarget(BaseModel):
     max_concurrency: Optional[int] = Field(default=None, ge=1, le=64)
     max_queue: int = Field(default=32, ge=0, le=1000)
     timeout_s: Optional[float] = Field(default=None, ge=0.1, le=3600.0)
+    bridge: Optional[BridgeProfile] = None
 
     def resolved_max_concurrency(self) -> int:
         if self.max_concurrency is not None:

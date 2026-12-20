@@ -57,6 +57,10 @@
           <span id="kpi-verdict-badge" class="verdict-pill neutral">NO DATA</span>
         </div>
         <div id="kpi-sub-parity" class="kpi-sub">0 requests compared</div>
+        <div id="kpi-bridge-row" class="kpi-bridge-row hidden">
+          <button id="btn-auto-bridge" type="button" class="btn btn-sm btn-bridge">✨ Auto-Bridge &amp; Prove</button>
+          <span id="bridge-active-pill" class="bridge-pill hidden">⚡ Bridge Active</span>
+        </div>
       </div>
 
       <div class="kpi-card">
@@ -408,6 +412,56 @@
       </div>
       <div class="modal-foot">
         <button class="btn btn-ghost" data-close="modal-upload">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Auto-Bridge Proof Modal -->
+  <div id="modal-bridge" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="bridge-title">
+    <div class="modal-card modal-bridge-card">
+      <div class="modal-head">
+        <h2 id="bridge-title">✨ Auto-Bridge — Self-Healing Compatibility Proof</h2>
+        <button class="modal-close" data-close="modal-bridge" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div id="bridge-loading" class="mono-muted">Analyzing shadow failures and running $0 Primary proof…</div>
+        <div id="bridge-results" class="hidden">
+          <div id="bridge-mode-note" class="bridge-mode-note"></div>
+          <div class="bridge-compare-grid">
+            <div class="bridge-score-card">
+              <div class="kpi-label">Before Bridge</div>
+              <div class="kpi-row">
+                <span id="bridge-before-parity" class="kpi-value">—</span>
+                <span id="bridge-before-verdict" class="verdict-pill neutral">—</span>
+              </div>
+              <div id="bridge-before-sub" class="kpi-sub">—</div>
+            </div>
+            <div class="bridge-arrow">→</div>
+            <div class="bridge-score-card after">
+              <div class="kpi-label">With Auto-Bridge</div>
+              <div class="kpi-row">
+                <span id="bridge-after-parity" class="kpi-value accent-green">—</span>
+                <span id="bridge-after-verdict" class="verdict-pill ok">—</span>
+              </div>
+              <div id="bridge-after-sub" class="kpi-sub">—</div>
+            </div>
+          </div>
+          <div id="bridge-fixed-summary" class="bridge-fixed-summary"></div>
+          <div class="insp-section">
+            <h4>Synthesized Compatibility Shims (Candidate Only — Primary Untouched)</h4>
+            <ul id="bridge-rationale-list" class="bridge-rationale-list"></ul>
+            <details class="prompt-box" style="margin-top:8px;">
+              <summary>Inspect Generated Bridge Profile (JSON)</summary>
+              <pre id="bridge-profile-json" class="code-box" style="margin-top:6px; max-height:180px; overflow:auto;"></pre>
+            </details>
+          </div>
+        </div>
+        <div id="bridge-status" class="status-msg"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" data-close="modal-bridge">Close</button>
+        <button id="btn-bridge-disable" type="button" class="btn btn-bad hidden">Disable Bridge</button>
+        <button id="btn-bridge-apply" type="button" class="btn btn-primary" disabled>Enable Bridge Live</button>
       </div>
     </div>
   </div>

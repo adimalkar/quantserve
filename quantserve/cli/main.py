@@ -9,6 +9,7 @@ from quantserve import __version__
 from quantserve.cli.commands import (
     cmd_analyze,
     cmd_bench,
+    cmd_bridge,
     cmd_compare,
     cmd_gate,
     cmd_hardware,
@@ -139,6 +140,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_jg.add_argument("--agent", action="store_true", help="Emit compact JSON for coding agents")
     p_jg.add_argument("--json", action="store_true", help="Emit full JSON output")
     p_jg.set_defaults(func=cmd_judge)
+
+    # 8a. bridge (1-click Auto-Bridge self-healing compatibility adapter proven by $0 replay)
+    p_br = sub.add_parser("bridge", help="Synthesize & prove a zero-code Candidate Auto-Bridge adapter from shadow failures ($0 Primary)")
+    p_br.add_argument("--candidate", type=str, default=None, help="Candidate label to bridge")
+    p_br.add_argument("--offline", action="store_true", help="Run offline wire-repair preview on captured outputs without calling candidate server")
+    p_br.add_argument("--apply", action="store_true", help="Enable the synthesized BridgeProfile and save to quantserve.yaml")
+    p_br.add_argument("--disable", action="store_true", help="Disable Auto-Bridge for the candidate in quantserve.yaml")
+    p_br.add_argument("--limit", type=int, default=50, help="Maximum failing captures to test (default: 50)")
+    p_br.add_argument("--db", type=str, default=None, help="SQLite capture database path")
+    p_br.add_argument("--config", type=str, default=None, help="Path to quantserve.yaml")
+    p_br.add_argument("--agent", action="store_true", help="Emit compact JSON for coding agents")
+    p_br.add_argument("--json", action="store_true", help="Emit full JSON output")
+    p_br.set_defaults(func=cmd_bridge)
 
     # 8b. task (per-session canary & agent task outcomes)
     p_task = sub.add_parser("task", help="List agent sessions or mark task-level pass/fail outcomes")

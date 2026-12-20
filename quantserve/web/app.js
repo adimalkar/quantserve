@@ -160,6 +160,20 @@
       ? `${s.compared} tested (${s.matched} matched${slowPart}, ${s.diverged} diverged${incompatPart}) · ${queuedCnt} queued${untestedPart}`
       : `${s.matched}/${s.compared} matched${slowPart} · ${s.diverged} diverged · ${errLabel}${incompatPart}${untestedPart}${queuedPart}`;
 
+    // 1-Click Auto-Bridge button / active badge
+    const bridgeRow = $("kpi-bridge-row");
+    const bridgeBtn = $("btn-auto-bridge");
+    const bridgePill = $("bridge-active-pill");
+    const hasFixableIssues = (Number(s.diverged || 0) + Number(s.incompatible || 0) + Number(s.errors || 0)) > 0;
+    const bridgeActive = Boolean(s.bridge_enabled);
+    if (bridgeRow) {
+      bridgeRow.classList.toggle("hidden", !hasFixableIssues && !bridgeActive);
+      if (bridgePill) bridgePill.classList.toggle("hidden", !bridgeActive);
+      if (bridgeBtn) {
+        bridgeBtn.textContent = bridgeActive ? "Inspect / Edit Bridge" : "✨ Auto-Bridge & Prove";
+      }
+    }
+
     $("volume-label").textContent = fmtVol(state.monthlyVolume);
     const priceActionEl = $("kpi-pricing-action");
     if (s.compared > 0 && s.primary_pricing_unknown) {
@@ -1195,6 +1209,110 @@
       showToast(e.message);
     }
   });
+
+  // 1-Click Auto-Bridge & Prove Modal
+  let _lastBridgeProof = null;
+  function _verdictCls(v) {
+    return v === "READY_TO_SWITCH" ? "ok" : (v === "REVIEW_DIVERGENCES" || v === "LOW_SAMPLE" ? "warn" : (v === "DO_NOT_SWITCH" ? "bad" : "neutral"));
+  }
+  async function openAutoBridgeModal() {
+    const modal = $("modal-bridge");
+    if (!modal) return;
+    _lastBridgeProof = null;
+    modal.classList.remove("hidden");
+    $("bridge-loading").classList.remove("hidden");
+    $("bridge-results").classList.add("hidden");
+    $("bridge-status").textContent = "";
+    $("btn-bridge-apply").disabled = true;
+    const isEnabled = Boolean(state.summary && state.summary.bridge_enabled);
+    $("btn-bridge-disable").classList.toggle("hidden", !isEnabled);
+    try {
+      const res = await api("/api/bridge/prove", {
+        method: "POST",
+        body: JSON.stringify({ candidate: state.candidate || null }),
+      });
+      _lastBridgeProof = res;
+      $("bridge-loading").classList.add("hidden");
+      $("bridge-results").classList.remove("hidden");
+      $("bridge-mode-note").textContent = res.mode_label || "Auto-Bridge proof completed.";
+
+      const b = res.before || {};
+      const a = res.after || {};
+      $("bridge-before-parity").textContent = b.compared > 0 ? `${Number(b.parity_pct || 0).toFixed(1)}%` : "—";
+      $("bridge-before-verdict").textContent = (b.verdict || "NO_DATA").replace(/_/g, " ");
+      $("bridge-before-verdict").className = `verdict-pill ${_verdictCls(b.verdict)}`;
+      $("bridge-before-sub").textContent = `${b.matched || 0}/${b.compared || 0} matched · ${b.diverged || 0} diverged${b.incompatible ? ` · ${b.incompatible} incompatible` : ""}`;
+
+      $("bridge-after-parity").textContent = a.compared > 0 ? `${Number(a.parity_pct || 0).toFixed(1)}%` : "—";
+      $("bridge-after-verdict").textContent = (a.verdict || "NO_DATA").replace(/_/g, " ");
+      $("bridge-after-verdict").className = `verdict-pill ${_verdictCls(a.verdict)}`;
+      $("bridge-after-sub").textContent = `${a.matched || 0}/${a.compared || 0} matched · ${a.diverged || 0} diverged${a.incompatible ? ` · ${a.incompatible} incompatible` : ""}`;
+
+      const fEntries = Object.entries(res.fixed_by_type || {});
+      if ((res.fixed_count || 0) > 0) {
+        const detail = fEntries.map(([k, v]) => `${v} ${k}`).join(", ");
+        $("bridge-fixed-summary").textContent = `✓ Proven fix on ${res.fixed_count} of ${res.tested_count} failing capture(s): ${detail}`;
+        $("bridge-fixed-summary").className = "bridge-fixed-summary";
+      } else if (res.profile && (res.profile.rationale || []).length > 0) {
+        $("bridge-fixed-summary").textContent = "Compatibility shims synthesized (enable & run live traffic or Replay Diverged to verify request-side shims).";
+        $("bridge-fixed-summary").className = "bridge-fixed-summary mono-muted";
+      } else {
+        $("bridge-fixed-summary").textContent = "No bridgeable formatting or parameter failures detected for this candidate.";
+        $("bridge-fixed-summary").className = "bridge-fixed-summary mono-muted";
+      }
+
+      const rats = (res.profile && res.profile.rationale) || [];
+      $("bridge-rationale-list").innerHTML = rats.length
+        ? rats.map((r) => `<li>${esc(r)}</li>`).join("")
+        : `<li class="mono-muted">No compatibility shims needed.</li>`;
+      $("bridge-profile-json").textContent = JSON.stringify(res.profile || {}, null, 2);
+      $("btn-bridge-apply").disabled = rats.length === 0;
+    } catch (e) {
+      $("bridge-loading").classList.add("hidden");
+      $("bridge-status").textContent = `Error: ${e.message}`;
+    }
+  }
+  if ($("btn-auto-bridge")) $("btn-auto-bridge").addEventListener("click", openAutoBridgeModal);
+  if ($("btn-bridge-apply")) {
+    $("btn-bridge-apply").addEventListener("click", async () => {
+      if (!_lastBridgeProof || !_lastBridgeProof.profile) return;
+      try {
+        await api("/api/bridge/apply", {
+          method: "POST",
+          body: JSON.stringify({
+            candidate: state.candidate || _lastBridgeProof.candidate || null,
+            enabled: true,
+            profile: _lastBridgeProof.profile,
+            save_yaml: true,
+          }),
+        });
+        $("modal-bridge").classList.add("hidden");
+        showToast("Auto-Bridge enabled live on Candidate (Primary untouched)");
+        await refreshAll();
+      } catch (e) {
+        $("bridge-status").textContent = `Error: ${e.message}`;
+      }
+    });
+  }
+  if ($("btn-bridge-disable")) {
+    $("btn-bridge-disable").addEventListener("click", async () => {
+      try {
+        await api("/api/bridge/apply", {
+          method: "POST",
+          body: JSON.stringify({
+            candidate: state.candidate || null,
+            enabled: false,
+            save_yaml: true,
+          }),
+        });
+        $("modal-bridge").classList.add("hidden");
+        showToast("Auto-Bridge disabled");
+        await refreshAll();
+      } catch (e) {
+        $("bridge-status").textContent = `Error: ${e.message}`;
+      }
+    });
+  }
 
   $("btn-copy-curl").addEventListener("click", () => {
     if (!state.selectedDetail) return;

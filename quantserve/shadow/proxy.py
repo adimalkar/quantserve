@@ -28,9 +28,16 @@ from quantserve.shadow.anthropic import (
     extract_anthropic_response,
     is_anthropic_endpoint,
 )
+from quantserve.shadow.bridge import (
+    apply_bridge_to_request,
+    apply_bridge_to_response,
+    prove_bridge_profile,
+    synthesize_bridge_profile,
+)
 from quantserve.shadow.config import (
     MODEL_PRICING_PER_1M,
     PROVIDER_PRESETS,
+    BridgeProfile,
     EndpointTarget,
     ShadowConfig,
     discover_local_servers,
@@ -754,6 +761,26 @@ def create_shadow_app(
             if c_key:
                 canary_headers["Authorization"] = f"Bearer {c_key}"
             canary_body = {**upstream_body, "model": canary.model}
+            canary_bridge_active = bool(canary.bridge and canary.bridge.is_active())
+            if canary_bridge_active and canary.bridge is not None:
+                b_msgs, b_extra, b_mt, b_rf, _b_steps = apply_bridge_to_request(
+                    canary.bridge,
+                    messages,
+                    extract_forwarded_request_params(canary_body),
+                    tools=tools,
+                    max_tokens=canary_body.get("max_tokens"),
+                    response_format=canary_body.get("response_format"),
+                )
+                for dp in canary.bridge.drop_params:
+                    canary_body.pop(dp, None)
+                canary_body["messages"] = b_msgs
+                canary_body.update(b_extra)
+                if b_mt is not None:
+                    canary_body["max_tokens"] = b_mt
+                if b_rf is not None:
+                    canary_body["response_format"] = b_rf
+                elif "response_format" in canary.bridge.drop_params:
+                    canary_body.pop("response_format", None)
             t_canary_start = time.perf_counter()
 
             async def _maybe_sample_primary_comparison(c_content: str, c_tools: List[Dict[str, Any]], c_e2e_ms: float) -> None:
@@ -929,11 +956,31 @@ def create_shadow_app(
                             state.loop_guard.record(req_model, messages, tools=tools, session_id=session_id)
                         c_content = ""
                         c_tools: List[Dict[str, Any]] = []
+                        resp_bytes = c_resp.content
                         try:
                             cdata = c_resp.json()
-                            cmsg = (cdata.get("choices") or [{}])[0].get("message") or {}
+                            c0 = (cdata.get("choices") or [{}])[0]
+                            cmsg = c0.get("message") or {}
                             c_content = str(cmsg.get("content") or "")
                             c_tools = cmsg.get("tool_calls") or []
+                            if canary_bridge_active and canary.bridge is not None:
+                                h_content, h_tools, h_repairs = apply_bridge_to_response(
+                                    canary.bridge,
+                                    c_content,
+                                    c_tools,
+                                    tools=tools,
+                                    response_format=canary_body.get("response_format"),
+                                )
+                                if h_repairs:
+                                    c_content = h_content
+                                    c_tools = h_tools
+                                    cmsg["content"] = h_content
+                                    if h_tools:
+                                        cmsg["tool_calls"] = h_tools
+                                        if c0.get("finish_reason") == "stop":
+                                            c0["finish_reason"] = "tool_calls"
+                                    c0["message"] = cmsg
+                                    resp_bytes = json.dumps(cdata).encode("utf-8")
                         except Exception:
                             pass
                         state.store.record_session_turn(
@@ -947,11 +994,14 @@ def create_shadow_app(
                         )
                         if cfg.canary_comparison_sample_rate > 0.0:
                             state.spawn_background(_maybe_sample_primary_comparison(c_content, c_tools, c_e2e_ms))
+                        canary_resp_headers = {"X-QuantServe-Route": "canary", "X-QuantServe-Session": session_id}
+                        if canary_bridge_active:
+                            canary_resp_headers["X-QuantServe-Bridge"] = "active"
                         return web.Response(
                             status=200,
-                            body=c_resp.content,
+                            body=resp_bytes,
                             content_type="application/json",
-                            headers={"X-QuantServe-Route": "canary", "X-QuantServe-Session": session_id},
+                            headers=canary_resp_headers,
                         )
                     state.store.record_session_turn(
                         session_id=session_id,
@@ -1754,6 +1804,14 @@ def create_shadow_app(
         summary["primary_pricing_source"] = p_price_src
         if state.config.candidates:
             summary.setdefault("candidate_is_local", is_private_or_local_url(state.config.candidates[0].base_url))
+        active_lbl = summary.get("active_candidate")
+        matched_cand = next((c for c in state.config.candidates if c.label == active_lbl), None) or (
+            state.config.candidates[0] if state.config.candidates else None
+        )
+        summary["bridge_enabled"] = bool(matched_cand and matched_cand.bridge and matched_cand.bridge.is_active())
+        summary["bridge_profile"] = (
+            matched_cand.bridge.model_dump(mode="json") if (matched_cand and matched_cand.bridge) else None
+        )
         return web.json_response(summary)
 
     async def api_captures(request: web.Request) -> web.Response:
@@ -1978,8 +2036,11 @@ def create_shadow_app(
             new_cfg.primary.api_key = str(body["primary"]["api_key"])
         if isinstance(body.get("candidates"), list):
             for idx, raw_c in enumerate(body["candidates"]):
-                if idx < len(new_cfg.candidates) and isinstance(raw_c, dict) and raw_c.get("api_key"):
-                    new_cfg.candidates[idx].api_key = str(raw_c["api_key"])
+                if idx < len(new_cfg.candidates) and isinstance(raw_c, dict):
+                    if raw_c.get("api_key"):
+                        new_cfg.candidates[idx].api_key = str(raw_c["api_key"])
+                    if "bridge" not in raw_c and idx < len(state.config.candidates) and state.config.candidates[idx].bridge:
+                        new_cfg.candidates[idx].bridge = state.config.candidates[idx].bridge
 
         state.config = new_cfg
         if body.get("save_yaml") and state.config_path:
@@ -2150,6 +2211,72 @@ def create_shadow_app(
         )
         return web.json_response({"ok": True, **res})
 
+    async def api_bridge_prove(request: web.Request) -> web.Response:
+        try:
+            body = await request.json() if request.can_read_body else {}
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "Payload must be a JSON object"}, status=400)
+        cand_label = body.get("candidate") or None
+        offline_only = bool(body.get("offline", False))
+        limit = min(100, max(1, int(body.get("limit", 50))))
+        custom_profile: Optional[BridgeProfile] = None
+        if isinstance(body.get("profile"), dict):
+            try:
+                custom_profile = BridgeProfile.model_validate(body["profile"])
+            except ValidationError as exc:
+                return web.json_response({"error": f"Invalid bridge profile: {exc.errors()[0]['msg']}"}, status=400)
+        res = await prove_bridge_profile(
+            store=state.store,
+            config=state.config,
+            candidate_label=cand_label,
+            profile=custom_profile,
+            offline_only=offline_only,
+            limit=limit,
+        )
+        return web.json_response({"ok": True, **res})
+
+    async def api_bridge_apply(request: web.Request) -> web.Response:
+        try:
+            body = await request.json() if request.can_read_body else {}
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "Payload must be a JSON object"}, status=400)
+        cand_label = body.get("candidate") or None
+        enabled = bool(body.get("enabled", True))
+        if not state.config.candidates:
+            return web.json_response({"error": "No candidate configured"}, status=400)
+        target_cand = next((c for c in state.config.candidates if c.label == cand_label), None) or state.config.candidates[0]
+
+        if isinstance(body.get("profile"), dict):
+            try:
+                profile = BridgeProfile.model_validate({**body["profile"], "enabled": enabled})
+            except ValidationError as exc:
+                return web.json_response({"error": f"Invalid bridge profile: {exc.errors()[0]['msg']}"}, status=400)
+        elif enabled:
+            synth = synthesize_bridge_profile(state.store, candidate_label=cand_label or target_cand.label)
+            profile = synth["profile"].model_copy(update={"enabled": True})
+        else:
+            existing = target_cand.bridge or BridgeProfile(enabled=False)
+            profile = existing.model_copy(update={"enabled": False})
+
+        target_cand.bridge = profile
+        saved_path = None
+        if body.get("save_yaml", True) and state.config_path:
+            saved_path = str(save_shadow_config(state.config, state.config_path))
+        state.notify_ui("config")
+        return web.json_response(
+            {
+                "ok": True,
+                "candidate": target_cand.label,
+                "enabled": profile.is_active(),
+                "bridge": profile.model_dump(mode="json"),
+                "saved_yaml": saved_path,
+            }
+        )
+
     async def api_demo(_request: web.Request) -> web.Response:
         info = load_demo_dataset(state.store)
         return web.json_response({"ok": True, **info})
@@ -2232,6 +2359,8 @@ def create_shadow_app(
     app.router.add_post("/api/upload", api_upload)
     app.router.add_post("/api/replay", api_replay)
     app.router.add_post("/api/judge", api_judge)
+    app.router.add_post("/api/bridge/prove", api_bridge_prove)
+    app.router.add_post("/api/bridge/apply", api_bridge_apply)
     app.router.add_post("/api/demo", api_demo)
     app.router.add_post("/api/clear", api_clear)
     app.router.add_get("/api/export/jsonl", api_export_jsonl)

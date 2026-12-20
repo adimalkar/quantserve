@@ -39,8 +39,10 @@ from quantserve.planner.sizing import build_plan
 from quantserve.reporting.compare import compare_reports, load_bench_report
 from quantserve.reporting.html_report import render_html_report
 from quantserve.reporting.markdown import render_compare_markdown, render_gate_markdown
+from quantserve.shadow.bridge import prove_bridge_profile, synthesize_bridge_profile
 from quantserve.shadow.config import (
     DEFAULT_CONFIG_PATH,
+    BridgeProfile,
     EndpointTarget,
     ShadowConfig,
     check_primary_env_warning,
@@ -566,6 +568,89 @@ def cmd_skill(args: Any) -> int:
         print(json.dumps({"installed": str(dest), "target": args.target}))
         return 0
     console.print(f"[bold green]Installed QuantServe SKILL.md[/bold green] → {dest}")
+    return 0
+
+
+def cmd_bridge(args: Any) -> int:
+    """Synthesize a Candidate Auto-Bridge adapter from shadow failures, prove parity lift at $0 Primary cost, and optionally enable it."""
+    cfg_path = Path(getattr(args, "config", None) or DEFAULT_CONFIG_PATH)
+    cfg = load_shadow_config(cfg_path)
+    if getattr(args, "db", None):
+        cfg.db_path = args.db
+
+    if getattr(args, "disable", False):
+        if not cfg.candidates:
+            raise ValueError("No candidate configured in quantserve.yaml.")
+        cand_label = getattr(args, "candidate", None)
+        target_cand = next((c for c in cfg.candidates if c.label == cand_label), None) or cfg.candidates[0]
+        if target_cand.bridge is not None:
+            target_cand.bridge.enabled = False
+        saved = save_shadow_config(cfg, cfg_path)
+        if getattr(args, "json", False) or getattr(args, "agent", False):
+            print(json.dumps({"ok": True, "candidate": target_cand.label, "enabled": False, "saved": str(saved)}))
+        else:
+            console.print(f"[bold yellow]Auto-Bridge disabled[/bold yellow] for {target_cand.label} ({saved})")
+        return 0
+
+    store = CaptureStore(cfg.db_path)
+    try:
+        res = asyncio.run(
+            prove_bridge_profile(
+                store=store,
+                config=cfg,
+                candidate_label=getattr(args, "candidate", None),
+                offline_only=bool(getattr(args, "offline", False)),
+                limit=int(getattr(args, "limit", 50)),
+            )
+        )
+    finally:
+        store.close()
+
+    applied_saved: Optional[str] = None
+    if getattr(args, "apply", False):
+        profile = BridgeProfile.model_validate({**res["profile"], "enabled": True})
+        if not profile.has_rules():
+            if not (getattr(args, "json", False) or getattr(args, "agent", False)):
+                console.print("[yellow]No bridgeable compatibility failures found; nothing to apply.[/yellow]")
+        elif cfg.candidates:
+            target_cand = next((c for c in cfg.candidates if c.label == res["candidate"]), None) or cfg.candidates[0]
+            target_cand.bridge = profile
+            applied_saved = str(save_shadow_config(cfg, cfg_path))
+            res["applied"] = True
+            res["saved_yaml"] = applied_saved
+
+    if getattr(args, "agent", False):
+        compact = {
+            "candidate": res["candidate"],
+            "mode": res["mode"],
+            "before": res["before"],
+            "after": res["after"],
+            "fixed_count": res["fixed_count"],
+            "fixed_by_type": res["fixed_by_type"],
+            "rationale": res["profile"].get("rationale", []),
+            "applied": bool(res.get("applied", False)),
+        }
+        print(json.dumps(compact, separators=(",", ":")))
+        return 0
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=2))
+        return 0
+
+    b, a = res["before"], res["after"]
+    table = Table(title=f"QuantServe Auto-Bridge Proof ({res['candidate'] or 'No candidate'})", show_header=False, box=None)
+    table.add_column("Metric", style="bold cyan")
+    table.add_column("Value")
+    table.add_row("Proof Mode", res["mode_label"])
+    table.add_row("Before", f"{b['verdict']} — {b['matched']}/{b['compared']} ({b['parity_pct']}%) · incompatible={b['incompatible']}")
+    table.add_row("After", f"[bold green]{a['verdict']}[/bold green] — {a['matched']}/{a['compared']} ({a['parity_pct']}%) · incompatible={a['incompatible']}")
+    table.add_row("Proven Fixes", f"{res['fixed_count']} of {res['tested_count']} tested failure(s)")
+    console.print(table)
+    for item in res["profile"].get("rationale") or []:
+        console.print(f"  • {item}")
+    if applied_saved:
+        console.print(f"\n[bold green]Auto-Bridge enabled live[/bold green] and saved to {applied_saved}")
+    elif res["profile"].get("rationale"):
+        console.print("\n[dim]Run `quantserve bridge --apply` to enable these shims live on your proxy & save to quantserve.yaml.[/dim]")
     return 0
 
 

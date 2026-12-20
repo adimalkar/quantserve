@@ -291,6 +291,8 @@ def format_compact_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
     if summary.get("primary_pricing_unknown"):
         out["pricing_unknown"] = True
         out["pricing_note"] = summary.get("pricing_note")
+    if summary.get("bridge_enabled"):
+        out["bridge_enabled"] = True
     sess = summary.get("sessions") or {}
     if int(sess.get("canary_sessions", 0)) > 0:
         out["canary_tasks"] = {

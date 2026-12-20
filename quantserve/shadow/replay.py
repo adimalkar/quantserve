@@ -18,6 +18,7 @@ from quantserve.shadow.anthropic import (
     openai_request_to_anthropic,
 )
 from quantserve.shadow.config import (
+    BridgeProfile,
     EndpointTarget,
     ShadowConfig,
     estimate_cost_usd,
@@ -27,7 +28,8 @@ from quantserve.shadow.config import (
     openrouter_extra_headers,
     redact_payload,
 )
-from quantserve.shadow.diff_engine import compare_outputs
+from quantserve.shadow.bridge import _infer_value_schema, apply_bridge_to_request, apply_bridge_to_response
+from quantserve.shadow.diff_engine import _try_parse_json, compare_outputs
 from quantserve.shadow.store import CaptureStore, extract_forwarded_request_params, make_cache_key
 
 
@@ -118,6 +120,9 @@ async def call_candidate_once(
     extra_params: Optional[Dict[str, Any]] = None,
     max_retries_429: int = 3,
     retry_base_delay_s: float = 0.5,
+    bridge_override: Optional[BridgeProfile] = None,
+    expected_json_schema: Optional[Dict[str, Any]] = None,
+    expect_json: bool = False,
 ) -> Dict[str, Any]:
     """Invoke a candidate OpenAI-compatible or Anthropic endpoint with SQLite caching, 429 retry, and spend guard."""
     effective_timeout_s = target.resolved_timeout_s(timeout_s)
@@ -131,13 +136,42 @@ async def call_candidate_once(
     if tool_choice is not None:
         forwarded_params["tool_choice"] = tool_choice
 
+    active_bridge: Optional[BridgeProfile] = (
+        bridge_override
+        if bridge_override is not None
+        else (target.bridge if (target.bridge and target.bridge.is_active()) else None)
+    )
+    eff_messages = messages
+    eff_rf = forwarded_params.get("response_format")
+    bridge_req_repairs: List[str] = []
+    if active_bridge is not None and (bridge_override is not None or active_bridge.is_active()):
+        eff_messages, forwarded_params, eff_max_tok, eff_rf, bridge_req_repairs = apply_bridge_to_request(
+            active_bridge,
+            messages,
+            forwarded_params,
+            tools=tools,
+            max_tokens=forwarded_params.get("max_tokens"),
+            response_format=forwarded_params.get("response_format"),
+            force=True,
+        )
+        if eff_max_tok is not None:
+            forwarded_params["max_tokens"] = eff_max_tok
+        if eff_rf is not None:
+            forwarded_params["response_format"] = eff_rf
+        else:
+            forwarded_params.pop("response_format", None)
+
+    cache_extra = dict(forwarded_params)
+    if active_bridge is not None and (bridge_override is not None or active_bridge.is_active()):
+        cache_extra["_quantserve_bridge_fp"] = active_bridge.fingerprint()
+
     cache_key = make_cache_key(
         target_url,
         target.model,
-        messages,
+        eff_messages,
         tools,
         temperature,
-        extra_params=forwarded_params,
+        extra_params=cache_extra,
     )
 
     if use_cache:
@@ -171,7 +205,7 @@ async def call_candidate_once(
             headers["x-api-key"] = api_key
         post_url = target_url
         payload = openai_request_to_anthropic(
-            messages=messages,
+            messages=eff_messages,
             model=target.model,
             tools=tools,
             temperature=temperature,
@@ -185,7 +219,7 @@ async def call_candidate_once(
         payload = {
             **forwarded_params,
             "model": target.model,
-            "messages": messages,
+            "messages": eff_messages,
             "stream": False,
         }
         if tools:
@@ -261,6 +295,19 @@ async def call_candidate_once(
             if not isinstance(tool_calls, list):
                 tool_calls = []
 
+        bridge_resp_repairs: List[str] = []
+        if active_bridge is not None and (bridge_override is not None or active_bridge.is_active()):
+            content, tool_calls, bridge_resp_repairs = apply_bridge_to_response(
+                active_bridge,
+                content,
+                tool_calls,
+                tools=tools,
+                expected_schema=expected_json_schema,
+                response_format=eff_rf,
+                expect_json=expect_json,
+                force=True,
+            )
+
         cost_usd = estimate_cost_usd(
             model=target.model,
             base_url=target_url,
@@ -286,6 +333,7 @@ async def call_candidate_once(
             "error": None,
             "untested_reason": None,
             "from_cache": False,
+            "bridge_repairs": bridge_req_repairs + bridge_resp_repairs,
         }
         if use_cache:
             cached_payload = (
@@ -399,9 +447,33 @@ async def mirror_capture_to_candidates(
         forwarded = extract_forwarded_request_params(extra_params)
 
         # Serve cache hits immediately without consuming a candidate concurrency slot
+        cand_bridge = cand.bridge if (cand.bridge and cand.bridge.is_active()) else None
+        p_parsed, _ = _try_parse_json(primary_content or "")
+        row_schema = _infer_value_schema(p_parsed) if isinstance(p_parsed, dict) else None
+        expect_json = p_parsed is not None
+
         res: Optional[Dict[str, Any]] = None
         if effective_use_cache:
-            ck = make_cache_key(t_url, cand.model, messages, tools, temperature, extra_params=forwarded)
+            ck_messages = messages
+            ck_extra = dict(forwarded)
+            if cand_bridge is not None:
+                ck_messages, ck_extra, ck_mt, ck_rf, _ = apply_bridge_to_request(
+                    cand_bridge,
+                    messages,
+                    ck_extra,
+                    tools=tools,
+                    max_tokens=ck_extra.get("max_tokens"),
+                    response_format=ck_extra.get("response_format"),
+                    force=True,
+                )
+                if ck_mt is not None:
+                    ck_extra["max_tokens"] = ck_mt
+                if ck_rf is not None:
+                    ck_extra["response_format"] = ck_rf
+                else:
+                    ck_extra.pop("response_format", None)
+                ck_extra["_quantserve_bridge_fp"] = cand_bridge.fingerprint()
+            ck = make_cache_key(t_url, cand.model, ck_messages, tools, temperature, extra_params=ck_extra)
             cached = store.get_cached_response(ck)
             if cached is not None:
                 res = {**cached, "from_cache": True}
@@ -419,6 +491,8 @@ async def mirror_capture_to_candidates(
                     timeout_s=cand.resolved_timeout_s(base_timeout),
                     redact_pii=config.redact_pii,
                     extra_params=extra_params,
+                    expected_json_schema=row_schema,
+                    expect_json=expect_json,
                 )
 
             if limiter is not None:

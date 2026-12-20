@@ -149,22 +149,9 @@ No hand-editing YAML unless you want to. Click **Configure** in the Web Studio t
 
 ## How It Works
 
-```mermaid
-flowchart LR
-    App["Your App / Coding Harness<br/>(OpenAI SDK, Anthropic SDK,<br/>OpenCode, Hermes, Cline, Claude Code)"] --> Proxy["QuantServe Local Proxy (:8080)<br/>/v1/chat/completions & /v1/messages<br/>+ 5 Token & Quota Savers"]
-
-    Proxy -->|"0ms added wait (or 0-100% Canary<br/>with auto-fallback)"| Primary["Primary Model<br/>(GPT-4o / Claude Sonnet)"]
-    Proxy -.->|"Async shadow mirror<br/>+ Optional Auto-Bridge"| Cand["Candidate Model(s)<br/>(DeepSeek, Groq, GPT-4o-mini,<br/>OpenRouter, Ollama, vLLM)"]
-
-    Proxy --> Store[("Local SQLite<br/>captures.db + SHA256 Cache<br/>+ Daily Spend Guard")]
-    Store --> Diff["$0 Deterministic Diff Engine<br/>(JSON schema, tool calls,<br/>refusals, latency)"]
-    Diff -.->|"Synthesize & prove<br/>at $0 Primary cost"| Bridge["1-Click Auto-Bridge<br/>(Request Shims + Wire Healers)"]
-    Diff -.->|"Optional on ambiguous text"| Judge["Opt-In AI Judge<br/>(quantserve judge)"]
-
-    Diff --> UI["Web Studio UI (:8080)"]
-    Diff --> CLI["1-Word CLI & Python SDK"]
-    Diff --> Agent["Coding Agents<br/>(SKILL.md + 3-tool MCP)"]
-```
+<div align="center">
+<img src="docs/assets/architecture.png" alt="QuantServe Architecture: Zero-code OpenAI & Anthropic Local Proxy with 5 Token & Quota Savers, async shadow mirroring to cheaper/local candidates, local SQLite storage, $0 deterministic diff engine, 1-Click Auto-Bridge self-healing adapter loop, and Web Studio / CLI / 3-Tool MCP surfaces" width="100%" />
+</div>
 
 ---
 

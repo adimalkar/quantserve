@@ -969,6 +969,8 @@ def create_shadow_app(
                     latency_slo_ms=cfg.latency_slo_ms,
                     fail_on_latency=cfg.fail_on_latency,
                     strict_json_values=cfg.strict_json_values,
+                    tools_schema=tools,
+                    response_format=(extra_params or {}).get("response_format"),
                 )
                 state.store.upsert_shadow_result(
                     capture_id=cid_cmp,

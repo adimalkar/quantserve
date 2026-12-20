@@ -141,8 +141,8 @@ No hand-editing YAML unless you want to. Click **Configure** in the Web Studio t
 
 ### Safe Cutover: `0%` Shadow → `10%` Canary → `100%` Migration
 - **Zero-Latency Shadowing (`0%` Canary):** Primary responses stream straight back to your app while candidate models mirror asynchronously in the background.
-- **Session-Sticky Gradual Canary (`1%–100%`):** Slide **Canary Traffic** up once parity (with or without Auto-Bridge) hits your bar. Multi-turn coding-agent sessions stay pinned to one model so tool context never thrashes mid-task (`quantserve task --agent` tracks task-level completion).
-- **Automatic Zero-Downtime Fallback:** If a candidate returns HTTP `5xx`, times out, or drops the connection, QuantServe transparently falls back to Primary (`X-QuantServe-Route: canary | primary | canary-fallback`).
+- **Session-Sticky Gradual Canary (`1%–100%`):** Slide **Canary Traffic** up once parity (with or without Auto-Bridge) hits your bar. Multi-turn coding-agent sessions stay pinned to one model so tool context never thrashes mid-task (`quantserve task list --agent` lists tracked sessions; `quantserve status --agent` summarizes task-level outcomes).
+- **Automatic Zero-Downtime Fallback:** If a candidate returns HTTP `5xx`, times out, or drops the connection, QuantServe transparently falls back to Primary (`X-QuantServe-Route: canary | primary | canary-fallback-primary`).
 - **Strictly Opt-In AI Judge:** Deterministic JSON, tool-call, refusal, and latency checks run locally for **`$0`**. Need semantic grading on ambiguous plain-text replies? Run `quantserve judge --limit 10` explicitly (capped by `max_daily_spend_usd`).
 
 ---
@@ -376,25 +376,26 @@ quantserve status --min-parity 95.0
 ```
 
 <details>
-<summary><b>Full CLI Reference</b> (15 commands)</summary>
+<summary><b>Full CLI Reference</b></summary>
 
 | Command | What It Does |
 | :--- | :--- |
-| `quantserve` | Launch Local Web Studio UI + Shadow/Canary Proxy (`:8080`) |
-| `quantserve --demo` | Launch preloaded with interactive GPT-4o vs. Qwen2.5-32B captures |
+| `quantserve` (or `quantserve ui` / `--demo`) | Launch Local Web Studio UI + Shadow/Canary Proxy (`:8080`, or preloaded demo with `--demo`) |
 | `quantserve init` | Auto-discover local LLM servers & write `quantserve.yaml` |
-| `quantserve status --agent` | ~150-token verdict, savings, and failure clusters (`--min-parity` for CI) |
+| `quantserve status --agent` | ~150-token verdict, savings, task outcomes, and failure clusters (`--min-parity` for CI) |
 | `quantserve inspect <id> --agent` | ~200-token single-request Primary vs. Candidate diff |
 | `quantserve bridge --offline --agent` | Synthesize & prove a candidate-only Auto-Bridge adapter (`--apply` / `--disable`) |
 | `quantserve replay --only-diverged` | Re-test only failing prompts using `$0` SQLite cache |
-| `quantserve task --agent` | Session-level multi-turn task completion verdict (`--min-success` for CI) |
+| `quantserve task list --agent` | List tracked multi-turn agent sessions (`quantserve task mark <id> pass\|fail` to grade) |
 | `quantserve judge --limit 10` | Opt-in semantic AI Judge for ambiguous plain-text diffs |
 | `quantserve mcp` | Run ultra-thin 3-tool stdio MCP server |
 | `quantserve skill install` | Install progressive-disclosure `SKILL.md` for OpenCode/Hermes/Claude/Cursor/Gemini/Codex |
+| `quantserve hardware` | Probe local GPU via `nvidia-smi`/`rocm-smi`/`sysctl` or inspect the GPU catalog |
 | `quantserve plan <hf-model> --gpu l40s` | Analytically size VRAM & export vLLM / SGLang / Docker / K8s configs |
 | `quantserve bench <url> --probes all` | Measure live P50/P95/P99 TTFT, TPOT, goodput & tool/JSON/needle probes |
 | `quantserve compare base.json cand.json --html out.html` | Generate interactive Pareto HTML & Markdown comparison reports |
 | `quantserve gate --baseline ... --candidate ...` | CI/CD pass/fail regression gate |
+| `quantserve analyze <trace.jsonl>` | Fingerprint a JSONL workload trace and detect drift |
 
 </details>
 

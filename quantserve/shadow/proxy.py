@@ -23,6 +23,7 @@ from quantserve.shadow.anthropic import (
     ANTHROPIC_DEFAULT_BASE_URL,
     ANTHROPIC_DEFAULT_VERSION,
     AnthropicStreamAccumulator,
+    anthropic_count_tokens_url,
     anthropic_messages_url,
     anthropic_request_to_openai,
     extract_anthropic_response,
@@ -34,6 +35,7 @@ from quantserve.shadow.bridge import (
     prove_bridge_profile,
     synthesize_bridge_profile,
 )
+from quantserve.shadow.circuit_breaker import CandidateCircuitBreaker, is_outage_status
 from quantserve.shadow.config import (
     MODEL_PRICING_PER_1M,
     PROVIDER_PRESETS,
@@ -96,7 +98,12 @@ async def _safe_write_eof(stream_out: web.StreamResponse, label: str = "stream")
 
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _SAFE_API_KEY_ENV_RE = re.compile(r"^[A-Z][A-Z0-9_]*_API_KEY$")
-_V1_CORS_ALLOW_HEADERS = "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta, HTTP-Referer, X-Title, X-QuantServe-Session, X-Session-Id, X-Hermes-Session, X-OpenCode-Session, X-Cline-Session"
+_V1_CORS_ALLOW_HEADERS = (
+    "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta, "
+    "HTTP-Referer, X-Title, X-QuantServe-Session, X-Session-Id, X-Hermes-Session, "
+    "X-OpenCode-Session, X-Cline-Session, X-QuantServe-Tag, X-QuantServe-Shadow, "
+    "X-QuantServe-Route-Override, X-QuantServe-Cache"
+)
 _SESSION_HEADERS = (
     "X-QuantServe-Session",
     "X-Session-Id",
@@ -105,6 +112,37 @@ _SESSION_HEADERS = (
     "X-Cline-Session",
     "X-Conversation-Id",
 )
+
+
+def _parse_request_controls(request: web.Request) -> Dict[str, Any]:
+    """Parse optional per-request proxy control headers (Portkey/Helicone-style ergonomics)."""
+    raw_tag = (request.headers.get("X-QuantServe-Tag") or "").strip()
+    tag = re.sub(r"[^A-Za-z0-9._:/ -]+", "_", raw_tag).strip()[:64] if raw_tag else None
+
+    raw_shadow = (request.headers.get("X-QuantServe-Shadow") or "").strip().lower()
+    if raw_shadow in {"off", "false", "0", "skip", "none"}:
+        shadow_mode: Optional[str] = "off"
+    elif raw_shadow in {"force", "on", "true", "1"}:
+        shadow_mode = "force"
+    else:
+        shadow_mode = None
+
+    raw_route = (request.headers.get("X-QuantServe-Route-Override") or "").strip().lower()
+    route_override = raw_route if raw_route in {"primary", "canary"} else None
+
+    raw_cache = (request.headers.get("X-QuantServe-Cache") or "").strip().lower()
+    cache_bypass = raw_cache in {"bypass", "off", "false", "0", "no-cache"}
+
+    return {
+        "tag": tag or None,
+        "shadow_mode": shadow_mode,
+        "route_override": route_override,
+        "cache_bypass": cache_bypass,
+    }
+
+
+def _candidate_circuit_key(cand: EndpointTarget) -> str:
+    return f"{cand.label}|{normalize_v1_url(cand.base_url)}"
 
 
 def _derive_session_id(
@@ -266,6 +304,7 @@ class ShadowServerState:
         self.loop_guard = LoopGuard(window_s=120.0)
         self.prefix_tracker = PrefixStabilityTracker()
         self.candidate_limiter = CandidateConcurrencyLimiter()
+        self.circuit_breaker = CandidateCircuitBreaker()
         self._shadow_turn_counter = 0
         self.sse_clients: Set[asyncio.Queue[Optional[str]]] = set()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -432,7 +471,10 @@ def create_shadow_app(
     async def _attach_response_headers(request: web.Request, response: web.StreamResponse) -> None:
         if request.path.startswith("/v1/"):
             response.headers.setdefault("Access-Control-Allow-Origin", "*")
-            response.headers.setdefault("Access-Control-Expose-Headers", "X-QuantServe-Capture-Id, X-QuantServe-Route, X-QuantServe-Session")
+            response.headers.setdefault(
+                "Access-Control-Expose-Headers",
+                "X-QuantServe-Capture-Id, X-QuantServe-Route, X-QuantServe-Session, X-QuantServe-Bridge",
+            )
         elif request.path.startswith("/api/"):
             response.headers.setdefault("Cache-Control", "no-store, no-cache, must-revalidate")
             response.headers.setdefault("Pragma", "no-cache")
@@ -490,6 +532,7 @@ def create_shadow_app(
         chunks: List[bytes],
         route_header: str,
         session_id: Optional[str] = None,
+        extra_headers: Optional[Dict[str, str]] = None,
     ) -> web.StreamResponse:
         sse_headers = {
             "Content-Type": "text/event-stream",
@@ -498,6 +541,8 @@ def create_shadow_app(
         }
         if session_id:
             sse_headers["X-QuantServe-Session"] = session_id
+        if extra_headers:
+            sse_headers.update(extra_headers)
         stream_out = web.StreamResponse(status=200, headers=sse_headers)
         await stream_out.prepare(request)
         connected = True
@@ -512,7 +557,7 @@ def create_shadow_app(
         request: web.Request,
         protocol: str,
         route_header: str,
-        event_type: str,
+        event_type: Optional[str],
         req_model: str,
         primary_url: str,
         messages: List[Dict[str, Any]],
@@ -524,14 +569,30 @@ def create_shadow_app(
         detail: str = "",
         extra_params: Optional[Dict[str, Any]] = None,
         session_id: Optional[str] = None,
-    ) -> Optional[web.StreamResponse]:
-        """Serve a turn via candidates[0] for auxiliary offload or 429/529 quota failover."""
+        cache_bypass: bool = False,
+        first_user_prompt: str = "",
+        record_canary_session: bool = False,
+    ) -> Tuple[Optional[web.StreamResponse], str]:
+        """Serve a turn via candidates[0] for auxiliary offload, 429/529 failover, or Anthropic canary.
+
+        Returns `(response_or_none, status_tag)` where `status_tag` is `"ok"`, `"circuit_open"`, or `"failed"`.
+        """
         cfg = state.config
         if not cfg.candidates:
-            return None
+            return None, "failed"
         cand = cfg.candidates[0]
+        cb_key = _candidate_circuit_key(cand)
+        cb_allowed, _cb_state = state.circuit_breaker.try_acquire(
+            cb_key,
+            failure_threshold=cfg.circuit_breaker_failures,
+            cooldown_s=cfg.circuit_breaker_cooldown_s,
+        )
+        if not cb_allowed:
+            return None, "circuit_open"
+
         live_use_cache = (
-            cfg.primary_cache_ttl_s > 0
+            not cache_bypass
+            and cfg.primary_cache_ttl_s > 0
             and not cfg.redact_pii
             and (temperature is None or float(temperature) <= 0.2)
         )
@@ -549,44 +610,88 @@ def create_shadow_app(
             extra_params=extra_params,
         )
         if not res.get("ok"):
-            return None
+            http_status = res.get("status")
+            if is_outage_status(http_status if isinstance(http_status, int) else None):
+                state.circuit_breaker.record_failure(
+                    cb_key,
+                    failure_threshold=cfg.circuit_breaker_failures,
+                    cooldown_s=cfg.circuit_breaker_cooldown_s,
+                    reason=str(res.get("error") or f"HTTP {http_status}"),
+                )
+            else:
+                state.circuit_breaker.release_probe(cb_key)
+            if record_canary_session and session_id:
+                state.store.record_session_turn(
+                    session_id=session_id,
+                    route="canary",
+                    model=cand.model,
+                    label=cand.label,
+                    first_prompt=first_user_prompt,
+                    is_error=True,
+                    e2e_ms=float(res.get("e2e_ms") or 0.0),
+                )
+            return None, "failed"
+
+        state.circuit_breaker.record_success(cb_key)
         p_tok = int(res.get("prompt_tokens") or estimate_prompt_tokens(messages, tools, system=system))
         c_tok = int(res.get("completion_tokens") or 0)
-        est_primary_cost = estimate_cost_usd(
-            req_model,
-            primary_url,
-            p_tok,
-            c_tok,
-            cfg.primary.input_price_per_1m,
-            cfg.primary.output_price_per_1m,
-        )
-        saved_cost = max(0.0, est_primary_cost - float(res.get("cost_usd") or 0.0))
-        state.store.record_savings_event(
-            event_type=event_type,
-            tokens_saved=p_tok + c_tok,
-            cost_saved_usd=saved_cost,
-            model=req_model,
-            detail=detail or f"Served via {cand.model}",
-        )
+        if event_type:
+            est_primary_cost = estimate_cost_usd(
+                req_model,
+                primary_url,
+                p_tok,
+                c_tok,
+                cfg.primary.input_price_per_1m,
+                cfg.primary.output_price_per_1m,
+            )
+            saved_cost = max(0.0, est_primary_cost - float(res.get("cost_usd") or 0.0))
+            state.store.record_savings_event(
+                event_type=event_type,
+                tokens_saved=p_tok + c_tok,
+                cost_saved_usd=saved_cost,
+                model=req_model,
+                detail=detail or f"Served via {cand.model}",
+            )
         content = str(res.get("content") or "")
         tcalls = res.get("tool_calls") or []
+        if record_canary_session and session_id:
+            state.store.record_session_turn(
+                session_id=session_id,
+                route="canary",
+                model=cand.model,
+                label=cand.label,
+                first_prompt=first_user_prompt,
+                tool_calls=len(tcalls) if isinstance(tcalls, list) else 0,
+                e2e_ms=float(res.get("e2e_ms") or 0.0),
+            )
         resp_headers = {"X-QuantServe-Route": route_header}
         if session_id:
             resp_headers["X-QuantServe-Session"] = session_id
+        if cand.bridge and cand.bridge.is_active():
+            resp_headers["X-QuantServe-Bridge"] = "active"
+        bridge_hdrs = {"X-QuantServe-Bridge": "active"} if (cand.bridge and cand.bridge.is_active()) else None
         if protocol == "anthropic":
             if is_stream:
                 chunks = build_anthropic_sse_chunks(cand.model, content, tcalls, input_tokens=p_tok, output_tokens=c_tok)
-                return await _send_sse_chunks(request, chunks, route_header, session_id=session_id)
-            return web.json_response(
-                build_anthropic_message_response(cand.model, content, tcalls, input_tokens=p_tok, output_tokens=c_tok),
-                headers=resp_headers,
+                resp = await _send_sse_chunks(request, chunks, route_header, session_id=session_id, extra_headers=bridge_hdrs)
+                return resp, "ok"
+            return (
+                web.json_response(
+                    build_anthropic_message_response(cand.model, content, tcalls, input_tokens=p_tok, output_tokens=c_tok),
+                    headers=resp_headers,
+                ),
+                "ok",
             )
         if is_stream:
             chunks = build_openai_sse_chunks(cand.model, content, tcalls)
-            return await _send_sse_chunks(request, chunks, route_header, session_id=session_id)
-        return web.json_response(
-            build_openai_chat_response(cand.model, content, tcalls, prompt_tokens=p_tok, completion_tokens=c_tok),
-            headers=resp_headers,
+            resp = await _send_sse_chunks(request, chunks, route_header, session_id=session_id, extra_headers=bridge_hdrs)
+            return resp, "ok"
+        return (
+            web.json_response(
+                build_openai_chat_response(cand.model, content, tcalls, prompt_tokens=p_tok, completion_tokens=c_tok),
+                headers=resp_headers,
+            ),
+            "ok",
         )
 
     async def handle_v1_chat_completions(request: web.Request) -> web.StreamResponse:
@@ -612,6 +717,8 @@ def create_shadow_app(
         extra_params = extract_forwarded_request_params(upstream_body)
         is_stream = bool(upstream_body.get("stream", False))
         session_id, first_user_prompt = _derive_session_id(request, messages)
+        controls = _parse_request_controls(request)
+        capture_tag = controls["tag"] or "live"
 
         # 0. Prefix stability / dynamic timestamp cache-bust check
         busted, bust_detail = state.prefix_tracker.observe(req_model, messages)
@@ -682,7 +789,11 @@ def create_shadow_app(
                 temperature,
                 extra_params=extra_params,
             )
-            cached_primary = state.store.get_cached_response(primary_cache_key, max_age_s=cfg.primary_cache_ttl_s)
+            cached_primary = (
+                None
+                if controls["cache_bypass"]
+                else state.store.get_cached_response(primary_cache_key, max_age_s=cfg.primary_cache_ttl_s)
+            )
             if cached_primary is not None:
                 c_ptok = int(cached_primary.get("prompt_tokens") or estimate_prompt_tokens(messages, tools))
                 c_ctok = int(cached_primary.get("completion_tokens") or 0)
@@ -710,10 +821,10 @@ def create_shadow_app(
                 )
 
         # 3. Opt-in Auxiliary Utility Offload (zero-tool title/summary calls -> cheap/local candidate)
-        if cfg.offload_auxiliary and cfg.candidates:
+        if cfg.offload_auxiliary and cfg.candidates and controls["route_override"] != "primary":
             is_aux, aux_reason = is_auxiliary_utility_turn(messages, tools=tools, max_tokens=max_tokens)
             if is_aux:
-                aux_resp = await _serve_via_candidate(
+                aux_resp, _aux_st = await _serve_via_candidate(
                     request=request,
                     protocol="openai",
                     route_header="auxiliary-offload",
@@ -727,6 +838,7 @@ def create_shadow_app(
                     is_stream=is_stream,
                     detail=aux_reason,
                     session_id=session_id,
+                    cache_bypass=controls["cache_bypass"],
                 )
                 if aux_resp is not None:
                     return aux_resp
@@ -740,8 +852,12 @@ def create_shadow_app(
                     "prompt_cache_injected", tokens_saved=0, model=req_model, detail=f"{openai_bp_injected} OpenRouter breakpoints"
                 )
 
-        # Gradual Canary Traffic Split (session-sticky by default so agent tasks never mix models mid-session)
-        if bool(cfg.candidates) and cfg.canary_weight > 0.0:
+        # Gradual Canary Traffic Split (session-sticky by default; supports per-request override & circuit breaker)
+        if controls["route_override"] == "primary":
+            use_canary = False
+        elif controls["route_override"] == "canary" and bool(cfg.candidates):
+            use_canary = True
+        elif bool(cfg.candidates) and cfg.canary_weight > 0.0:
             use_canary = (
                 _session_in_canary_bucket(session_id, cfg.canary_weight)
                 if cfg.canary_sticky_sessions
@@ -753,6 +869,25 @@ def create_shadow_app(
 
         if use_canary:
             canary = cfg.candidates[0]
+            cb_key = _candidate_circuit_key(canary)
+            cb_allowed, _cb_state = state.circuit_breaker.try_acquire(
+                cb_key,
+                failure_threshold=cfg.circuit_breaker_failures,
+                cooldown_s=cfg.circuit_breaker_cooldown_s,
+            )
+            if not cb_allowed:
+                if not cfg.canary_fallback_to_primary:
+                    return web.json_response(
+                        {"error": {"message": f"Canary candidate '{canary.label}' circuit breaker open"}},
+                        status=503,
+                        headers={"X-QuantServe-Route": "canary-circuit-open", "X-QuantServe-Session": session_id},
+                    )
+                route_header = "canary-circuit-open"
+                use_canary = False
+
+        if use_canary:
+            canary = cfg.candidates[0]
+            cb_key = _candidate_circuit_key(canary)
             canary_v1 = normalize_v1_url(canary.base_url)
             canary_headers: Dict[str, str] = {"Content-Type": "application/json", **openrouter_extra_headers(canary_v1)}
             # Never forward Primary's Authorization token to a different third-party/local host!
@@ -857,6 +992,7 @@ def create_shadow_app(
                     c_ctx = c_client.stream("POST", f"{canary_v1}/chat/completions", headers=canary_headers, json=canary_body)
                     c_resp = await c_ctx.__aenter__()
                     if c_resp.status_code == 200:
+                        state.circuit_breaker.record_success(cb_key)
                         if cfg.loop_guard_max_identical > 0:
                             state.loop_guard.record(req_model, messages, tools=tools, session_id=session_id)
                         stream_out = web.StreamResponse(
@@ -922,6 +1058,15 @@ def create_shadow_app(
                     err_bytes = await c_resp.aread()
                     await c_ctx.__aexit__(None, None, None)
                     await c_client.aclose()
+                    if is_outage_status(c_resp.status_code):
+                        state.circuit_breaker.record_failure(
+                            cb_key,
+                            failure_threshold=cfg.circuit_breaker_failures,
+                            cooldown_s=cfg.circuit_breaker_cooldown_s,
+                            reason=f"HTTP {c_resp.status_code}",
+                        )
+                    else:
+                        state.circuit_breaker.release_probe(cb_key)
                     state.store.record_session_turn(
                         session_id=session_id,
                         route="canary",
@@ -933,8 +1078,14 @@ def create_shadow_app(
                     if not cfg.canary_fallback_to_primary:
                         return web.Response(status=c_resp.status_code, body=err_bytes, content_type="application/json", headers={"X-QuantServe-Route": "canary", "X-QuantServe-Session": session_id})
                     route_header = "canary-fallback-primary"
-                except Exception:
+                except Exception as exc:
                     await c_client.aclose()
+                    state.circuit_breaker.record_failure(
+                        cb_key,
+                        failure_threshold=cfg.circuit_breaker_failures,
+                        cooldown_s=cfg.circuit_breaker_cooldown_s,
+                        reason=f"{type(exc).__name__}: {exc}",
+                    )
                     state.store.record_session_turn(
                         session_id=session_id,
                         route="canary",
@@ -952,6 +1103,7 @@ def create_shadow_app(
                         c_resp = await c_client.post(f"{canary_v1}/chat/completions", headers=canary_headers, json=canary_body)
                     c_e2e_ms = round((time.perf_counter() - t_canary_start) * 1000.0, 2)
                     if c_resp.status_code == 200:
+                        state.circuit_breaker.record_success(cb_key)
                         if cfg.loop_guard_max_identical > 0:
                             state.loop_guard.record(req_model, messages, tools=tools, session_id=session_id)
                         c_content = ""
@@ -1003,6 +1155,15 @@ def create_shadow_app(
                             content_type="application/json",
                             headers=canary_resp_headers,
                         )
+                    if is_outage_status(c_resp.status_code):
+                        state.circuit_breaker.record_failure(
+                            cb_key,
+                            failure_threshold=cfg.circuit_breaker_failures,
+                            cooldown_s=cfg.circuit_breaker_cooldown_s,
+                            reason=f"HTTP {c_resp.status_code}",
+                        )
+                    else:
+                        state.circuit_breaker.release_probe(cb_key)
                     state.store.record_session_turn(
                         session_id=session_id,
                         route="canary",
@@ -1015,7 +1176,13 @@ def create_shadow_app(
                     if not cfg.canary_fallback_to_primary:
                         return web.Response(status=c_resp.status_code, body=c_resp.content, content_type="application/json", headers={"X-QuantServe-Route": "canary", "X-QuantServe-Session": session_id})
                     route_header = "canary-fallback-primary"
-                except Exception:
+                except Exception as exc:
+                    state.circuit_breaker.record_failure(
+                        cb_key,
+                        failure_threshold=cfg.circuit_breaker_failures,
+                        cooldown_s=cfg.circuit_breaker_cooldown_s,
+                        reason=f"{type(exc).__name__}: {exc}",
+                    )
                     state.store.record_session_turn(
                         session_id=session_id,
                         route="canary",
@@ -1033,7 +1200,12 @@ def create_shadow_app(
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
-        should_mirror = state.should_mirror_turn()
+        if controls["shadow_mode"] == "off":
+            should_mirror = False
+        elif controls["shadow_mode"] == "force":
+            should_mirror = bool(cfg.candidates)
+        else:
+            should_mirror = state.should_mirror_turn()
         t_start = time.perf_counter()
 
         # --- Streaming pass-through (zero blocking delay to caller) ---
@@ -1052,7 +1224,7 @@ def create_shadow_app(
                 await req_ctx.__aexit__(None, None, None)
                 await upstream_client.aclose()
                 if status_code in {429, 529} and cfg.quota_fallback_to_candidate and cfg.candidates:
-                    fb_resp = await _serve_via_candidate(
+                    fb_resp, _fb_st = await _serve_via_candidate(
                         request=request,
                         protocol="openai",
                         route_header="quota-fallback",
@@ -1065,6 +1237,8 @@ def create_shadow_app(
                         max_tokens=max_tokens,
                         is_stream=True,
                         detail=f"Primary HTTP {status_code} failover",
+                        session_id=session_id,
+                        cache_bypass=controls["cache_bypass"],
                     )
                     if fb_resp is not None:
                         return fb_resp
@@ -1113,6 +1287,7 @@ def create_shadow_app(
                 stored_tools = redact_payload(full_tools) if cfg.redact_pii else full_tools
 
                 cid = state.store.insert_capture(
+                    session_tag=capture_tag,
                     primary_label=primary.label,
                     primary_url=v1_url,
                     primary_model=req_model,
@@ -1217,7 +1392,7 @@ def create_shadow_app(
         e2e_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
         if upstream_resp.status_code != 200:
             if upstream_resp.status_code in {429, 529} and cfg.quota_fallback_to_candidate and cfg.candidates:
-                fb_resp = await _serve_via_candidate(
+                fb_resp, _fb_st = await _serve_via_candidate(
                     request=request,
                     protocol="openai",
                     route_header="quota-fallback",
@@ -1230,6 +1405,8 @@ def create_shadow_app(
                     max_tokens=max_tokens,
                     is_stream=False,
                     detail=f"Primary HTTP {upstream_resp.status_code} failover",
+                    session_id=session_id,
+                    cache_bypass=controls["cache_bypass"],
                 )
                 if fb_resp is not None:
                     return fb_resp
@@ -1264,6 +1441,7 @@ def create_shadow_app(
         stored_tools = redact_payload(full_tools) if cfg.redact_pii else full_tools
 
         cid = state.store.insert_capture(
+            session_tag=capture_tag,
             primary_label=primary.label,
             primary_url=v1_url,
             primary_model=req_model,
@@ -1351,6 +1529,8 @@ def create_shadow_app(
         temperature = normalized["temperature"]
         max_tokens = body.get("max_tokens")
         session_id, first_user_prompt = _derive_session_id(request, messages, system=body.get("system"))
+        controls = _parse_request_controls(request)
+        capture_tag = controls["tag"] or "anthropic"
         anth_extra_params: Dict[str, Any] = {}
         if max_tokens is not None:
             anth_extra_params["max_tokens"] = max_tokens
@@ -1362,7 +1542,12 @@ def create_shadow_app(
             anth_extra_params["stop"] = body["stop_sequences"]
         if body.get("tool_choice") is not None:
             anth_extra_params["tool_choice"] = body["tool_choice"]
-        should_mirror = state.should_mirror_turn()
+        if controls["shadow_mode"] == "off":
+            should_mirror = False
+        elif controls["shadow_mode"] == "force":
+            should_mirror = bool(cfg.candidates)
+        else:
+            should_mirror = state.should_mirror_turn()
         route_header = "primary"
         t_start = time.perf_counter()
 
@@ -1426,7 +1611,11 @@ def create_shadow_app(
                 temperature,
                 extra_params=anth_extra_params,
             )
-            cached_anth = state.store.get_cached_response(anth_cache_key, max_age_s=cfg.primary_cache_ttl_s)
+            cached_anth = (
+                None
+                if controls["cache_bypass"]
+                else state.store.get_cached_response(anth_cache_key, max_age_s=cfg.primary_cache_ttl_s)
+            )
             if cached_anth is not None:
                 c_in = int(cached_anth.get("prompt_tokens") or estimate_prompt_tokens(messages, tools))
                 c_out = int(cached_anth.get("completion_tokens") or 0)
@@ -1451,12 +1640,12 @@ def create_shadow_app(
                 )
 
         # 3. Opt-in Auxiliary Utility Offload (Anthropic)
-        if cfg.offload_auxiliary and cfg.candidates:
+        if cfg.offload_auxiliary and cfg.candidates and controls["route_override"] != "primary":
             is_aux, aux_reason = is_auxiliary_utility_turn(
                 messages, tools=tools, max_tokens=max_tokens
             )
             if is_aux:
-                aux_resp = await _serve_via_candidate(
+                aux_resp, _aux_st = await _serve_via_candidate(
                     request=request,
                     protocol="anthropic",
                     route_header="auxiliary-offload",
@@ -1470,9 +1659,64 @@ def create_shadow_app(
                     is_stream=is_stream,
                     detail=aux_reason,
                     session_id=session_id,
+                    cache_bypass=controls["cache_bypass"],
                 )
                 if aux_resp is not None:
                     return aux_resp
+
+        # 3b. Gradual Canary Traffic Split (Anthropic parity with OpenAI, session-sticky + circuit breaker)
+        if controls["route_override"] == "primary":
+            use_anth_canary = False
+        elif controls["route_override"] == "canary" and bool(cfg.candidates):
+            use_anth_canary = True
+        elif bool(cfg.candidates) and cfg.canary_weight > 0.0:
+            use_anth_canary = (
+                _session_in_canary_bucket(session_id, cfg.canary_weight)
+                if cfg.canary_sticky_sessions
+                else (random.random() < cfg.canary_weight)
+            )
+        else:
+            use_anth_canary = False
+
+        if use_anth_canary:
+            canary_resp, canary_st = await _serve_via_candidate(
+                request=request,
+                protocol="anthropic",
+                route_header="canary",
+                event_type=None,
+                req_model=req_model,
+                primary_url=primary_base,
+                messages=messages,
+                tools=tools,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                is_stream=is_stream,
+                system=body.get("system"),
+                extra_params=anth_extra_params,
+                session_id=session_id,
+                cache_bypass=controls["cache_bypass"],
+                first_user_prompt=first_user_prompt,
+                record_canary_session=True,
+            )
+            if canary_resp is not None:
+                if cfg.loop_guard_max_identical > 0:
+                    state.loop_guard.record(
+                        req_model, messages, tools=tools, system=body.get("system"), session_id=session_id
+                    )
+                return canary_resp
+            if not cfg.canary_fallback_to_primary:
+                if canary_st == "circuit_open":
+                    return web.json_response(
+                        {"type": "error", "error": {"type": "overloaded_error", "message": "Canary candidate circuit breaker open"}},
+                        status=503,
+                        headers={"X-QuantServe-Route": "canary-circuit-open", "X-QuantServe-Session": session_id},
+                    )
+                return web.json_response(
+                    {"type": "error", "error": {"type": "api_error", "message": "Canary candidate unavailable"}},
+                    status=502,
+                    headers={"X-QuantServe-Route": "canary", "X-QuantServe-Session": session_id},
+                )
+            route_header = "canary-circuit-open" if canary_st == "circuit_open" else "canary-fallback-primary"
 
         # 4. Auto Prompt-Cache Breakpoints (native Anthropic ephemeral cache_control)
         upstream_anth_body = body
@@ -1500,7 +1744,7 @@ def create_shadow_app(
                 await req_ctx.__aexit__(None, None, None)
                 await upstream_client.aclose()
                 if status_code in {429, 529} and cfg.quota_fallback_to_candidate and cfg.candidates:
-                    fb_resp = await _serve_via_candidate(
+                    fb_resp, _fb_st = await _serve_via_candidate(
                         request=request,
                         protocol="anthropic",
                         route_header="quota-fallback",
@@ -1514,6 +1758,8 @@ def create_shadow_app(
                         is_stream=True,
                         system=body.get("system"),
                         detail=f"Anthropic HTTP {status_code} failover",
+                        session_id=session_id,
+                        cache_bypass=controls["cache_bypass"],
                     )
                     if fb_resp is not None:
                         return fb_resp
@@ -1555,7 +1801,7 @@ def create_shadow_app(
                     )
 
                 cid = state.store.insert_capture(
-                    session_tag="anthropic",
+                    session_tag=capture_tag,
                     session_id=session_id,
                     route=route_header,
                     primary_label=f"{req_model} (Anthropic)",
@@ -1645,7 +1891,7 @@ def create_shadow_app(
         e2e_ms = round((time.perf_counter() - t_start) * 1000.0, 2)
         if upstream_resp.status_code != 200:
             if upstream_resp.status_code in {429, 529} and cfg.quota_fallback_to_candidate and cfg.candidates:
-                fb_resp = await _serve_via_candidate(
+                fb_resp, _fb_st = await _serve_via_candidate(
                     request=request,
                     protocol="anthropic",
                     route_header="quota-fallback",
@@ -1657,7 +1903,10 @@ def create_shadow_app(
                     temperature=temperature,
                     max_tokens=max_tokens,
                     is_stream=False,
+                    system=body.get("system"),
                     detail=f"Anthropic HTTP {upstream_resp.status_code} failover",
+                    session_id=session_id,
+                    cache_bypass=controls["cache_bypass"],
                 )
                 if fb_resp is not None:
                     return fb_resp
@@ -1681,7 +1930,7 @@ def create_shadow_app(
             )
 
         cid = state.store.insert_capture(
-            session_tag="anthropic",
+            session_tag=capture_tag,
             session_id=session_id,
             route=route_header,
             primary_label=f"{req_model} (Anthropic)",
@@ -1733,11 +1982,67 @@ def create_shadow_app(
             headers={"X-QuantServe-Capture-Id": cid, "X-QuantServe-Route": route_header, "X-QuantServe-Session": session_id},
         )
 
+    async def handle_v1_messages_count_tokens(request: web.Request) -> web.Response:
+        """Drop-in Anthropic POST /v1/messages/count_tokens proxy with local fallback (Claude Code & Anthropic SDK)."""
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response(
+                {"type": "error", "error": {"type": "invalid_request_error", "message": "Invalid JSON body"}},
+                status=400,
+            )
+        if not isinstance(body, dict):
+            return web.json_response(
+                {"type": "error", "error": {"type": "invalid_request_error", "message": "Request body must be a JSON object"}},
+                status=400,
+            )
+
+        cfg = state.config
+        primary = cfg.primary
+        # Forward to Anthropic Primary when Primary speaks Anthropic; fall back cleanly to local estimation otherwise.
+        if is_anthropic_endpoint(primary.base_url, primary.protocol):
+            count_url = anthropic_count_tokens_url(primary.base_url)
+            headers: Dict[str, str] = {
+                "Content-Type": "application/json",
+                "anthropic-version": request.headers.get("anthropic-version", ANTHROPIC_DEFAULT_VERSION),
+            }
+            incoming_key = request.headers.get("x-api-key") or request.headers.get("Authorization")
+            api_key = primary.resolved_api_key(fallback_header=incoming_key)
+            if api_key:
+                headers["x-api-key"] = api_key
+            if request.headers.get("anthropic-beta"):
+                headers["anthropic-beta"] = request.headers["anthropic-beta"]
+            try:
+                async with httpx.AsyncClient(timeout=httpx.Timeout(15.0, connect=5.0)) as client:
+                    up = await client.post(count_url, headers=headers, json=body)
+                if up.status_code == 200:
+                    return web.Response(
+                        status=200,
+                        body=up.content,
+                        content_type="application/json",
+                        headers={"X-QuantServe-Route": "primary"},
+                    )
+            except Exception as exc:
+                logger.debug("Anthropic count_tokens upstream fallback (%s): %s", count_url, exc)
+
+        normalized = anthropic_request_to_openai(body)
+        est_tokens = estimate_prompt_tokens(normalized["messages"], normalized["tools"])
+        return web.json_response(
+            {"input_tokens": max(1, int(est_tokens))},
+            headers={"X-QuantServe-Route": "local-count-tokens"},
+        )
+
     # =========================================================================
     # 2. Local Web UI & Agent REST API (/api/*)
     # =========================================================================
     async def api_health(_request: web.Request) -> web.Response:
-        return web.json_response({"ok": True, "proxy_url": f"http://{state.config.host}:{state.config.port}/v1"})
+        return web.json_response(
+            {
+                "ok": True,
+                "proxy_url": f"http://{state.config.host}:{state.config.port}/v1",
+                "circuit_breakers": state.circuit_breaker.snapshot(),
+            }
+        )
 
     async def api_events(request: web.Request) -> web.StreamResponse:
         """Server-Sent Events push stream so the Studio UI updates live as traffic arrives."""
@@ -1812,6 +2117,7 @@ def create_shadow_app(
         summary["bridge_profile"] = (
             matched_cand.bridge.model_dump(mode="json") if (matched_cand and matched_cand.bridge) else None
         )
+        summary["circuit_breakers"] = state.circuit_breaker.snapshot()
         return web.json_response(summary)
 
     async def api_captures(request: web.Request) -> web.Response:
@@ -2015,6 +2321,8 @@ def create_shadow_app(
             "canary_sticky_sessions",
             "canary_comparison_sample_rate",
             "canary_fallback_to_primary",
+            "circuit_breaker_failures",
+            "circuit_breaker_cooldown_s",
             "max_daily_spend_usd",
             "use_cache",
             "auto_prompt_cache",
@@ -2043,6 +2351,7 @@ def create_shadow_app(
                         new_cfg.candidates[idx].bridge = state.config.candidates[idx].bridge
 
         state.config = new_cfg
+        state.circuit_breaker.reset()
         if body.get("save_yaml") and state.config_path:
             save_shadow_config(new_cfg, state.config_path)
         state.notify_ui("config")
@@ -2342,6 +2651,7 @@ def create_shadow_app(
     app.router.add_get("/v1/models", handle_v1_models)
     app.router.add_post("/v1/chat/completions", handle_v1_chat_completions)
     app.router.add_post("/v1/messages", handle_v1_messages)
+    app.router.add_post("/v1/messages/count_tokens", handle_v1_messages_count_tokens)
 
     app.router.add_get("/api/health", api_health)
     app.router.add_get("/api/events", api_events)

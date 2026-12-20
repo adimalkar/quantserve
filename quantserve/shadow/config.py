@@ -411,6 +411,9 @@ class ShadowConfig(BaseModel):
     canary_sticky_sessions: bool = True
     canary_comparison_sample_rate: float = Field(default=0.0, ge=0.0, le=1.0)
     canary_fallback_to_primary: bool = True
+    # Per-candidate outage circuit breaker (0 disables; avoids hanging live turns on dead candidates)
+    circuit_breaker_failures: int = Field(default=3, ge=0, le=50)
+    circuit_breaker_cooldown_s: float = Field(default=60.0, ge=1.0, le=3600.0)
     max_daily_spend_usd: float = Field(default=2.0, ge=0.0)
     use_cache: bool = True
     # Third-party token & usage-quota savers (recommended safe defaults)

@@ -293,6 +293,10 @@ def format_compact_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
         out["pricing_note"] = summary.get("pricing_note")
     if summary.get("bridge_enabled"):
         out["bridge_enabled"] = True
+    cbs = summary.get("circuit_breakers") or {}
+    open_cbs = {k: v for k, v in cbs.items() if isinstance(v, dict) and v.get("state") in {"open", "half_open"}}
+    if open_cbs:
+        out["circuit_breakers_open"] = open_cbs
     sess = summary.get("sessions") or {}
     if int(sess.get("canary_sessions", 0)) > 0:
         out["canary_tasks"] = {

@@ -933,6 +933,8 @@ async def prove_bridge_profile(
                 candidate_finish_reason=res.get("finish_reason"),
                 candidate_completion_tokens=int(res.get("completion_tokens") or 0),
                 candidate_http_status=res.get("status"),
+                tools_schema=tools,
+                response_format=(extras or {}).get("response_format"),
             )
             return cid, prev_eff, prev_ft, diff.status, res.get("bridge_repairs") or [], False
 
@@ -964,6 +966,8 @@ async def prove_bridge_profile(
             fail_on_latency=config.fail_on_latency,
             strict_json_values=config.strict_json_values,
             candidate_http_status=r["cand_http_status"],
+            tools_schema=tools,
+            response_format=(extras or {}).get("response_format"),
         )
         return cid, prev_eff, prev_ft, diff.status, repairs, False
 

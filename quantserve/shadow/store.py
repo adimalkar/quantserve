@@ -274,15 +274,15 @@ class CaptureStore:
                 CREATE INDEX IF NOT EXISTS idx_savings_day ON savings_ledger(day, event_type);
                 """
             )
+            session_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(agent_sessions)")}
+            if "fallback_count" not in session_cols:
+                self._conn.execute("ALTER TABLE agent_sessions ADD COLUMN fallback_count INTEGER NOT NULL DEFAULT 0")
             # Safe schema migration for existing SQLite databases created before extra_params_json
             cap_cols = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(captures)").fetchall()}
             if "extra_params_json" not in cap_cols:
                 self._conn.execute("ALTER TABLE captures ADD COLUMN extra_params_json TEXT")
             if "session_id" not in cap_cols:
                 self._conn.execute("ALTER TABLE captures ADD COLUMN session_id TEXT")
-            session_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(agent_sessions)")}
-            if "fallback_count" not in session_cols:
-                self._conn.execute("ALTER TABLE agent_sessions ADD COLUMN fallback_count INTEGER NOT NULL DEFAULT 0")
             if "route" not in cap_cols:
                 self._conn.execute("ALTER TABLE captures ADD COLUMN route TEXT NOT NULL DEFAULT 'primary'")
             self._conn.commit()

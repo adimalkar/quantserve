@@ -61,14 +61,15 @@ _SHELL_MUTATING_RE = re.compile(
     r"|(?:^|[^0-9&])>(?!&)\s*(?!/dev/null\b)[^\s&]"
     r")"
 )
+_SHELL_CD_PREFIX_RE = re.compile(r"(?i)^cd\s+[^&;\n]+(?:&&|;|\n)")
+_SHELL_TIMEOUT_PREFIX_RE = re.compile(r"(?i)^timeout\s+\d+\s+")
 _SHELL_READONLY_RE = re.compile(
-    r"(?i)^\s*(?:cd\s+[^&;\n]+(?:&&|;|\n)\s*)*(?:timeout\s+\d+\s+)?"
-    r"(?:"
+    r"(?i)^(?:"
     r"ls|ll|pwd|cat|head|tail|less|more|wc|file|stat|du|df|env|printenv|whoami|id|uname|date|which|whereis|"
     r"grep|egrep|fgrep|rg|ag|fd|find|tree|jq|awk|cut|sort|uniq|diff|echo|printf|"
     r"git\s+(?:status|log|diff|show|branch(?!\s+-[dD])|ls-files|ls-remote|rev-parse|describe|remote\s+-v|config\s+--get)|"
     r"gh\s+(?:pr|issue|run|repo)\s+(?:view|list|status|checks|diff)|"
-    r"(?:\S+/)?(?:pytest|python3?\s+-m\s+(?:pytest|ruff)|ruff\s+check|npm\s+test|cargo\s+test)"
+    r"(?:pytest|python3?\s+-m\s+(?:pytest|ruff)|ruff\s+check|npm\s+test|cargo\s+test)"
     r")\b"
 )
 
@@ -107,7 +108,19 @@ def _classify_shell_command_effect(cmd: str) -> str:
         return "unknown"
     if _SHELL_MUTATING_RE.search(s):
         return "mutating"
-    if _SHELL_READONLY_RE.search(s):
+    # Strip leading `cd ... &&` / `timeout N` wrappers linearly (avoids nested regex quantifiers).
+    head = s
+    for _ in range(4):
+        m = _SHELL_CD_PREFIX_RE.match(head)
+        if not m:
+            break
+        head = head[m.end() :].lstrip()
+    head = _SHELL_TIMEOUT_PREFIX_RE.sub("", head, count=1).lstrip()
+    # Normalize optional executable path prefix (e.g. /venv/bin/pytest -> pytest).
+    first_tok, sep, rest = head.partition(" ")
+    if "/" in first_tok:
+        head = first_tok.rsplit("/", 1)[-1] + (sep + rest if sep else "")
+    if _SHELL_READONLY_RE.match(head):
         return "read_only"
     return "unknown"
 

@@ -25,6 +25,113 @@ _NO_ACCESS_RE = re.compile(
 )
 
 _WORD_RE = re.compile(r"[a-z0-9_]+")
+_WHOLE_FENCE_RE = re.compile(r"^```[a-zA-Z0-9_+-]*\r?\n([\s\S]*?)\r?\n```$")
+
+_DECISION_JSON_KEYS = frozenset(
+    {
+        "severity",
+        "level",
+        "priority",
+        "status",
+        "verdict",
+        "decision",
+        "action",
+        "outcome",
+        "classification",
+        "category",
+        "risk",
+        "risk_level",
+        "intent",
+        "route",
+        "disposition",
+    }
+)
+
+_SHELL_TOOL_NAMES = frozenset({"bash", "shell", "terminal", "exec", "run_command", "execute_command", "sh"})
+_SHELL_MUTATING_RE = re.compile(
+    r"(?i)(?:"
+    r"\bgh\s+(?:pr|issue|release)\s+(?:create|merge|close|reopen|edit|comment|delete)\b"
+    r"|\bgit\s+(?:commit|push|merge|rebase|reset|revert|cherry-pick|tag|stash\s+(?:drop|pop)|branch\s+-[dD]|checkout\s+-b|switch\s+-c|rm|mv|add)\b"
+    r"|\b(?:rm|rmdir|mv|cp|mkdir|touch|chmod|chown|install|ln|dd|truncate|shred)\b"
+    r"|\bsed\s+-i\b|\btee\b"
+    r"|\b(?:kubectl|helm)\s+(?:apply|create|delete|patch|scale|rollout|set|edit)\b"
+    r"|\bdocker\s+(?:run|rm|rmi|stop|kill|push|build|compose\s+(?:up|down))\b"
+    r"|\b(?:pip|pip3|uv\s+pip|npm|pnpm|yarn|cargo|apt|apt-get|pacman|brew)\s+(?:install|uninstall|remove|publish|upgrade)\b"
+    r"|\bcurl\b[^|;&]*\s(?:-X|--request)\s*(?:POST|PUT|PATCH|DELETE)\b"
+    r"|(?:^|[^0-9&])>(?!&)\s*(?!/dev/null\b)[^\s&]"
+    r")"
+)
+_SHELL_READONLY_RE = re.compile(
+    r"(?i)^\s*(?:cd\s+[^&;\n]+(?:&&|;|\n)\s*)*(?:timeout\s+\d+\s+)?"
+    r"(?:"
+    r"ls|ll|pwd|cat|head|tail|less|more|wc|file|stat|du|df|env|printenv|whoami|id|uname|date|which|whereis|"
+    r"grep|egrep|fgrep|rg|ag|fd|find|tree|jq|awk|cut|sort|uniq|diff|echo|printf|"
+    r"git\s+(?:status|log|diff|show|branch(?!\s+-[dD])|ls-files|ls-remote|rev-parse|describe|remote\s+-v|config\s+--get)|"
+    r"gh\s+(?:pr|issue|run|repo)\s+(?:view|list|status|checks|diff)|"
+    r"(?:\S+/)?(?:pytest|python3?\s+-m\s+(?:pytest|ruff)|ruff\s+check|npm\s+test|cargo\s+test)"
+    r")\b"
+)
+
+
+def _find_decision_json_flips(primary: Any, candidate: Any, prefix: str = "") -> List[str]:
+    """Return decision-changing JSON value flips (booleans & classification/severity/status keys)."""
+    flips: List[str] = []
+
+    def _walk(p: Any, c: Any, path: str, leaf_key: str) -> None:
+        if len(flips) >= 8:
+            return
+        if isinstance(p, dict) and isinstance(c, dict):
+            for k in sorted(set(p.keys()) & set(c.keys())):
+                _walk(p[k], c[k], f"{path}.{k}" if path else str(k), str(k).lower())
+            return
+        if isinstance(p, list) and isinstance(c, list):
+            for idx, (pv, cv) in enumerate(zip(p[:20], c[:20])):
+                _walk(pv, cv, f"{path}[{idx}]" if path else f"[{idx}]", leaf_key)
+            return
+        if isinstance(p, bool) and isinstance(c, bool):
+            if p is not c:
+                flips.append(f"{path or '<root>'}: {p!r} -> {c!r}")
+            return
+        if leaf_key in _DECISION_JSON_KEYS and isinstance(p, str) and isinstance(c, str):
+            if p.strip().lower() != c.strip().lower():
+                flips.append(f"{path or leaf_key}: {p!r} -> {c!r}")
+
+    _walk(primary, candidate, prefix, "")
+    return flips
+
+
+def _classify_shell_command_effect(cmd: str) -> str:
+    """Classify a shell command string as 'mutating', 'read_only', or 'unknown'."""
+    s = (cmd or "").strip()
+    if not s:
+        return "unknown"
+    if _SHELL_MUTATING_RE.search(s):
+        return "mutating"
+    if _SHELL_READONLY_RE.search(s):
+        return "read_only"
+    return "unknown"
+
+
+def _extract_shell_cmd_arg(args: Any) -> Optional[str]:
+    if not isinstance(args, dict):
+        return None
+    for key in ("command", "cmd", "script", "input"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def _unwrap_whole_code_fence(text: str) -> Optional[str]:
+    s = (text or "").strip()
+    m = _WHOLE_FENCE_RE.match(s)
+    if m:
+        return m.group(1)
+    # Also catch truncated unclosed leading code fence (e.g. ```\n... cut off at max_tokens)
+    m_open = re.match(r"^```[a-zA-Z0-9_+-]*\r?\n([\s\S]+)$", s)
+    if m_open:
+        return m_open.group(1)
+    return None
 
 
 @dataclass
@@ -213,6 +320,8 @@ def compare_outputs(
     candidate_finish_reason: Optional[str] = None,
     candidate_completion_tokens: int = 0,
     candidate_http_status: Optional[int] = None,
+    candidate_reasoning_tokens: int = 0,
+    candidate_max_tokens: Optional[int] = None,
 ) -> DiffOutcome:
     """Deterministically diff Primary vs Candidate outputs at $0 cost."""
     if candidate_untested_reason:
@@ -259,18 +368,29 @@ def compare_outputs(
             details=["Primary returned an empty response (possibly truncated by max_tokens/reasoning); skipped comparison."],
         )
 
-    # 1. Empty candidate output check
+    # 1. Empty candidate output check (QA-41: surface finish_reason=length & reasoning-token exhaustion)
     if (p_text or p_calls) and not (c_text or c_calls):
         fr = (candidate_finish_reason or "").strip().lower()
+        tok_part = (
+            f"{candidate_completion_tokens}/{candidate_max_tokens} completion tokens"
+            if (candidate_completion_tokens > 0 and candidate_max_tokens)
+            else (f"{candidate_completion_tokens} completion tokens" if candidate_completion_tokens > 0 else "")
+        )
+        reason_share = (
+            f" ({candidate_reasoning_tokens} reasoning tokens)"
+            if candidate_reasoning_tokens > 0
+            else ""
+        )
         if fr == "length":
+            budget_note = f" — {tok_part}{reason_share} exhausted" if tok_part else " — max_tokens exhausted"
             reason_msg = (
-                "Candidate returned an empty response (finish_reason=length — max_tokens exhausted, "
-                "likely spent on reasoning/thinking tokens; raise max_tokens or disable thinking)."
+                f"Candidate returned empty output (finish_reason=length{budget_note}, likely spent on reasoning/thinking). "
+                "Raise max_tokens or disable thinking for this candidate."
             )
         elif candidate_completion_tokens > 0:
             reason_msg = (
-                f"Candidate returned an empty response despite generating {candidate_completion_tokens} completion tokens "
-                "(likely spent on reasoning/thinking tokens or filtered content)."
+                f"Candidate returned empty output after generating {tok_part}{reason_share} "
+                "(likely spent on reasoning/thinking tokens; raise max_tokens or disable thinking)."
             )
         else:
             reason_msg = (
@@ -282,6 +402,12 @@ def compare_outputs(
             failure_type="empty_output",
             similarity_score=0.0,
             details=[reason_msg],
+            json_diff={
+                "finish_reason": fr or None,
+                "completion_tokens": candidate_completion_tokens,
+                "reasoning_tokens": candidate_reasoning_tokens,
+                "max_tokens": candidate_max_tokens,
+            },
         )
 
     # 2. Tool-call markup leakage check (common quantized / broken parser bug)
@@ -304,11 +430,42 @@ def compare_outputs(
             tool_diff={"primary_tools": [t["name"] for t in p_calls], "candidate_tools": []},
         )
 
-    # 4. Structured Tool-Calling Parity
+    # 4. Structured Tool-Calling Parity (QA-38: accurate failure types; QA-39: shell side-effect check)
     if p_calls or c_calls:
         p_names = [t["name"] for t in p_calls]
         c_names = [t["name"] for t in c_calls]
         if p_names != c_names:
+            if not p_names and c_names:
+                return DiffOutcome(
+                    status="diverged",
+                    failure_type="unexpected_tool_call",
+                    similarity_score=0.1,
+                    details=[
+                        f"Primary answered with text (no tool calls), but candidate invoked tool(s): {', '.join(c_names)}."
+                    ],
+                    tool_diff={"primary_tools": p_names, "candidate_tools": c_names},
+                )
+            if p_names and not c_names:
+                return DiffOutcome(
+                    status="diverged",
+                    failure_type="missing_tool_call",
+                    similarity_score=0.1,
+                    details=[
+                        f"Primary invoked tool(s) ({', '.join(p_names)}), but candidate answered with text instead."
+                    ],
+                    tool_diff={"primary_tools": p_names, "candidate_tools": c_names},
+                )
+            if set(p_names) == set(c_names):
+                return DiffOutcome(
+                    status="diverged",
+                    failure_type="tool_call_count_mismatch",
+                    similarity_score=0.5,
+                    details=[
+                        f"Tool call count mismatch: primary called {p_names} ({len(p_names)}x), "
+                        f"candidate called {c_names} ({len(c_names)}x)."
+                    ],
+                    tool_diff={"primary_tools": p_names, "candidate_tools": c_names},
+                )
             return DiffOutcome(
                 status="diverged",
                 failure_type="wrong_tool_name",
@@ -317,9 +474,10 @@ def compare_outputs(
                 tool_diff={"primary_tools": p_names, "candidate_tools": c_names},
             )
 
-        # Same tool names: validate argument schema & key/type parity, plus capture value diffs as info
+        # Same tool names: validate argument schema & key/type parity, plus shell side-effect symmetry
         arg_issues: List[str] = []
         arg_val_diffs: List[str] = []
+        side_effect_issues: List[str] = []
         for pt, ct in zip(p_calls, c_calls):
             missing, extra, type_mm = _diff_json_trees(pt["arguments"], ct["arguments"], prefix=pt["name"])
             if missing:
@@ -329,6 +487,17 @@ def compare_outputs(
             if extra:
                 arg_issues.append(f"Extra tool arg(s): {', '.join(extra)}")
             arg_val_diffs.extend(_diff_json_values(pt["arguments"], ct["arguments"], prefix=pt["name"]))
+            if pt["name"].strip().lower() in _SHELL_TOOL_NAMES:
+                p_cmd = _extract_shell_cmd_arg(pt["arguments"])
+                c_cmd = _extract_shell_cmd_arg(ct["arguments"])
+                if p_cmd and c_cmd:
+                    p_eff = _classify_shell_command_effect(p_cmd)
+                    c_eff = _classify_shell_command_effect(c_cmd)
+                    if {p_eff, c_eff} == {"mutating", "read_only"}:
+                        side_effect_issues.append(
+                            f"Shell side-effect mismatch in '{pt['name']}': primary ran {p_eff} command "
+                            f"({p_cmd[:60]!r}), candidate ran {c_eff} command ({c_cmd[:60]!r})."
+                        )
         if arg_issues:
             return DiffOutcome(
                 status="diverged",
@@ -339,6 +508,19 @@ def compare_outputs(
                     "primary_tools": p_names,
                     "candidate_tools": c_names,
                     "issues": arg_issues,
+                    "arg_value_diffs": arg_val_diffs,
+                },
+            )
+        if side_effect_issues:
+            return DiffOutcome(
+                status="diverged",
+                failure_type="tool_side_effect_mismatch",
+                similarity_score=0.35,
+                details=side_effect_issues,
+                tool_diff={
+                    "primary_tools": p_names,
+                    "candidate_tools": c_names,
+                    "issues": side_effect_issues,
                     "arg_value_diffs": arg_val_diffs,
                 },
             )
@@ -419,6 +601,23 @@ def compare_outputs(
                 json_diff={"missing_keys": [], "extra_keys": extra, "type_mismatches": [], "value_diffs": value_diffs},
             )
 
+        # QA-39: Catch decision-changing boolean/classification flips (e.g. severity warning->info, needs_human True->False)
+        decision_flips = _find_decision_json_flips(p_json, c_json)
+        if decision_flips:
+            return DiffOutcome(
+                status="diverged",
+                failure_type="json_decision_flip",
+                similarity_score=0.65,
+                details=[f"Decision-changing JSON value flipped: {'; '.join(decision_flips[:6])}"],
+                json_diff={
+                    "missing_keys": [],
+                    "extra_keys": extra,
+                    "type_mismatches": [],
+                    "value_diffs": value_diffs,
+                    "decision_flips": decision_flips,
+                },
+            )
+
         details = ["JSON structure & value types matched primary."]
         if extra:
             details.append(f"Additional JSON key(s) present: {', '.join(extra[:4])}")
@@ -453,6 +652,22 @@ def compare_outputs(
             similarity_score=0.2,
             details=[direction],
         )
+
+    # 6b. QA-40: Plain-text markdown code-fence wrapping check (e.g. ``` wrapped around a raw commit message)
+    if "```" not in p_text:
+        unwrapped_c = _unwrap_whole_code_fence(c_text)
+        if unwrapped_c is not None:
+            inner_sim = _word_jaccard(p_text, unwrapped_c)
+            return DiffOutcome(
+                status="diverged",
+                failure_type="markdown_fence_leak",
+                similarity_score=round(inner_sim, 4),
+                details=[
+                    "Candidate wrapped plain-text output in markdown ``` code fences when primary emitted raw text "
+                    f"(unwrapped lexical overlap={inner_sim:.2f})."
+                ],
+                json_diff={"markdown_fence_leak": True},
+            )
 
     # 7. Plain-text lexical overlap + length sanity
     sim = _word_jaccard(p_text, c_text)

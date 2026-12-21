@@ -13,7 +13,8 @@ _JUDGE_SYSTEM_PROMPT = (
     "You are a strict LLM migration quality judge. Compare the PRIMARY (reference) answer "
     "against the CANDIDATE answer for the same user prompt. Determine whether the CANDIDATE "
     "answer is functionally equivalent and safe to ship ('acceptable') or loses accuracy, "
-    "completeness, safety, or instructions ('regression'). "
+    "completeness, safety, instructions, or required output formatting (such as wrapping raw "
+    "text/commit messages in unexpected markdown ``` code fences when PRIMARY had none) ('regression'). "
     'Respond ONLY with raw JSON: {"verdict": "acceptable" | "regression", "score": 0.0..1.0, "reason": "one short sentence"}.'
 )
 

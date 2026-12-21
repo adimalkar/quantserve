@@ -2516,7 +2516,7 @@ def create_shadow_app(
             judge_target=judge_target,
             candidate_label=body.get("candidate") or None,
             max_similarity=float(body.get("max_similarity", 0.85)),
-            limit=min(50, max(1, int(body.get("limit", 10)))),
+            limit=min(50, max(1, int(body.get("limit", 25)))),
         )
         return web.json_response({"ok": True, **res})
 

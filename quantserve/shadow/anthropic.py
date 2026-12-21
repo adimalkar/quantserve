@@ -36,24 +36,122 @@ def anthropic_count_tokens_url(base_url: str) -> str:
     return f"{anthropic_messages_url(base_url)}/count_tokens"
 
 
-def _flatten_content_blocks(content: Any) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Split Anthropic message content into (text, tool_use_blocks, tool_result_blocks)."""
+def translate_anthropic_tool_choice(raw: Any) -> Tuple[Optional[Any], Optional[bool]]:
+    """Translate Anthropic `tool_choice` into `(openai_tool_choice, parallel_tool_calls)`.
+
+    Anthropic supports:
+      - {"type": "auto", "disable_parallel_tool_use"?: bool}   -> "auto"
+      - {"type": "any",  "disable_parallel_tool_use"?: bool}   -> "required"
+      - {"type": "none"}                                       -> "none"
+      - {"type": "tool", "name": "fn", "disable_parallel_tool_use"?: bool}
+                                                               -> {"type": "function", "function": {"name": "fn"}}
+    """
+    if raw is None:
+        return None, None
+    if isinstance(raw, str):
+        val = raw.strip().lower()
+        if val == "any":
+            return "required", None
+        if val in {"auto", "none", "required"}:
+            return val, None
+        return raw, None
+    if not isinstance(raw, dict):
+        return None, None
+
+    parallel_tool_calls: Optional[bool] = None
+    if raw.get("disable_parallel_tool_use") is True:
+        parallel_tool_calls = False
+
+    ttype = str(raw.get("type") or "").strip().lower()
+    if ttype == "auto":
+        return "auto", parallel_tool_calls
+    if ttype == "any":
+        return "required", parallel_tool_calls
+    if ttype == "none":
+        return "none", parallel_tool_calls
+    if ttype == "tool" and raw.get("name"):
+        return {"type": "function", "function": {"name": str(raw["name"])}}, parallel_tool_calls
+    if ttype == "function" and isinstance(raw.get("function"), dict) and raw["function"].get("name"):
+        return raw, parallel_tool_calls
+    return None, parallel_tool_calls
+
+
+def translate_anthropic_output_config(output_config: Any) -> Optional[Dict[str, Any]]:
+    """Translate Anthropic `output_config.format` (`json_schema`) into OpenAI `response_format`."""
+    if not isinstance(output_config, dict):
+        return None
+    fmt = output_config.get("format")
+    if not isinstance(fmt, dict):
+        return None
+    if str(fmt.get("type") or "").strip().lower() != "json_schema":
+        return None
+    schema = fmt.get("schema")
+    name = str(fmt.get("name") or "response")
+    if not isinstance(schema, dict) and isinstance(fmt.get("json_schema"), dict):
+        js = fmt["json_schema"]
+        schema = js.get("schema")
+        name = str(js.get("name") or name)
+    if not isinstance(schema, dict):
+        return None
+    return {
+        "type": "json_schema",
+        "json_schema": {
+            "name": name,
+            "schema": schema,
+            "strict": bool(fmt.get("strict", True)),
+        },
+    }
+
+
+def _anthropic_image_block_to_openai(block: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """Convert an Anthropic image block (base64 or url) to an OpenAI `image_url` content part."""
+    src = block.get("source")
+    if not isinstance(src, dict):
+        return None
+    stype = str(src.get("type") or "").strip().lower()
+    if stype == "base64" and src.get("data"):
+        media_type = str(src.get("media_type") or "image/png").strip()
+        data = str(src["data"]).strip()
+        return {"type": "image_url", "image_url": {"url": f"data:{media_type};base64,{data}"}}
+    if stype == "url" and src.get("url"):
+        return {"type": "image_url", "image_url": {"url": str(src["url"]).strip()}}
+    return None
+
+
+def _flatten_content_blocks(content: Any) -> Tuple[Any, List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Split Anthropic message content into (content_str_or_parts, tool_use_blocks, tool_result_blocks).
+
+    Preserves image blocks as OpenAI `image_url` multimodal content parts when present, while
+    keeping plain string content for text-only turns.
+    """
     if isinstance(content, str):
         return content, [], []
     if not isinstance(content, list):
         return str(content or ""), [], []
 
     texts: List[str] = []
+    parts: List[Dict[str, Any]] = []
+    has_image = False
     tool_uses: List[Dict[str, Any]] = []
     tool_results: List[Dict[str, Any]] = []
 
     for block in content:
         if not isinstance(block, dict):
-            texts.append(str(block))
+            s = str(block)
+            texts.append(s)
+            parts.append({"type": "text", "text": s})
             continue
         btype = block.get("type")
         if btype == "text":
-            texts.append(str(block.get("text") or ""))
+            t = str(block.get("text") or "")
+            texts.append(t)
+            if t:
+                parts.append({"type": "text", "text": t})
+        elif btype == "image":
+            img_part = _anthropic_image_block_to_openai(block)
+            if img_part is not None:
+                has_image = True
+                parts.append(img_part)
         elif btype == "tool_use":
             tool_uses.append(
                 {
@@ -79,6 +177,8 @@ def _flatten_content_blocks(content: Any) -> Tuple[str, List[Dict[str, Any]], Li
                 }
             )
 
+    if has_image:
+        return parts, tool_uses, tool_results
     return "\n".join(t for t in texts if t), tool_uses, tool_results
 
 
@@ -100,17 +200,17 @@ def anthropic_request_to_openai(body: Dict[str, Any]) -> Dict[str, Any]:
         if not isinstance(msg, dict):
             continue
         role = str(msg.get("role") or "user")
-        text, tool_uses, tool_results = _flatten_content_blocks(msg.get("content"))
+        content_val, tool_uses, tool_results = _flatten_content_blocks(msg.get("content"))
 
         if tool_results:
             messages.extend(tool_results)
-            if text:
-                messages.append({"role": role, "content": text})
+            if content_val:
+                messages.append({"role": role, "content": content_val})
         elif role == "assistant" and tool_uses:
-            entry: Dict[str, Any] = {"role": "assistant", "content": text or "", "tool_calls": tool_uses}
+            entry: Dict[str, Any] = {"role": "assistant", "content": content_val or "", "tool_calls": tool_uses}
             messages.append(entry)
         else:
-            messages.append({"role": role, "content": text})
+            messages.append({"role": role, "content": content_val})
 
     tools: List[Dict[str, Any]] = []
     for t in body.get("tools") or []:
@@ -127,11 +227,17 @@ def anthropic_request_to_openai(body: Dict[str, Any]) -> Dict[str, Any]:
             }
         )
 
+    tool_choice, parallel_tool_calls = translate_anthropic_tool_choice(body.get("tool_choice"))
+    response_format = translate_anthropic_output_config(body.get("output_config"))
+
     return {
         "messages": messages,
         "tools": tools or None,
         "temperature": body.get("temperature"),
         "max_tokens": body.get("max_tokens"),
+        "tool_choice": tool_choice,
+        "parallel_tool_calls": parallel_tool_calls,
+        "response_format": response_format,
     }
 
 
@@ -192,7 +298,29 @@ def openai_request_to_anthropic(
             anth_msgs.append({"role": "assistant", "content": blocks})
             continue
 
-        anth_msgs.append({"role": "assistant" if role == "assistant" else "user", "content": str(content)})
+        if isinstance(content, list):
+            anth_blocks: List[Dict[str, Any]] = []
+            for part in content:
+                if not isinstance(part, dict):
+                    anth_blocks.append({"type": "text", "text": str(part)})
+                    continue
+                ptype = part.get("type")
+                if ptype == "text":
+                    anth_blocks.append({"type": "text", "text": str(part.get("text") or "")})
+                elif ptype == "image_url":
+                    img = part.get("image_url")
+                    url = str(img.get("url") if isinstance(img, dict) else img or "").strip()
+                    if url.startswith("data:") and ";base64," in url:
+                        header, b64 = url.split(";base64,", 1)
+                        media_type = header[5:] or "image/png"
+                        anth_blocks.append(
+                            {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": b64}}
+                        )
+                    elif url:
+                        anth_blocks.append({"type": "image", "source": {"type": "url", "url": url}})
+            anth_msgs.append({"role": "assistant" if role == "assistant" else "user", "content": anth_blocks or ""})
+        else:
+            anth_msgs.append({"role": "assistant" if role == "assistant" else "user", "content": str(content)})
 
     extras = extra_params if isinstance(extra_params, dict) else {}
     effective_max_tokens = max_tokens or extras.get("max_tokens") or extras.get("max_completion_tokens") or 1024
@@ -229,6 +357,28 @@ def openai_request_to_anthropic(
             )
         if anth_tools:
             payload["tools"] = anth_tools
+            tc_val = extras.get("tool_choice")
+            if tc_val == "auto":
+                payload["tool_choice"] = {"type": "auto"}
+            elif tc_val == "required":
+                payload["tool_choice"] = {"type": "any"}
+            elif tc_val == "none":
+                payload["tool_choice"] = {"type": "none"}
+            elif isinstance(tc_val, dict):
+                if tc_val.get("type") == "function" and isinstance(tc_val.get("function"), dict) and tc_val["function"].get("name"):
+                    payload["tool_choice"] = {"type": "tool", "name": str(tc_val["function"]["name"])}
+                elif tc_val.get("type") in {"auto", "any", "none", "tool"}:
+                    payload["tool_choice"] = tc_val
+            if extras.get("parallel_tool_calls") is False and isinstance(payload.get("tool_choice"), dict):
+                payload["tool_choice"] = {**payload["tool_choice"], "disable_parallel_tool_use": True}
+
+    rf = extras.get("response_format")
+    if isinstance(rf, dict) and rf.get("type") == "json_schema" and isinstance(rf.get("json_schema"), dict):
+        js = rf["json_schema"]
+        if isinstance(js.get("schema"), dict):
+            payload["output_config"] = {
+                "format": {"type": "json_schema", "schema": js["schema"]}
+            }
 
     return payload
 

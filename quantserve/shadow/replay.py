@@ -433,6 +433,7 @@ async def mirror_capture_to_candidates(
     use_cache: Optional[bool] = None,
     limiter: Optional[CandidateConcurrencyLimiter] = None,
     timeout_s: Optional[float] = None,
+    circuit_breaker: Optional[Any] = None,
 ) -> List[Dict[str, Any]]:
     """Run candidate(s) against a captured primary request and persist deterministic diffs."""
     targets = candidates if candidates is not None else config.candidates
@@ -477,6 +478,24 @@ async def mirror_capture_to_candidates(
             cached = store.get_cached_response(ck)
             if cached is not None:
                 res = {**cached, "from_cache": True}
+
+        if res is None:
+            cb_key = f"{cand.label}|{normalize_v1_url(cand.base_url)}"
+            if circuit_breaker is not None and circuit_breaker.is_open(cb_key):
+                res = {
+                    "ok": False,
+                    "status": 503,
+                    "content": "",
+                    "tool_calls": [],
+                    "ttft_ms": None,
+                    "e2e_ms": 0.0,
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "cost_usd": 0.0,
+                    "error": "Skipped shadow — candidate circuit breaker open (cooldown)",
+                    "untested_reason": "candidate_cooldown",
+                    "from_cache": False,
+                }
 
         if res is None:
             async def _invoke() -> Dict[str, Any]:

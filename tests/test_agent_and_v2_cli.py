@@ -169,6 +169,11 @@ def test_v2_cli_init_status_inspect_and_parity_gate(tmp_path: Path, capsys):
     assert cli_main(["status", "--db", str(db_path), "--candidate", "Qwen2.5-32B AWQ (4-bit)", "--min-parity", "99", "--agent"]) == 1
     capsys.readouterr()
 
+    # A mistyped --candidate must fail the gate, not pass on another candidate's results.
+    assert cli_main(["status", "--db", str(db_path), "--candidate", "Qwen2.5-32B FP8", "--min-parity", "50", "--agent"]) == 0
+    assert cli_main(["status", "--db", str(db_path), "--candidate", "Qwen2.5-32B FP9", "--min-parity", "50", "--agent"]) == 1
+    capsys.readouterr()
+
     # 4. inspect demo_002 --agent catches tool_markup_leak
     assert cli_main(["inspect", "demo_002", "--db", str(db_path), "--candidate", "Qwen2.5-32B AWQ (4-bit)", "--agent"]) == 0
     insp_data = json.loads(capsys.readouterr().out)

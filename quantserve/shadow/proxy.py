@@ -606,8 +606,10 @@ def create_shadow_app(
             use_cache=live_use_cache,
             cache_ttl_s=cfg.primary_cache_ttl_s if live_use_cache else None,
             max_daily_spend_usd=cfg.max_daily_spend_usd,
+            timeout_s=cand.resolved_timeout_s(cfg.candidate_timeout_s),
             redact_pii=cfg.redact_pii,
             extra_params=extra_params,
+            max_retries_429=0,
         )
         if not res.get("ok"):
             http_status = res.get("status")
@@ -989,33 +991,41 @@ def create_shadow_app(
                 )
 
             if is_stream:
-                c_client = httpx.AsyncClient(timeout=httpx.Timeout(canary.resolved_timeout_s(cfg.candidate_timeout_s), connect=10.0))
+                eff_timeout_s = canary.resolved_timeout_s(cfg.candidate_timeout_s)
+                c_client = httpx.AsyncClient(
+                    timeout=httpx.Timeout(eff_timeout_s, connect=min(10.0, eff_timeout_s))
+                )
                 try:
                     c_ctx = c_client.stream("POST", f"{canary_v1}/chat/completions", headers=canary_headers, json=canary_body)
                     c_resp = await c_ctx.__aenter__()
                     if c_resp.status_code == 200:
-                        state.circuit_breaker.record_success(cb_key)
-                        if cfg.loop_guard_max_identical > 0:
-                            state.loop_guard.record(req_model, messages, tools=tools, session_id=session_id)
-                        stream_out = web.StreamResponse(
-                            status=200,
-                            headers={
-                                "Content-Type": "text/event-stream",
-                                "Cache-Control": "no-cache",
-                                "X-QuantServe-Route": "canary",
-                                "X-QuantServe-Session": session_id,
-                            },
-                        )
-                        await stream_out.prepare(request)
+                        stream_headers = {
+                            "Content-Type": "text/event-stream",
+                            "Cache-Control": "no-cache",
+                            "X-QuantServe-Route": "canary",
+                            "X-QuantServe-Session": session_id,
+                        }
+                        if canary_bridge_active:
+                            stream_headers["X-QuantServe-Bridge"] = "active"
+                        stream_out = web.StreamResponse(status=200, headers=stream_headers)
+                        stream_prepared = False
+                        buffered_lines: List[bytes] = []
                         client_connected = True
                         c_parts: List[str] = []
                         c_tool_acc: Dict[int, Dict[str, Any]] = {}
+                        saw_done = False
+                        saw_finish_reason = False
+                        stream_err: Optional[str] = None
                         try:
                             async for line in c_resp.aiter_lines():
                                 stripped = line.strip()
+                                has_usable_delta = False
                                 if stripped.startswith("data:"):
                                     ds = stripped[5:].strip()
-                                    if ds and ds != "[DONE]":
+                                    if ds == "[DONE]":
+                                        saw_done = True
+                                        has_usable_delta = True
+                                    elif ds:
                                         try:
                                             ev = json.loads(ds)
                                         except json.JSONDecodeError:
@@ -1023,22 +1033,58 @@ def create_shadow_app(
                                         if isinstance(ev, dict):
                                             chs = ev.get("choices") or []
                                             if chs and isinstance(chs[0], dict):
+                                                if chs[0].get("finish_reason") is not None:
+                                                    saw_finish_reason = True
+                                                    has_usable_delta = True
                                                 delta = chs[0].get("delta") or {}
                                                 if delta.get("content"):
-                                                    c_parts.append(str(delta["content"]))
+                                                    piece = str(delta["content"])
+                                                    c_parts.append(piece)
+                                                    if piece.strip():
+                                                        has_usable_delta = True
                                                 if delta.get("tool_calls"):
                                                     _accumulate_stream_tool_calls(c_tool_acc, delta["tool_calls"])
-                                if client_connected:
+                                                    has_usable_delta = True
+                                raw_line = (line + "\n").encode("utf-8")
+                                if not stream_prepared:
+                                    buffered_lines.append(raw_line)
+                                    if has_usable_delta:
+                                        await stream_out.prepare(request)
+                                        stream_prepared = True
+                                        for b_line in buffered_lines:
+                                            if client_connected:
+                                                client_connected = await _safe_write_chunk(
+                                                    stream_out, b_line, label="canary-openai"
+                                                )
+                                        buffered_lines.clear()
+                                elif client_connected:
                                     client_connected = await _safe_write_chunk(
-                                        stream_out,
-                                        (line + "\n").encode("utf-8"),
-                                        label="canary-openai",
+                                        stream_out, raw_line, label="canary-openai"
                                     )
                                     if not client_connected and stripped and stripped != "data: [DONE]":
                                         break
+                        except Exception as exc:
+                            stream_err = f"{type(exc).__name__}: {exc}"
                         finally:
-                            c_e2e_ms = round((time.perf_counter() - t_canary_start) * 1000.0, 2)
-                            c_full_tools = [c_tool_acc[k] for k in sorted(c_tool_acc.keys())]
+                            await asyncio.shield(c_ctx.__aexit__(None, None, None))
+                            await asyncio.shield(c_client.aclose())
+
+                        c_e2e_ms = round((time.perf_counter() - t_canary_start) * 1000.0, 2)
+                        c_full_tools = [c_tool_acc[k] for k in sorted(c_tool_acc.keys())]
+                        stream_complete = (saw_done or saw_finish_reason) and stream_err is None
+
+                        if stream_complete:
+                            state.circuit_breaker.record_success(cb_key)
+                            if cfg.loop_guard_max_identical > 0:
+                                state.loop_guard.record(req_model, messages, tools=tools, session_id=session_id)
+                            if not stream_prepared:
+                                await stream_out.prepare(request)
+                                stream_prepared = True
+                                for b_line in buffered_lines:
+                                    if client_connected:
+                                        client_connected = await _safe_write_chunk(
+                                            stream_out, b_line, label="canary-openai"
+                                        )
                             state.store.record_session_turn(
                                 session_id=session_id,
                                 route="canary",
@@ -1052,34 +1098,68 @@ def create_shadow_app(
                                 state.spawn_background(
                                     _maybe_sample_primary_comparison("".join(c_parts), c_full_tools, c_e2e_ms)
                                 )
-                            await asyncio.shield(c_ctx.__aexit__(None, None, None))
-                            await asyncio.shield(c_client.aclose())
-                        if client_connected:
-                            await _safe_write_eof(stream_out, label="canary-openai")
-                        return stream_out
-                    err_bytes = await c_resp.aread()
-                    await c_ctx.__aexit__(None, None, None)
-                    await c_client.aclose()
-                    if is_outage_status(c_resp.status_code):
+                            if client_connected:
+                                await _safe_write_eof(stream_out, label="canary-openai")
+                            return stream_out
+
+                        # Incomplete/interrupted stream: count against circuit breaker & recover/signal explicitly
+                        fail_reason = stream_err or "Incomplete SSE stream (closed without finish_reason or [DONE])"
                         state.circuit_breaker.record_failure(
                             cb_key,
                             failure_threshold=cfg.circuit_breaker_failures,
                             cooldown_s=cfg.circuit_breaker_cooldown_s,
-                            reason=f"HTTP {c_resp.status_code}",
+                            reason=fail_reason,
                         )
+                        state.store.record_session_turn(
+                            session_id=session_id,
+                            route="canary",
+                            model=canary.model,
+                            label=canary.label,
+                            first_prompt=first_user_prompt,
+                            tool_calls=len(c_full_tools),
+                            e2e_ms=c_e2e_ms,
+                            is_error=True,
+                        )
+                        if stream_prepared:
+                            # Partial output already sent: signal explicit SSE error instead of fabricating normal end
+                            if client_connected:
+                                err_frame = (
+                                    f"event: error\ndata: {json.dumps({'error': {'message': fail_reason, 'type': 'stream_interrupted'}})}\n\n"
+                                ).encode("utf-8")
+                                await _safe_write_chunk(stream_out, err_frame, label="canary-openai-err")
+                                await _safe_write_eof(stream_out, label="canary-openai")
+                            return stream_out
+                        if not cfg.canary_fallback_to_primary:
+                            return web.json_response(
+                                {"error": {"message": fail_reason, "type": "stream_interrupted"}},
+                                status=502,
+                                headers={"X-QuantServe-Route": "canary", "X-QuantServe-Session": session_id},
+                            )
+                        route_header = "canary-fallback-primary"
                     else:
-                        state.circuit_breaker.release_probe(cb_key)
-                    state.store.record_session_turn(
-                        session_id=session_id,
-                        route="canary",
-                        model=canary.model,
-                        label=canary.label,
-                        first_prompt=first_user_prompt,
-                        is_error=True,
-                    )
-                    if not cfg.canary_fallback_to_primary:
-                        return web.Response(status=c_resp.status_code, body=err_bytes, content_type="application/json", headers={"X-QuantServe-Route": "canary", "X-QuantServe-Session": session_id})
-                    route_header = "canary-fallback-primary"
+                        err_bytes = await c_resp.aread()
+                        await c_ctx.__aexit__(None, None, None)
+                        await c_client.aclose()
+                        if is_outage_status(c_resp.status_code):
+                            state.circuit_breaker.record_failure(
+                                cb_key,
+                                failure_threshold=cfg.circuit_breaker_failures,
+                                cooldown_s=cfg.circuit_breaker_cooldown_s,
+                                reason=f"HTTP {c_resp.status_code}",
+                            )
+                        else:
+                            state.circuit_breaker.release_probe(cb_key)
+                        state.store.record_session_turn(
+                            session_id=session_id,
+                            route="canary",
+                            model=canary.model,
+                            label=canary.label,
+                            first_prompt=first_user_prompt,
+                            is_error=True,
+                        )
+                        if not cfg.canary_fallback_to_primary:
+                            return web.Response(status=c_resp.status_code, body=err_bytes, content_type="application/json", headers={"X-QuantServe-Route": "canary", "X-QuantServe-Session": session_id})
+                        route_header = "canary-fallback-primary"
                 except Exception as exc:
                     await c_client.aclose()
                     state.circuit_breaker.record_failure(
@@ -1332,6 +1412,7 @@ def create_shadow_app(
                             temperature=temperature,
                             extra_params=extra_params,
                             limiter=state.candidate_limiter,
+                            circuit_breaker=state.circuit_breaker,
                         ),
                     )
 
@@ -1486,6 +1567,7 @@ def create_shadow_app(
                     temperature=temperature,
                     extra_params=extra_params,
                     limiter=state.candidate_limiter,
+                    circuit_breaker=state.circuit_breaker,
                 ),
             )
         return web.Response(
@@ -1542,8 +1624,12 @@ def create_shadow_app(
             anth_extra_params["top_k"] = body["top_k"]
         if body.get("stop_sequences"):
             anth_extra_params["stop"] = body["stop_sequences"]
-        if body.get("tool_choice") is not None:
-            anth_extra_params["tool_choice"] = body["tool_choice"]
+        if normalized.get("tool_choice") is not None:
+            anth_extra_params["tool_choice"] = normalized["tool_choice"]
+        if normalized.get("parallel_tool_calls") is not None:
+            anth_extra_params["parallel_tool_calls"] = normalized["parallel_tool_calls"]
+        if normalized.get("response_format") is not None:
+            anth_extra_params["response_format"] = normalized["response_format"]
         if controls["shadow_mode"] == "off":
             should_mirror = False
         elif controls["shadow_mode"] == "force":
@@ -1846,6 +1932,7 @@ def create_shadow_app(
                             temperature=temperature,
                             extra_params=anth_extra_params,
                             limiter=state.candidate_limiter,
+                            circuit_breaker=state.circuit_breaker,
                         ),
                     )
 
@@ -1975,6 +2062,7 @@ def create_shadow_app(
                     temperature=temperature,
                     extra_params=anth_extra_params,
                     limiter=state.candidate_limiter,
+                    circuit_breaker=state.circuit_breaker,
                 ),
             )
         return web.Response(

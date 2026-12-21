@@ -1094,7 +1094,9 @@ class CaptureStore:
     ) -> Dict[str, Any]:
         """Compute KPI verdict, parity %, projected monthly savings, and failure clusters."""
         labels = self.list_candidate_labels()
-        active_label = candidate_label if (candidate_label in labels) else (labels[0] if labels else None)
+        # An explicit label that has no results stays selected, so the summary reports
+        # NO_DATA instead of silently describing another candidate.
+        active_label = candidate_label if candidate_label else (labels[0] if labels else None)
 
         with self._lock:
             total_captures = int(self._conn.execute("SELECT COUNT(*) FROM captures").fetchone()[0])

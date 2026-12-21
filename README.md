@@ -388,6 +388,14 @@ quantserve status --min-parity 95.0
 
 ---
 
+## Managing Studio captures
+
+Use **Delete Capture** in the Inspector (`DELETE /api/captures/{capture_id}`) to remove a test request and its shadow results. If this proxy is still processing the shadow request, wait for it to finish and retry (HTTP 409). **Export → Clear Captured Traffic** asks for confirmation. By default `POST /api/clear` with `{}` keeps both the response cache and savings ledger. Send `{"clear_cache":true,"clear_savings":true}` to clear both, or set either flag independently. Neither option resets spend. These stores are global, so the flags cannot be enabled with a `session_tag`.
+
+`GET /api/export/jsonl` and `GET /api/export/csv` accept `candidate` (label), `failure_type` (Studio cluster including manual verdicts), and `only_diverged=true`. For example, `/api/export/csv?candidate=Local%20Q4&failure_type=missing_json_key` returns one row per capture where that candidate has that failure. Unfiltered exports include captures without results. The Studio candidate/cluster downloads use those two filters, not search text or status tabs.
+
+Both formats contain the original request and primary answer, so review before sharing. CSV encodes nested values as JSON and prefixes formula-like text with an apostrophe; use JSONL for exact regression data.
+
 ## Security & Privacy by Default
 
 - **Localhost-only by default:** Binds strictly to `127.0.0.1` unless explicitly overridden via `--host`.

@@ -40,6 +40,8 @@
             <button data-export="markdown">Markdown Migration Report (.md)</button>
             <button data-export="jsonl">All Captures Dataset (.jsonl)</button>
             <button data-export="jsonl-diverged">Diverged Only Dataset (.jsonl)</button>
+            <button data-export="filtered-jsonl">Candidate &amp; failure cluster (.jsonl)</button>
+            <button data-export="filtered-csv">Candidate &amp; failure cluster (.csv)</button>
             <hr />
             <div class="dropdown-section-label">Danger Zone</div>
             <button id="btn-clear-all" class="danger-item">🗑 Clear Captured Traffic…</button>
@@ -269,12 +271,28 @@
               <button id="btn-run-judge" class="btn btn-secondary btn-full">AI Judge (Text Diffs)</button>
               <button id="btn-copy-curl" class="btn btn-ghost btn-full">Copy as cURL</button>
               <button id="btn-copy-python" class="btn btn-ghost btn-full">Copy as Python</button>
+              <button id="btn-delete-capture" class="btn btn-ghost btn-full danger-item">Delete Capture</button>
             </div>
           </div>
         </div>
       </aside>
     </main>
   </div>
+
+  <dialog id="clear-dialog" aria-labelledby="clear-title">
+    <form method="dialog">
+      <div class="modal-body">
+        <h2 id="clear-title">Permanently clear all captured traffic?</h2>
+        <p>This deletes all captures, shadow results, sessions, queued requests and candidate health history. Spend is retained.</p>
+        <label class="checkbox-row"><input type="checkbox" id="clear-cache"> Also clear the response cache</label>
+        <label class="checkbox-row"><input type="checkbox" id="clear-savings"> Also reset the savings ledger</label>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" value="cancel" autofocus>Cancel</button>
+        <button class="btn btn-ghost danger-item" value="clear">Clear All</button>
+      </div>
+    </form>
+  </dialog>
 
   <!-- Configure Modal -->
   <div id="modal-config" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="cfg-title">

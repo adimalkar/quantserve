@@ -1,13 +1,15 @@
 """Zero-config SQLite capture store, content-addressed cache, and spend ledger."""
 from __future__ import annotations
 
+import csv
 from datetime import datetime, timedelta, timezone
 import hashlib
+import io
 import json
 from pathlib import Path
 import sqlite3
 import threading
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 import uuid
 
 from quantserve.workload.fingerprint import percentile
@@ -813,8 +815,21 @@ class CaptureStore:
             self._notify_change("verdict")
         return updated
 
-    def clear_captures(self, session_tag: Optional[str] = None) -> int:
-        with self._lock:
+    def delete_capture(self, capture_id: str) -> bool:
+        """Delete one capture; SQLite cascades to shadow results and the queue."""
+        with self._lock, self._conn:
+            deleted = self._conn.execute("DELETE FROM captures WHERE id = ?", (capture_id,)).rowcount
+        if deleted:
+            self._notify_change("delete")
+        return bool(deleted)
+
+    def clear_captures(
+        self, session_tag: Optional[str] = None, *, clear_cache: bool = False, clear_savings: bool = False,
+    ) -> int:
+        """The cache and savings are global, not owned by a session. Never reset spend."""
+        if session_tag and (clear_cache or clear_savings):
+            raise ValueError("Cache and savings can only be cleared with all captures")
+        with self._lock, self._conn:
             if session_tag:
                 cur = self._conn.execute("DELETE FROM captures WHERE session_tag = ?", (session_tag,))
             else:
@@ -822,7 +837,10 @@ class CaptureStore:
                 self._conn.execute("DELETE FROM agent_sessions")
                 self._conn.execute("DELETE FROM shadow_queue")
                 self._conn.execute("DELETE FROM candidate_health")
-            self._conn.commit()
+            if clear_cache:
+                self._conn.execute("DELETE FROM response_cache")
+            if clear_savings:
+                self._conn.execute("DELETE FROM savings_ledger")
             deleted = cur.rowcount
         self._notify_change("clear")
         return deleted
@@ -1440,19 +1458,73 @@ class CaptureStore:
             for r in rows
         ]
 
-    def export_jsonl(self, only_diverged: bool = False) -> str:
-        """Export captured requests + primary ground-truth outputs as a JSONL regression dataset."""
-        rows = self.iter_captures_for_replay(only_diverged=only_diverged)
-        lines: List[str] = []
-        for r in rows:
-            rec: Dict[str, Any] = {
-                "id": r["id"],
-                "messages": r["messages"],
-                "tools": r["tools"],
-                "expected_content": r["primary_content"],
-                "expected_tool_calls": r["primary_tool_calls"],
+    def _export_records(
+        self, only_diverged: bool, candidate_label: Optional[str], failure_type: Optional[str],
+    ) -> Iterator[Dict[str, Any]]:
+        # Do not change replay semantics: replay can target a brand new candidate.
+        # Exports with filters require a single matching result, not one per filter.
+        with self._lock:
+            matched = None
+            if candidate_label or failure_type or only_diverged:
+                matched = set()
+                results = self._conn.execute(
+                    """
+                    SELECT capture_id, diff_status, failure_type, human_verdict, status,
+                           error, content, tool_calls_json
+                    FROM shadow_results WHERE (? IS NULL OR candidate_label = ?)
+                    """,
+                    (candidate_label, candidate_label),
+                )
+                for result in results:
+                    if only_diverged and (result["human_verdict"] == "acceptable" or (
+                        result["diff_status"] == "match" and result["human_verdict"] != "regression"
+                    )):
+                        continue
+                    if failure_type and _effective_diff(result)[1] != failure_type:
+                        continue
+                    matched.add(result["capture_id"])
+            rows = [
+                row for row in self._conn.execute(
+                    """SELECT id, messages_json, tools_json, primary_content, primary_tool_calls_json,
+                              extra_params_json FROM captures ORDER BY created_at DESC"""
+                )
+                if matched is None or row["id"] in matched
+            ]
+        for row in rows:
+            record = {
+                "id": row["id"],
+                "messages": json.loads(row["messages_json"]),
+                "tools": json.loads(row["tools_json"]) if row["tools_json"] else None,
+                "expected_content": row["primary_content"],
+                "expected_tool_calls": json.loads(row["primary_tool_calls_json"] or "[]"),
             }
-            if r.get("extra_params"):
-                rec["extra_params"] = r["extra_params"]
-            lines.append(json.dumps(rec))
-        return "\n".join(lines) + ("\n" if lines else "")
+            extra = json.loads(row["extra_params_json"] or "{}")
+            if extra:
+                record["extra_params"] = extra
+            yield record
+
+    def export_jsonl(
+        self, only_diverged: bool = False, *, candidate_label: Optional[str] = None,
+        failure_type: Optional[str] = None,
+    ) -> str:
+        """Export captured requests + primary ground-truth outputs as a JSONL regression dataset."""
+        records = self._export_records(only_diverged, candidate_label, failure_type)
+        return "".join(json.dumps(record) + "\n" for record in records)
+
+    def export_csv(
+        self, only_diverged: bool = False, *, candidate_label: Optional[str] = None,
+        failure_type: Optional[str] = None,
+    ) -> str:
+        output = io.StringIO(newline="")
+        fields = ["id", "messages", "tools", "expected_content", "expected_tool_calls", "extra_params"]
+        writer = csv.DictWriter(output, fieldnames=fields)
+        writer.writeheader()
+        for record in self._export_records(only_diverged, candidate_label, failure_type):
+            for key, value in record.items():
+                if isinstance(value, (dict, list)):
+                    record[key] = json.dumps(value, ensure_ascii=False)
+                elif isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
+                    # Keep untrusted model output from being evaluated by a spreadsheet.
+                    record[key] = "'" + value
+            writer.writerow(record)
+        return output.getvalue()

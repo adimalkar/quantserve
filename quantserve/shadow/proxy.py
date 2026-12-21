@@ -2590,18 +2590,48 @@ def create_shadow_app(
         info = load_demo_dataset(state.store)
         return web.json_response({"ok": True, **info})
 
+    async def api_delete_capture(request: web.Request) -> web.Response:
+        cid = request.match_info["capture_id"]
+        # An in-flight result still needs its parent row for the foreign key.
+        if state.queue_position(cid) is not None:
+            return web.json_response({"error": "Wait for this shadow request to finish before deleting"}, status=409)
+        if not state.store.delete_capture(cid):
+            return web.json_response({"error": f"Capture '{cid}' not found"}, status=404)
+        return web.json_response({"ok": True, "deleted": 1})
+
     async def api_clear(request: web.Request) -> web.Response:
-        body = await request.json() if request.can_read_body else {}
-        deleted = state.store.clear_captures(session_tag=body.get("session_tag"))
+        try:
+            body = await request.json() if request.can_read_body else {}
+        except ValueError:
+            return web.json_response({"error": "Expected JSON"}, status=400)
+        if not isinstance(body, dict) or not all(
+            isinstance(body.get(key, False), bool) for key in ("clear_cache", "clear_savings")
+        ):
+            return web.json_response({"error": "Expected an object with boolean clear flags"}, status=400)
+        tag = body.get("session_tag")
+        if tag is not None and (not isinstance(tag, str) or not tag.strip()):
+            return web.json_response({"error": "Invalid session_tag"}, status=400)
+        try:
+            deleted = state.store.clear_captures(
+                session_tag=tag, clear_cache=body.get("clear_cache", False),
+                clear_savings=body.get("clear_savings", False),
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
         return web.json_response({"ok": True, "deleted": deleted})
 
-    async def api_export_jsonl(request: web.Request) -> web.Response:
-        only_div = request.query.get("only_diverged", "").lower() in {"1", "true", "yes"}
-        data = state.store.export_jsonl(only_diverged=only_div)
+    async def api_export_dataset(request: web.Request) -> web.Response:
+        fmt = request.match_info["format"]
+        export = state.store.export_csv if fmt == "csv" else state.store.export_jsonl
+        data = export(
+            only_diverged=request.query.get("only_diverged", "").lower() in {"1", "true", "yes"},
+            candidate_label=request.query.get("candidate") or None,
+            failure_type=request.query.get("failure_type") or None,
+        )
         return web.Response(
             text=data,
-            content_type="application/x-ndjson",
-            headers={"Content-Disposition": 'attachment; filename="quantserve-golden.jsonl"'},
+            content_type="text/csv" if fmt == "csv" else "application/x-ndjson",
+            headers={"Content-Disposition": f'attachment; filename="quantserve-golden.{fmt}"'},
         )
 
     async def api_export_markdown(request: web.Request) -> web.Response:
@@ -2658,6 +2688,7 @@ def create_shadow_app(
     app.router.add_get("/api/summary", api_summary)
     app.router.add_get("/api/captures", api_captures)
     app.router.add_get("/api/captures/{capture_id}", api_capture_detail)
+    app.router.add_delete("/api/captures/{capture_id}", api_delete_capture)
     app.router.add_post("/api/captures/{capture_id}/verdict", api_verdict)
     app.router.add_get("/api/sessions", api_sessions)
     app.router.add_post("/api/sessions/{session_id}/outcome", api_session_outcome)
@@ -2673,7 +2704,7 @@ def create_shadow_app(
     app.router.add_post("/api/bridge/apply", api_bridge_apply)
     app.router.add_post("/api/demo", api_demo)
     app.router.add_post("/api/clear", api_clear)
-    app.router.add_get("/api/export/jsonl", api_export_jsonl)
+    app.router.add_get("/api/export/{format:jsonl|csv}", api_export_dataset)
     app.router.add_get("/api/export/markdown", api_export_markdown)
 
     return app

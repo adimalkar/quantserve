@@ -1,6 +1,8 @@
 """Tests for deterministic diff engine, pricing/PII redaction, SQLite store, and demo dataset."""
 from __future__ import annotations
 
+import csv
+import io
 import json
 from pathlib import Path
 
@@ -367,5 +369,68 @@ def test_human_regression_on_match_has_its_own_cluster(tmp_path):
         rows = store.list_captures(label, failure_type="human_regression")["items"]
         assert [row["id"] for row in rows] == ["demo_005"]
         assert rows[0]["raw_diff_status"] == "match"
+    finally:
+        store.close()
+
+
+def test_delete_capture_and_optional_cleanup(tmp_path):
+    store = CaptureStore(tmp_path / "cleanup.db")
+    try:
+        load_demo_dataset(store)
+        store.put_cached_response("key", {"answer": 42})
+        store.record_savings_event("primary_cache_hit", tokens_saved=17)
+        store.record_spend_usd(0.42)
+        store.enqueue_shadow("demo_001")
+        assert store.delete_capture("demo_001")
+        assert not store.delete_capture("demo_001")
+        assert store.get_capture_detail("demo_001") is None
+        assert store.get_capture_detail("demo_002") is not None
+        assert "demo_001" not in store.list_queued_capture_ids()
+        assert store.clear_captures() == 15
+        assert store.get_cached_response("key") == {"answer": 42}
+        store.clear_captures(clear_cache=True)
+        assert store.get_cached_response("key") is None
+        assert store.get_savings_summary()["total_tokens_saved"] == 17
+        store.clear_captures(clear_savings=True)
+        assert store.get_savings_summary()["total_tokens_saved"] == 0
+        assert store.get_today_spend_usd() == pytest.approx(0.42)
+    finally:
+        store.close()
+
+
+def test_filtered_exports_match_one_effective_result(tmp_path):
+    store = CaptureStore(tmp_path / "export.db")
+    label = "Qwen2.5-32B AWQ (4-bit)"
+    try:
+        load_demo_dataset(store)
+        assert store.export_jsonl(candidate_label="unknown") == ""
+        assert store.set_human_verdict("demo_005", label, "regression")
+        filters = dict(only_diverged=True, candidate_label=label, failure_type="human_regression")
+        record = json.loads(store.export_jsonl(**filters))
+        assert record["id"] == "demo_005"
+        rows = list(csv.DictReader(io.StringIO(store.export_csv(**filters))))
+        assert [r["id"] for r in rows] == ["demo_005"]
+        assert json.loads(rows[0]["messages"]) == record["messages"]
+        assert not store.export_jsonl(candidate_label="Qwen2.5-32B FP8", failure_type="human_regression")
+        assert store.set_human_verdict("demo_001", label, "acceptable")
+        assert not store.export_jsonl(candidate_label=label, failure_type="missing_json_key")
+    finally:
+        store.close()
+
+
+
+def test_csv_quoting_and_ungraded_captures(tmp_path):
+    store = CaptureStore(tmp_path / "csv.db")
+    try:
+        messages = [{"role": "user", "content": "café"}]
+        answers = ['a, "quote"\nnext line', '=1+2']
+        ids = [store.insert_capture("P", "local", "model", messages, text) for text in answers]
+        records = {r["id"]: r for r in csv.DictReader(io.StringIO(store.export_csv()))}
+        assert records[ids[0]]["expected_content"] == answers[0]
+        assert records[ids[1]]["expected_content"] == "'=1+2"
+        assert json.loads(records[ids[0]]["messages"]) == messages
+        assert not store.export_jsonl(candidate_label="P")
+        assert not list(csv.DictReader(io.StringIO(store.export_csv(only_diverged=True))))
+        assert {json.loads(line)["expected_content"] for line in store.export_jsonl().splitlines()} == set(answers)
     finally:
         store.close()

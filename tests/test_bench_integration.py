@@ -364,6 +364,8 @@ async def test_live_bench_records_http_500_failures():
     assert report.serving.total_requests == 4
     assert report.serving.failed_requests == 2
     assert report.serving.error_rate_pct == 50.0
+    # --probes none means quality was not measured, not that it scored 0%.
+    assert report.quality is None
 
 
 @pytest.mark.asyncio

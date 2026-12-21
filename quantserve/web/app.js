@@ -37,6 +37,12 @@
       .replace(/"/g, "&quot;");
   }
 
+  function shadowSkipLabel(reason) {
+    if (reason === "shadow_opt_out") return "Opted out";
+    if (reason === "shadow_sampled_out") return "Sample skipped";
+    return "";
+  }
+
   function fmtUsd(v) {
     if (v === null || v === undefined) return "—";
     if (Math.abs(v) >= 1) return `$${Number(v).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
@@ -303,14 +309,15 @@
       const sel = it.id === state.selectedId ? " selected" : "";
       const verdictIcon = it.human_verdict === "acceptable" ? " 👍" : (it.human_verdict === "regression" ? " 👎" : "");
       const qPos = it.queue_position;
-      const latTxt = it.candidate_e2e_ms
+      const skipped = shadowSkipLabel(it.failure_type);
+      const latTxt = it.candidate_e2e_ms != null
         ? `${Math.round(it.primary_e2e_ms || 0)}→${Math.round(it.candidate_e2e_ms)}ms`
-        : (qPos === 0 ? "running…" : (qPos > 0 ? `queued (${qPos} ahead)` : "pending"));
+        : (qPos === 0 ? "running…" : (qPos > 0 ? `queued (${qPos} ahead)` : (skipped ? "Not mirrored" : "pending")));
       return `
         <div class="capture-row${sel}" data-id="${esc(it.id)}" role="option" aria-selected="${it.id === state.selectedId}">
           <div class="row-top">
             <span class="row-id"><span class="status-dot ${esc(it.diff_status)}"></span>${esc(it.id)}${verdictIcon}</span>
-            <span class="mono-muted">${esc(it.failure_type)}</span>
+            <span class="${skipped ? "status-badge untested" : "mono-muted"}">${esc(skipped || it.failure_type)}</span>
           </div>
           <div class="row-prompt">${esc(it.prompt_preview || "(empty prompt)")}</div>
           <div class="row-meta">
@@ -385,8 +392,9 @@
     const badge = $("detail-failure-badge");
     const qPos = detail.queue_position;
     const isQueued = !cand && qPos !== null && qPos !== undefined;
-    badge.textContent = cand ? cand.failure_type : (isQueued ? (qPos === 0 ? "running" : `queued (${qPos} ahead)`) : "pending");
-    badge.className = `status-badge ${effStatus}`;
+    const skipped = !cand && !isQueued && shadowSkipLabel(detail.shadow_skip_reason);
+    badge.textContent = skipped || (cand ? cand.failure_type : (isQueued ? (qPos === 0 ? "running" : `queued (${qPos} ahead)`) : "pending"));
+    badge.className = `status-badge ${skipped ? "untested" : effStatus}`;
     $("detail-cache-badge").classList.toggle("hidden", !(cand && cand.from_cache));
 
     // Diff Alerts
@@ -413,7 +421,9 @@
     $("candidate-model-tag").textContent = cand ? `${cand.model}` : (isQueued ? "queued" : "not mirrored");
     const missingKeys = (cand && cand.diff_details && cand.diff_details.json_diff && cand.diff_details.json_diff.missing_keys) || [];
     $("primary-output").innerHTML = formatOutputBlock(detail.primary.content, detail.primary.tool_calls);
-    $("candidate-output").innerHTML = cand
+    $("candidate-output").innerHTML = skipped
+      ? `<div class="mono-muted">${skipped} — this request was not mirrored.</div>`
+      : cand
       ? (cand.error ? `<span style="color:var(--red);">${esc(cand.error)}</span>` : formatOutputBlock(cand.content, cand.tool_calls, missingKeys))
       : (isQueued
           ? `<div class="mono-muted">${qPos === 0 ? "Queued — running on candidate now…" : `Queued — ${qPos} ahead of this one.`} Updates automatically when ready.</div>`
@@ -463,6 +473,8 @@
       disableMsg = qPos === 0
         ? "Running on candidate — grading and replay unlock when finished."
         : `Queued (${qPos} ahead) — grading and replay unlock when finished.`;
+    } else if (skipped) {
+      disableMsg = "Not mirrored — no candidate answer to grade.";
     } else if (!cand) {
       disableMsg = "Pending — no candidate answer yet to grade.";
     } else if (cand.diff_status === "untested") {

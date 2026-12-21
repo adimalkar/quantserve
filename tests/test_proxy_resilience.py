@@ -382,6 +382,20 @@ async def test_per_request_control_headers_tag_shadow_route_and_cache(tmp_path: 
             await asyncio.sleep(0.15)
             assert calls["candidate"] == 1  # shadow=off kept candidate untouched
 
+            r_sampled = await client.post(
+                f"{proxy_url}/v1/chat/completions",
+                headers={"X-QuantServe-Cache": "bypass"},
+                json=payload,
+            )
+            page = await client.get(f"{proxy_url}/api/captures")
+            rows = {item["id"]: item for item in page.json()["items"]}
+            assert detail1["shadow_skip_reason"] is None
+            for response, reason in [(r_bypass, "shadow_opt_out"), (r_sampled, "shadow_sampled_out")]:
+                cid = response.headers["X-QuantServe-Capture-Id"]
+                assert rows[cid]["failure_type"] == reason
+                assert rows[cid]["diff_status"] == "untested"
+                assert store.get_capture_detail(cid)["shadow_skip_reason"] == reason
+
             # 3. X-QuantServe-Route-Override: canary forces candidate even when canary_weight=0.0
             r_can = await client.post(
                 f"{proxy_url}/v1/chat/completions",

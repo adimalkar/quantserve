@@ -217,13 +217,8 @@ def validate_against_json_schema(
                 errors.append(f"{path or '<root>'}: string length {len(val)} < minLength {sch['minLength']}")
             if isinstance(sch.get("maxLength"), int) and len(val) > sch["maxLength"]:
                 errors.append(f"{path or '<root>'}: string length {len(val)} > maxLength {sch['maxLength']}")
-            pat = sch.get("pattern")
-            if isinstance(pat, str) and len(pat) <= 256:
-                try:
-                    if not re.search(pat, val):
-                        errors.append(f"{path or '<root>'}: string did not match pattern {pat!r}")
-                except re.error:
-                    pass
+            # Intentionally skip compiling arbitrary JSON Schema `pattern` regexes from
+            # untrusted request payloads to prevent ReDoS / regex-injection attacks.
 
         elif isinstance(val, (int, float)) and not isinstance(val, bool):
             if isinstance(sch.get("minimum"), (int, float)) and val < sch["minimum"]:

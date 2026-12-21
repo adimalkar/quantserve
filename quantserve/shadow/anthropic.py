@@ -31,6 +31,11 @@ def anthropic_messages_url(base_url: str) -> str:
     return f"{url}/v1/messages"
 
 
+def anthropic_count_tokens_url(base_url: str) -> str:
+    """Normalize an Anthropic base URL into the exact POST /v1/messages/count_tokens endpoint."""
+    return f"{anthropic_messages_url(base_url)}/count_tokens"
+
+
 def _flatten_content_blocks(content: Any) -> Tuple[str, List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Split Anthropic message content into (text, tool_use_blocks, tool_result_blocks)."""
     if isinstance(content, str):

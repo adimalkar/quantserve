@@ -122,10 +122,10 @@
     const queuedCnt = Number(s.queued_count || 0);
     $("kpi-parity").textContent = s.compared > 0 ? `${s.parity_pct.toFixed(1)}%` : "—";
     const badge = $("kpi-verdict-badge");
-    if (queuedCnt > 0) {
+    if (s.verdict === "TESTING" || queuedCnt > 0) {
       badge.textContent = `TESTING (${queuedCnt} QUEUED)`;
       badge.className = "verdict-pill neutral";
-    } else if (s.verdict === "READY_TO_SWITCH" && s.compared > 0 && s.compared < 5) {
+    } else if (s.verdict === "LOW_SAMPLE") {
       badge.textContent = `LOW SAMPLE (${s.compared} TESTED)`;
       badge.className = "verdict-pill warn";
     } else {
@@ -137,6 +137,8 @@
       );
     }
     const errLabel = s.errors === 1 ? "1 error" : `${s.errors} errors`;
+    const incompatCnt = Number(s.incompatible || 0);
+    const incompatPart = incompatCnt > 0 ? ` · ${incompatCnt} incompatible` : "";
     const slowPart = s.slow_matches > 0 ? ` (${s.slow_matches} slow)` : "";
     const reasonLabels = {
       primary_empty: "primary returned empty",
@@ -155,8 +157,22 @@
     const untestedPart = s.untested > 0 ? ` · ${s.untested} untested (${untestedReasonTxt})` : "";
     const queuedPart = queuedCnt > 0 ? ` · ${s.compared} tested · ${queuedCnt} queued` : "";
     $("kpi-sub-parity").textContent = queuedCnt > 0
-      ? `${s.compared} tested (${s.matched} matched${slowPart}, ${s.diverged} diverged) · ${queuedCnt} queued${untestedPart}`
-      : `${s.matched}/${s.compared} matched${slowPart} · ${s.diverged} diverged · ${errLabel}${untestedPart}${queuedPart}`;
+      ? `${s.compared} tested (${s.matched} matched${slowPart}, ${s.diverged} diverged${incompatPart}) · ${queuedCnt} queued${untestedPart}`
+      : `${s.matched}/${s.compared} matched${slowPart} · ${s.diverged} diverged · ${errLabel}${incompatPart}${untestedPart}${queuedPart}`;
+
+    // 1-Click Auto-Bridge button / active badge
+    const bridgeRow = $("kpi-bridge-row");
+    const bridgeBtn = $("btn-auto-bridge");
+    const bridgePill = $("bridge-active-pill");
+    const hasFixableIssues = (Number(s.diverged || 0) + Number(s.incompatible || 0) + Number(s.errors || 0)) > 0;
+    const bridgeActive = Boolean(s.bridge_enabled);
+    if (bridgeRow) {
+      bridgeRow.classList.toggle("hidden", !hasFixableIssues && !bridgeActive);
+      if (bridgePill) bridgePill.classList.toggle("hidden", !bridgeActive);
+      if (bridgeBtn) {
+        bridgeBtn.textContent = bridgeActive ? "Inspect / Edit Bridge" : "✨ Auto-Bridge & Prove";
+      }
+    }
 
     $("volume-label").textContent = fmtVol(state.monthlyVolume);
     const priceActionEl = $("kpi-pricing-action");
@@ -353,7 +369,15 @@
     $("inspector-body").classList.remove("hidden");
 
     const cand = (detail.candidates || []).find((c) => c.label === state.candidate) || (detail.candidates || [])[0] || null;
-    const effStatus = cand ? (cand.human_verdict === "acceptable" ? "match" : (cand.human_verdict === "regression" ? "diverged" : cand.diff_status)) : "pending";
+    const isNonGradable = !cand
+      || cand.diff_status === "untested"
+      || cand.diff_status === "incompatible"
+      || cand.diff_status === "pending"
+      || cand.diff_status === "queued"
+      || (cand.diff_status === "error" && !((cand.content || "").trim()) && !(cand.tool_calls && cand.tool_calls.length));
+    const effStatus = cand
+      ? (isNonGradable ? cand.diff_status : (cand.human_verdict === "acceptable" ? "match" : (cand.human_verdict === "regression" ? "diverged" : cand.diff_status)))
+      : "pending";
 
     $("detail-id").textContent = detail.id;
     const badge = $("detail-failure-badge");
@@ -425,6 +449,51 @@
     $("insp-sim").textContent = cand ? `${Math.round((cand.similarity_score || 0) * 100)}%` : "—";
 
     $("btn-mark-clear").classList.toggle("hidden", !(cand && cand.human_verdict));
+
+    // QA-6 & QA-21: Disable human correctness grading when row is queued, pending, untested, or has no candidate answer
+    const canGrade = !isQueued && !isNonGradable;
+    state.canGradeSelected = canGrade;
+    const okBtn = $("btn-mark-acceptable");
+    const badBtn = $("btn-mark-regression");
+    const hintEl = $("verdict-disabled-hint");
+    let disableMsg = "";
+    if (isQueued) {
+      disableMsg = qPos === 0
+        ? "Running on candidate — grading and replay unlock when finished."
+        : `Queued (${qPos} ahead) — grading and replay unlock when finished.`;
+    } else if (!cand) {
+      disableMsg = "Pending — no candidate answer yet to grade.";
+    } else if (cand.diff_status === "untested") {
+      disableMsg = "Untested (no candidate answer) — correctness grading is disabled.";
+    } else if (cand.diff_status === "incompatible") {
+      disableMsg = "Request incompatible (candidate rejected this request) — correctness grading is disabled.";
+    } else if (isNonGradable) {
+      disableMsg = "No candidate answer returned — correctness grading is disabled.";
+    }
+    if (okBtn) {
+      okBtn.disabled = !canGrade;
+      okBtn.title = canGrade ? "Mark candidate answer acceptable (a)" : disableMsg;
+    }
+    if (badBtn) {
+      badBtn.disabled = !canGrade;
+      badBtn.title = canGrade ? "Mark candidate answer as regression (r)" : disableMsg;
+    }
+    if (hintEl) {
+      hintEl.textContent = disableMsg;
+      hintEl.classList.toggle("hidden", !disableMsg);
+    }
+
+    // QA-6: Do not expose active Replay Diverged / AI Judge actions while viewing an in-flight queued/running row
+    const replayBtn = $("btn-replay-diverged");
+    const judgeBtn = $("btn-run-judge");
+    if (replayBtn) {
+      replayBtn.disabled = isQueued;
+      replayBtn.title = isQueued ? "Wait for this queued shadow request to finish before replaying" : "";
+    }
+    if (judgeBtn) {
+      judgeBtn.disabled = isQueued;
+      judgeBtn.title = isQueued ? "Wait for this queued shadow request to finish before judging" : "";
+    }
   }
 
   async function selectCapture(id) {
@@ -444,7 +513,7 @@
     state.sessions = items || [];
     const el = $("session-list");
     if (!el) return;
-    const isAgentSession = (s) => s.route === "canary" || Number(s.turns || 0) > 1 || Number(s.tool_calls || 0) > 0;
+    const isAgentSession = (s) => s.route === "canary" || Number(s.turns || 0) > 1;
     const multiCount = state.sessions.filter(isAgentSession).length;
     const singleCount = state.sessions.length - multiCount;
     if ($("single-sessions-count")) $("single-sessions-count").textContent = String(singleCount);
@@ -461,7 +530,7 @@
     }
     el.innerHTML = visible.map((s) => {
       const isCanary = s.route === "canary";
-      const isSingle = !isCanary && Number(s.turns || 0) <= 1 && Number(s.tool_calls || 0) === 0;
+      const isSingle = !isCanary && Number(s.turns || 0) <= 1;
       const routeCls = isCanary ? "ok" : "neutral";
       const routeLabel = isCanary ? "canary" : (isSingle ? "single request" : "primary");
       const outIcon = s.outcome === "pass" ? "👍 task pass" : (s.outcome === "fail" ? "👎 task fail" : (isCanary ? "unreviewed" : "shadow only"));
@@ -566,6 +635,10 @@
 
   async function setVerdict(verdict) {
     if (!state.selectedId) return;
+    if (verdict !== "clear" && !state.canGradeSelected) {
+      showToast("Cannot grade a queued, untested, or no-output row");
+      return;
+    }
     try {
       await api(`/api/captures/${encodeURIComponent(state.selectedId)}/verdict`, {
         method: "POST",
@@ -1136,6 +1209,110 @@
       showToast(e.message);
     }
   });
+
+  // 1-Click Auto-Bridge & Prove Modal
+  let _lastBridgeProof = null;
+  function _verdictCls(v) {
+    return v === "READY_TO_SWITCH" ? "ok" : (v === "REVIEW_DIVERGENCES" || v === "LOW_SAMPLE" ? "warn" : (v === "DO_NOT_SWITCH" ? "bad" : "neutral"));
+  }
+  async function openAutoBridgeModal() {
+    const modal = $("modal-bridge");
+    if (!modal) return;
+    _lastBridgeProof = null;
+    modal.classList.remove("hidden");
+    $("bridge-loading").classList.remove("hidden");
+    $("bridge-results").classList.add("hidden");
+    $("bridge-status").textContent = "";
+    $("btn-bridge-apply").disabled = true;
+    const isEnabled = Boolean(state.summary && state.summary.bridge_enabled);
+    $("btn-bridge-disable").classList.toggle("hidden", !isEnabled);
+    try {
+      const res = await api("/api/bridge/prove", {
+        method: "POST",
+        body: JSON.stringify({ candidate: state.candidate || null }),
+      });
+      _lastBridgeProof = res;
+      $("bridge-loading").classList.add("hidden");
+      $("bridge-results").classList.remove("hidden");
+      $("bridge-mode-note").textContent = res.mode_label || "Auto-Bridge proof completed.";
+
+      const b = res.before || {};
+      const a = res.after || {};
+      $("bridge-before-parity").textContent = b.compared > 0 ? `${Number(b.parity_pct || 0).toFixed(1)}%` : "—";
+      $("bridge-before-verdict").textContent = (b.verdict || "NO_DATA").replace(/_/g, " ");
+      $("bridge-before-verdict").className = `verdict-pill ${_verdictCls(b.verdict)}`;
+      $("bridge-before-sub").textContent = `${b.matched || 0}/${b.compared || 0} matched · ${b.diverged || 0} diverged${b.incompatible ? ` · ${b.incompatible} incompatible` : ""}`;
+
+      $("bridge-after-parity").textContent = a.compared > 0 ? `${Number(a.parity_pct || 0).toFixed(1)}%` : "—";
+      $("bridge-after-verdict").textContent = (a.verdict || "NO_DATA").replace(/_/g, " ");
+      $("bridge-after-verdict").className = `verdict-pill ${_verdictCls(a.verdict)}`;
+      $("bridge-after-sub").textContent = `${a.matched || 0}/${a.compared || 0} matched · ${a.diverged || 0} diverged${a.incompatible ? ` · ${a.incompatible} incompatible` : ""}`;
+
+      const fEntries = Object.entries(res.fixed_by_type || {});
+      if ((res.fixed_count || 0) > 0) {
+        const detail = fEntries.map(([k, v]) => `${v} ${k}`).join(", ");
+        $("bridge-fixed-summary").textContent = `✓ Proven fix on ${res.fixed_count} of ${res.tested_count} failing capture(s): ${detail}`;
+        $("bridge-fixed-summary").className = "bridge-fixed-summary";
+      } else if (res.profile && (res.profile.rationale || []).length > 0) {
+        $("bridge-fixed-summary").textContent = "Compatibility shims synthesized (enable & run live traffic or Replay Diverged to verify request-side shims).";
+        $("bridge-fixed-summary").className = "bridge-fixed-summary mono-muted";
+      } else {
+        $("bridge-fixed-summary").textContent = "No bridgeable formatting or parameter failures detected for this candidate.";
+        $("bridge-fixed-summary").className = "bridge-fixed-summary mono-muted";
+      }
+
+      const rats = (res.profile && res.profile.rationale) || [];
+      $("bridge-rationale-list").innerHTML = rats.length
+        ? rats.map((r) => `<li>${esc(r)}</li>`).join("")
+        : `<li class="mono-muted">No compatibility shims needed.</li>`;
+      $("bridge-profile-json").textContent = JSON.stringify(res.profile || {}, null, 2);
+      $("btn-bridge-apply").disabled = rats.length === 0;
+    } catch (e) {
+      $("bridge-loading").classList.add("hidden");
+      $("bridge-status").textContent = `Error: ${e.message}`;
+    }
+  }
+  if ($("btn-auto-bridge")) $("btn-auto-bridge").addEventListener("click", openAutoBridgeModal);
+  if ($("btn-bridge-apply")) {
+    $("btn-bridge-apply").addEventListener("click", async () => {
+      if (!_lastBridgeProof || !_lastBridgeProof.profile) return;
+      try {
+        await api("/api/bridge/apply", {
+          method: "POST",
+          body: JSON.stringify({
+            candidate: state.candidate || _lastBridgeProof.candidate || null,
+            enabled: true,
+            profile: _lastBridgeProof.profile,
+            save_yaml: true,
+          }),
+        });
+        $("modal-bridge").classList.add("hidden");
+        showToast("Auto-Bridge enabled live on Candidate (Primary untouched)");
+        await refreshAll();
+      } catch (e) {
+        $("bridge-status").textContent = `Error: ${e.message}`;
+      }
+    });
+  }
+  if ($("btn-bridge-disable")) {
+    $("btn-bridge-disable").addEventListener("click", async () => {
+      try {
+        await api("/api/bridge/apply", {
+          method: "POST",
+          body: JSON.stringify({
+            candidate: state.candidate || null,
+            enabled: false,
+            save_yaml: true,
+          }),
+        });
+        $("modal-bridge").classList.add("hidden");
+        showToast("Auto-Bridge disabled");
+        await refreshAll();
+      } catch (e) {
+        $("bridge-status").textContent = `Error: ${e.message}`;
+      }
+    });
+  }
 
   $("btn-copy-curl").addEventListener("click", () => {
     if (!state.selectedDetail) return;

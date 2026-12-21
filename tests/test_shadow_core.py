@@ -194,11 +194,13 @@ def test_slow_local_candidate_keeps_100_correctness_parity_and_judge_runs(tmp_pa
         assert summary["compared"] == 2
         assert summary["matched"] == 2
         assert summary["parity_pct"] == 100.0
-        assert summary["verdict"] == "READY_TO_SWITCH"
+        # Unified readiness holds READY_TO_SWITCH below 5 tested samples (QA-5)
+        assert summary["verdict"] == "LOW_SAMPLE"
         assert summary["slow_matches"] == 2
         assert summary["slowdown_x"] == 20.0
         assert "20.0x slower" in (summary["latency_summary"] or "")
         assert "Correct 2/2 (100.0%)" in summary["verdict_summary"]
+        assert store.get_summary("Local Qwen4", min_ready_samples=2)["verdict"] == "READY_TO_SWITCH"
 
         compact = format_compact_summary(summary)
         assert compact["parity_pct"] == 100.0

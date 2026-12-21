@@ -212,6 +212,7 @@ def compare_outputs(
     strict_json_values: bool = False,
     candidate_finish_reason: Optional[str] = None,
     candidate_completion_tokens: int = 0,
+    candidate_http_status: Optional[int] = None,
 ) -> DiffOutcome:
     """Deterministically diff Primary vs Candidate outputs at $0 cost."""
     if candidate_untested_reason:
@@ -223,6 +224,20 @@ def compare_outputs(
         )
 
     if candidate_error:
+        if (
+            candidate_http_status is not None
+            and 400 <= int(candidate_http_status) < 500
+            and int(candidate_http_status) != 429
+        ):
+            return DiffOutcome(
+                status="incompatible",
+                failure_type="request_incompatible",
+                similarity_score=0.0,
+                details=[
+                    f"Request incompatible with candidate (HTTP {int(candidate_http_status)}, no answer returned): "
+                    f"{candidate_error}"
+                ],
+            )
         return DiffOutcome(
             status="error",
             failure_type="candidate_error",

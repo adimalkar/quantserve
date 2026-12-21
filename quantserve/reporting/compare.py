@@ -47,20 +47,32 @@ def _to_entry(report: BenchReport) -> CompareEntry:
     )
 
 
+def _is_failed_run(entry: CompareEntry) -> bool:
+    return entry.output_tokens_per_s <= 0 or entry.error_rate_pct >= 100.0
+
+
 def _mark_pareto_optimal(entries: List[CompareEntry]) -> None:
     """Identify Pareto-optimal entries maximizing (output_tokens_per_s, overall_quality_pct)
-    and minimizing (ttft_p95_ms)."""
-    for i, a in enumerate(entries):
+    and minimizing (ttft_p95_ms).
+
+    A run with no measured TTFT counts as infinitely slow and a run without quality
+    results as 0% quality, so missing data never helps a run. Failed runs are never
+    Pareto-optimal and take no part in the comparison.
+    """
+    live = [e for e in entries if not _is_failed_run(e)]
+    for e in entries:
+        e.is_pareto_optimal = False
+    for a in live:
         dominated = False
-        for j, b in enumerate(entries):
-            if i == j:
+        for b in live:
+            if a is b:
                 continue
             b_thru = b.output_tokens_per_s
             a_thru = a.output_tokens_per_s
-            b_qual = b.overall_quality_pct if b.overall_quality_pct is not None else 100.0
-            a_qual = a.overall_quality_pct if a.overall_quality_pct is not None else 100.0
-            b_ttft = b.ttft_p95_ms if b.ttft_p95_ms is not None else 0.0
-            a_ttft = a.ttft_p95_ms if a.ttft_p95_ms is not None else 0.0
+            b_qual = b.overall_quality_pct if b.overall_quality_pct is not None else 0.0
+            a_qual = a.overall_quality_pct if a.overall_quality_pct is not None else 0.0
+            b_ttft = b.ttft_p95_ms if b.ttft_p95_ms is not None else float("inf")
+            a_ttft = a.ttft_p95_ms if a.ttft_p95_ms is not None else float("inf")
 
             no_worse = (b_thru >= a_thru) and (b_qual >= a_qual) and (b_ttft <= a_ttft)
             strictly_better = (b_thru > a_thru) or (b_qual > a_qual) or (b_ttft < a_ttft)

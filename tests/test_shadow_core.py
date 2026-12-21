@@ -434,3 +434,17 @@ def test_csv_quoting_and_ungraded_captures(tmp_path):
         assert {json.loads(line)["expected_content"] for line in store.export_jsonl().splitlines()} == set(answers)
     finally:
         store.close()
+
+
+def test_summary_for_unknown_candidate_has_no_data(tmp_path):
+    store = CaptureStore(tmp_path / "test.db")
+    try:
+        load_demo_dataset(store)
+        summary = store.get_summary("Qwen2.5-32B FP8 (typo)")
+        assert summary["active_candidate"] == "Qwen2.5-32B FP8 (typo)"
+        assert summary["compared"] == 0
+        assert summary["verdict"] == "NO_DATA"
+        # Without a label the summary still falls back to the first candidate.
+        assert store.get_summary()["compared"] == 16
+    finally:
+        store.close()

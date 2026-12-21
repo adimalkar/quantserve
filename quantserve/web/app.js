@@ -100,7 +100,9 @@
       state.candidate = "";
     } else {
       if (!state.candidate || !labels.includes(state.candidate)) {
-        state.candidate = s.active_candidate || labels[0];
+        state.candidate = (s.active_candidate && labels.includes(s.active_candidate))
+          ? s.active_candidate
+          : labels[0];
       }
       const suffix = observed.length === 0 ? " (configured — waiting for traffic)" : "";
       sel.innerHTML = labels.map((lbl) => `<option value="${esc(lbl)}"${lbl === state.candidate ? " selected" : ""}>${esc(lbl)}${esc(suffix)}</option>`).join("");
@@ -609,8 +611,15 @@
       const params = new URLSearchParams();
       if (state.candidate) params.set("candidate", state.candidate);
       params.set("monthly_volume", String(state.monthlyVolume));
+      const queriedCandidate = state.candidate;
       const summary = await api(`/api/summary?${params.toString()}`);
       renderSummary(summary);
+      if (state.candidate && state.candidate !== queriedCandidate && summary.active_candidate !== state.candidate) {
+        const retryParams = new URLSearchParams();
+        retryParams.set("candidate", state.candidate);
+        retryParams.set("monthly_volume", String(state.monthlyVolume));
+        renderSummary(await api(`/api/summary?${retryParams.toString()}`));
+      }
       await Promise.allSettled([refreshCaptures(), refreshSessions()]);
       if (state.selectedId) {
         try {
@@ -925,6 +934,7 @@
     }
     try {
       const res = await api("/api/demo", { method: "POST" });
+      state.candidate = "";
       state.selectedId = null;
       state.failureType = "";
       state.statusFilter = "all";
@@ -1397,6 +1407,7 @@
     });
     try {
       await api("/api/clear", { method: "POST", body });
+      state.candidate = "";
       captureRevision++;
       resetInspector();
       showToast("Cleared all captured traffic");

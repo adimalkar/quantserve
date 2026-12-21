@@ -114,6 +114,10 @@ _SESSION_HEADERS = (
 )
 
 
+# Older supported aiohttp releases use string keys for request state.
+CONTROL_WARNING_KEY = web.RequestKey("control_warning", str) if hasattr(web, "RequestKey") else "control_warning"
+
+
 def _parse_request_controls(request: web.Request) -> Dict[str, Any]:
     """Parse optional per-request proxy control headers (Portkey/Helicone-style ergonomics)."""
     raw_tag = (request.headers.get("X-QuantServe-Tag") or "").strip()
@@ -132,6 +136,17 @@ def _parse_request_controls(request: web.Request) -> Dict[str, Any]:
 
     raw_cache = (request.headers.get("X-QuantServe-Cache") or "").strip().lower()
     cache_bypass = raw_cache in {"bypass", "off", "false", "0", "no-cache"}
+
+    invalid = []
+    if raw_shadow and shadow_mode is None:
+        invalid.append("X-QuantServe-Shadow")
+    if raw_route and route_override is None:
+        invalid.append("X-QuantServe-Route-Override")
+    if raw_cache and not cache_bypass:
+        invalid.append("X-QuantServe-Cache")
+    if invalid:
+        # Do not echo arbitrary request values into the response.
+        request[CONTROL_WARNING_KEY] = "Invalid " + ", ".join(invalid)
 
     return {
         "tag": tag or None,
@@ -470,10 +485,12 @@ def create_shadow_app(
 
     async def _attach_response_headers(request: web.Request, response: web.StreamResponse) -> None:
         if request.path.startswith("/v1/"):
+            if request.get(CONTROL_WARNING_KEY):
+                response.headers["X-QuantServe-Warning"] = request[CONTROL_WARNING_KEY]
             response.headers.setdefault("Access-Control-Allow-Origin", "*")
             response.headers.setdefault(
                 "Access-Control-Expose-Headers",
-                "X-QuantServe-Capture-Id, X-QuantServe-Route, X-QuantServe-Session, X-QuantServe-Bridge",
+                "X-QuantServe-Capture-Id, X-QuantServe-Route, X-QuantServe-Session, X-QuantServe-Bridge, X-QuantServe-Warning",
             )
         elif request.path.startswith("/api/"):
             response.headers.setdefault("Cache-Control", "no-store, no-cache, must-revalidate")

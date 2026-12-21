@@ -401,6 +401,19 @@ quantserve status --min-parity 95.0
 ### How do I shadow-test migrating from GPT-4o or Claude Sonnet without adding latency to users?
 Run `quantserve` locally and point `OPENAI_BASE_URL=http://127.0.0.1:8080/v1` (or `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`) at the proxy. Primary responses stream straight back to your application immediately while candidate models run asynchronously in the background and save side-by-side diffs to SQLite.
 
+### How do I control one request?
+
+Add any of these headers to an OpenAI or Anthropic chat request. For example, use `curl -H 'X-QuantServe-Tag: checkout' -H 'X-QuantServe-Shadow: off'` with your normal URL and payload.
+
+| Header | Example values | Effect |
+| --- | --- | --- |
+| `X-QuantServe-Tag` | `checkout` | Label a capture for Studio search. Tags are sanitized and limited to 64 characters. |
+| `X-QuantServe-Shadow` | `off`, `force` | Skip mirroring or bypass sampling. |
+| `X-QuantServe-Route-Override` | `primary`, `canary` | Request the primary or canary route. |
+| `X-QuantServe-Cache` | `bypass` | Skip the cache lookup. |
+
+An unrecognized mode is ignored and named in `X-QuantServe-Warning`. For the candidate circuit breaker, `circuit_breaker_failures` defaults to 3 (0 disables it) and `circuit_breaker_cooldown_s` defaults to 60 seconds before a retry probe.
+
 ### What is 1-Click Auto-Bridge and how does it fix local or cheaper LLM JSON / tool-call failures?
 Auto-Bridge analyzes your captured shadow divergences and automatically generates a candidate-only `BridgeProfile` (stripping unsupported params, increasing `max_tokens` when reasoning models truncate mid-JSON, transpiling leaked `<tool_call>` XML markup into native `tool_calls`, stripping ```` ```json ```` fences, and coercing stringified scalar types). It proves the exact Before → After parity improvement via `$0` Primary replay before you enable it live — without touching your Primary prompt or KV cache.
 

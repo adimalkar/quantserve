@@ -292,6 +292,12 @@
     });
   }
 
+  const defaultTags = new Set(["live", "anthropic", "canary-compare", "playground", "upload"]);
+
+  function customTag(tag) {
+    return tag && !defaultTags.has(tag) ? tag : "";
+  }
+
   function renderCaptureList(items) {
     state.captures = items;
     const list = $("capture-list");
@@ -302,6 +308,7 @@
     list.innerHTML = items.map((it) => {
       const sel = it.id === state.selectedId ? " selected" : "";
       const verdictIcon = it.human_verdict === "acceptable" ? " 👍" : (it.human_verdict === "regression" ? " 👎" : "");
+      const tag = customTag(it.session_tag);
       const qPos = it.queue_position;
       const latTxt = it.candidate_e2e_ms
         ? `${Math.round(it.primary_e2e_ms || 0)}→${Math.round(it.candidate_e2e_ms)}ms`
@@ -312,6 +319,7 @@
             <span class="row-id"><span class="status-dot ${esc(it.diff_status)}"></span>${esc(it.id)}${verdictIcon}</span>
             <span class="mono-muted">${esc(it.failure_type)}</span>
           </div>
+          ${tag ? `<span class="capture-tag" title="${esc(tag)}">${esc(tag)}</span>` : ""}
           <div class="row-prompt">${esc(it.prompt_preview || "(empty prompt)")}</div>
           <div class="row-meta">
             <span>${it.has_tools ? "🔧 tools" : "💬 text"}</span>
@@ -382,6 +390,10 @@
       : "pending";
 
     $("detail-id").textContent = detail.id;
+    const tag = customTag(detail.session_tag);
+    $("detail-tag").textContent = tag;
+    $("detail-tag").title = tag;
+    $("detail-tag").classList.toggle("hidden", !tag);
     const badge = $("detail-failure-badge");
     const qPos = detail.queue_position;
     const isQueued = !cand && qPos !== null && qPos !== undefined;

@@ -165,7 +165,7 @@
             <button id="tab-sessions" class="pill" data-stream-mode="sessions">Sessions <span id="sessions-count-badge" class="mono-muted"></span></button>
           </div>
           <div id="requests-controls">
-            <input id="search-input" type="search" class="search-input" placeholder="Filter prompts, IDs, or failure types (/)" aria-label="Filter captured requests" />
+            <input id="search-input" type="search" class="search-input" placeholder="Filter prompts, IDs, tags or failure types (/)" aria-label="Filter captured requests" />
             <div class="filter-pills">
               <button class="pill active" data-status="all">All</button>
               <button class="pill" data-status="diverged">Diverged</button>
@@ -194,6 +194,7 @@
           <div class="diff-header">
             <div>
               <span id="detail-id" class="mono-id">req_000</span>
+              <span id="detail-tag" class="capture-tag hidden"></span>
               <span id="detail-failure-badge" class="status-badge">match</span>
               <span id="detail-cache-badge" class="cache-badge hidden">CACHED ($0)</span>
             </div>

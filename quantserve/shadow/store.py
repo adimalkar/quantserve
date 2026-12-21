@@ -449,6 +449,28 @@ class CaptureStore:
                     primary_prompt_tokens, primary_completion_tokens, primary_cost_usd,
                     primary_status, streamed, extra_params_json, session_id, route
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    created_at = excluded.created_at,
+                    session_tag = excluded.session_tag,
+                    primary_label = excluded.primary_label,
+                    primary_url = excluded.primary_url,
+                    primary_model = excluded.primary_model,
+                    request_hash = excluded.request_hash,
+                    messages_json = excluded.messages_json,
+                    tools_json = excluded.tools_json,
+                    temperature = excluded.temperature,
+                    primary_content = excluded.primary_content,
+                    primary_tool_calls_json = excluded.primary_tool_calls_json,
+                    primary_ttft_ms = excluded.primary_ttft_ms,
+                    primary_e2e_ms = excluded.primary_e2e_ms,
+                    primary_prompt_tokens = excluded.primary_prompt_tokens,
+                    primary_completion_tokens = excluded.primary_completion_tokens,
+                    primary_cost_usd = excluded.primary_cost_usd,
+                    primary_status = excluded.primary_status,
+                    streamed = excluded.streamed,
+                    extra_params_json = excluded.extra_params_json,
+                    session_id = excluded.session_id,
+                    route = excluded.route
                 """,
                 (
                     cid,

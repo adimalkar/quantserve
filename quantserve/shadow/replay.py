@@ -29,7 +29,9 @@ from quantserve.shadow.config import (
     redact_payload,
 )
 from quantserve.shadow.bridge import _infer_value_schema, apply_bridge_to_request, apply_bridge_to_response
+from quantserve.shadow.circuit_breaker import CandidateCircuitBreaker, is_outage_status
 from quantserve.shadow.diff_engine import _try_parse_json, compare_outputs
+from quantserve.shadow.log_importer import parse_uploaded_logs_universal
 from quantserve.shadow.store import CaptureStore, extract_forwarded_request_params, make_cache_key
 
 
@@ -433,6 +435,8 @@ async def mirror_capture_to_candidates(
     use_cache: Optional[bool] = None,
     limiter: Optional[CandidateConcurrencyLimiter] = None,
     timeout_s: Optional[float] = None,
+    circuit_breaker: Optional[Any] = None,
+    update_circuit_breaker: bool = False,
 ) -> List[Dict[str, Any]]:
     """Run candidate(s) against a captured primary request and persist deterministic diffs."""
     targets = candidates if candidates is not None else config.candidates
@@ -479,6 +483,24 @@ async def mirror_capture_to_candidates(
                 res = {**cached, "from_cache": True}
 
         if res is None:
+            cb_key = f"{cand.label}|{normalize_v1_url(cand.base_url)}"
+            if circuit_breaker is not None and circuit_breaker.is_open(cb_key):
+                res = {
+                    "ok": False,
+                    "status": 503,
+                    "content": "",
+                    "tool_calls": [],
+                    "ttft_ms": None,
+                    "e2e_ms": 0.0,
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "cost_usd": 0.0,
+                    "error": "Skipped — candidate circuit breaker open (cooldown)",
+                    "untested_reason": "candidate_cooldown",
+                    "from_cache": False,
+                }
+
+        if res is None:
             async def _invoke() -> Dict[str, Any]:
                 return await call_candidate_once(
                     target=cand,
@@ -523,6 +545,21 @@ async def mirror_capture_to_candidates(
                 res = await _invoke()
 
         assert res is not None
+        if circuit_breaker is not None and update_circuit_breaker and res.get("untested_reason") != "candidate_cooldown":
+            cb_key = f"{cand.label}|{normalize_v1_url(cand.base_url)}"
+            if res.get("ok"):
+                circuit_breaker.record_success(cb_key)
+            elif (
+                res.get("untested_reason")
+                in {"candidate_unavailable", "candidate_unreachable", "candidate_timeout", "candidate_busy"}
+                or is_outage_status(res.get("status") if isinstance(res.get("status"), int) else None)
+            ):
+                circuit_breaker.record_failure(
+                    cb_key,
+                    failure_threshold=config.circuit_breaker_failures,
+                    cooldown_s=config.circuit_breaker_cooldown_s,
+                    reason=str(res.get("error") or f"HTTP {res.get('status')}"),
+                )
         content_to_store = redact_payload(res["content"]) if config.redact_pii else res["content"]
         tc_to_store = redact_payload(res["tool_calls"]) if config.redact_pii else res["tool_calls"]
 
@@ -585,15 +622,36 @@ async def replay_captures(
     concurrency: Optional[int] = None,
     use_cache: Optional[bool] = None,
     on_progress: Optional[Callable[[int, int, str, Dict[str, Any]], None]] = None,
+    on_start: Optional[Callable[[List[str]], None]] = None,
+    circuit_breaker: Optional[Any] = None,
+    capture_ids: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """Replay captured production requests against a candidate model (primary is NEVER re-billed)."""
     rows = store.iter_captures_for_replay(
         only_diverged=only_diverged,
         candidate_label=source_candidate_label,
-        limit=limit,
+        limit=None if capture_ids else limit,
     )
+    if capture_ids:
+        want = set(capture_ids)
+        rows = [r for r in rows if r["id"] in want]
+        if limit is not None and limit > 0:
+            rows = rows[:limit]
     if not rows:
         return {"replayed": 0, "cache_hits": 0, "candidate": candidate.label, "summary": store.get_summary(candidate.label, config.monthly_request_volume)}
+
+    if on_start is not None:
+        try:
+            on_start([str(r["id"]) for r in rows])
+        except Exception:
+            pass
+
+    # Always guard replay batches with a circuit breaker so a dead local server is not hammered 14-40x
+    eff_breaker = (
+        circuit_breaker
+        if circuit_breaker is not None
+        else (CandidateCircuitBreaker() if config.circuit_breaker_failures > 0 else None)
+    )
 
     # When replaying diverged cases (typically after a prompt/server/param fix), bypass stale cache
     # by default unless the caller explicitly asked to reuse cache.
@@ -619,6 +677,8 @@ async def replay_captures(
                 candidates=[candidate],
                 extra_params=row.get("extra_params"),
                 use_cache=effective_use_cache,
+                circuit_breaker=eff_breaker,
+                update_circuit_breaker=True,
             )
             outcome = res[0]
             completed += 1
@@ -631,150 +691,19 @@ async def replay_captures(
 
     outcomes = list(await asyncio.gather(*(_replay_row(r) for r in rows)))
     cache_hits = sum(1 for o in outcomes if o.get("from_cache"))
+    cooldown_skipped = sum(1 for o in outcomes if o.get("failure_type") == "candidate_cooldown")
     return {
         "replayed": len(outcomes),
         "cache_hits": cache_hits,
+        "cooldown_skipped": cooldown_skipped,
         "candidate": candidate.label,
         "summary": store.get_summary(candidate.label, config.monthly_request_volume),
     }
 
 
 def parse_uploaded_logs_with_errors(raw_text: str, filename: str = "upload.jsonl") -> Tuple[List[Dict[str, Any]], List[str]]:
-    """Parse uploaded JSONL/JSON/CSV logs, skipping malformed lines and returning (rows, warnings)."""
-    text = raw_text.strip()
-    if not text:
-        return [], []
-
-    rows: List[Dict[str, Any]] = []
-    warnings: List[str] = []
-    if filename.lower().endswith(".csv"):
-        try:
-            reader = csv.DictReader(io.StringIO(text))
-            for idx, row in enumerate(reader, start=2):
-                prompt = row.get("prompt") or row.get("input") or row.get("user") or ""
-                expected = row.get("expected_content") or row.get("response") or row.get("output") or row.get("primary_output") or ""
-                if not prompt:
-                    warnings.append(f"Row {idx}: missing prompt/input/user column")
-                    continue
-                if not str(expected).strip():
-                    warnings.append(f"Row {idx}: missing baseline response (response/expected_content/output column); skipped")
-                    continue
-                msgs = []
-                if row.get("system"):
-                    msgs.append({"role": "system", "content": row["system"]})
-                msgs.append({"role": "user", "content": prompt})
-                rows.append(
-                    {
-                        "messages": msgs,
-                        "expected_content": expected,
-                        "primary_model": row.get("model") or "uploaded-baseline",
-                    }
-                )
-        except Exception as exc:
-            warnings.append(f"CSV parse error: {exc}")
-        return rows, warnings
-
-    # Support single JSON array files (e.g. .json) as well as line-delimited JSONL
-    if text.startswith("["):
-        try:
-            arr = json.loads(text)
-            if isinstance(arr, list):
-                raw_items = [(i + 1, item) for i, item in enumerate(arr)]
-            else:
-                raw_items = []
-        except json.JSONDecodeError as exc:
-            return [], [f"Invalid JSON array: {exc}"]
-    else:
-        raw_items = []
-        for lineno, raw_line in enumerate(text.splitlines(), start=1):
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError as exc:
-                warnings.append(f"Line {lineno}: invalid JSON ({exc.msg})")
-                continue
-            if not isinstance(obj, dict):
-                warnings.append(f"Line {lineno}: expected JSON object")
-                continue
-            raw_items.append((lineno, obj))
-
-    for lineno, obj in raw_items:
-        if not isinstance(obj, dict):
-            warnings.append(f"Record {lineno}: expected JSON object")
-            continue
-        if "messages" in obj and isinstance(obj["messages"], list):
-            msgs = obj["messages"]
-        elif "prompt" in obj:
-            msgs = [{"role": "user", "content": str(obj["prompt"])}]
-        elif "input" in obj:
-            msgs = [{"role": "user", "content": str(obj["input"])}]
-        else:
-            warnings.append(f"Line {lineno}: missing 'messages', 'prompt', or 'input'")
-            continue
-
-        expected = (
-            obj.get("expected_content")
-            or obj.get("primary_content")
-            or obj.get("response")
-            or obj.get("output")
-            or ""
-        )
-        expected_tool_calls = obj.get("expected_tool_calls") or obj.get("tool_calls") or []
-        if not isinstance(expected_tool_calls, list):
-            expected_tool_calls = []
-
-        # QA-19: Support transcript-only JSONL records where the baseline is the trailing assistant turn
-        if not str(expected).strip() and not expected_tool_calls:
-            if len(msgs) >= 2 and isinstance(msgs[-1], dict) and str(msgs[-1].get("role") or "").lower() == "assistant":
-                last_asst = msgs[-1]
-                asst_content = str(last_asst.get("content") or "")
-                asst_tools = last_asst.get("tool_calls") or []
-                if not isinstance(asst_tools, list):
-                    asst_tools = []
-                if asst_content.strip() or asst_tools:
-                    expected = asst_content
-                    expected_tool_calls = asst_tools
-                    msgs = msgs[:-1]
-
-        if not str(expected).strip() and not expected_tool_calls:
-            warnings.append(
-                f"Line {lineno}: missing baseline response (provide 'response'/'expected_content' or end 'messages' with an 'assistant' turn); skipped"
-            )
-            continue
-
-        # Preserve forwarded generation params from uploaded JSONL (either nested extra_params or top-level)
-        upload_extras = extract_forwarded_request_params(obj.get("extra_params") if isinstance(obj.get("extra_params"), dict) else None)
-        for pkey in (
-            "response_format",
-            "tool_choice",
-            "stop",
-            "top_p",
-            "seed",
-            "parallel_tool_calls",
-            "frequency_penalty",
-            "presence_penalty",
-            "reasoning_effort",
-            "logit_bias",
-            "max_tokens",
-            "max_completion_tokens",
-        ):
-            if pkey in obj and obj[pkey] is not None and pkey not in upload_extras:
-                upload_extras[pkey] = obj[pkey]
-        rows.append(
-            {
-                "id": obj.get("id"),
-                "messages": msgs,
-                "tools": obj.get("tools"),
-                "temperature": obj.get("temperature"),
-                "extra_params": upload_extras or None,
-                "expected_content": str(expected),
-                "expected_tool_calls": expected_tool_calls,
-                "primary_model": str(obj.get("model") or obj.get("primary_model") or "uploaded-baseline"),
-            }
-        )
-    return rows, warnings
+    """Parse uploaded real-world LLM logs (JSONL, pretty JSON, CSV, Batch, Anthropic, Claude Code, Codex, Hermes)."""
+    return parse_uploaded_logs_universal(raw_text, filename=filename)
 
 
 def parse_uploaded_logs(raw_text: str, filename: str = "upload.jsonl") -> List[Dict[str, Any]]:

@@ -2429,8 +2429,31 @@ def create_shadow_app(
             detail = "; ".join(warnings[:3]) if warnings else "No valid rows found in uploaded file (expected JSONL with 'messages'/'prompt' or CSV with 'prompt' column)."
             return web.json_response({"error": detail, "warnings": warnings[:10]}, status=400)
 
+        def _begin_replay_queue(cids: List[str]) -> None:
+            for qid in cids:
+                if qid not in state._queued_captures:
+                    state._queued_captures.append(qid)
+                state.store.enqueue_shadow(qid)
+            state.notify_ui("queue")
+
+        def _finish_replay_item(_done: int, _total: int, qid: str, _outcome: Dict[str, Any]) -> None:
+            try:
+                state._queued_captures.remove(qid)
+            except ValueError:
+                pass
+            state.store.dequeue_shadow(qid)
+            state.notify_ui("queue")
+
         inserted_ids: List[str] = []
         for row in rows:
+            p_tok = int(row.get("primary_prompt_tokens") or 0)
+            c_tok = int(row.get("primary_completion_tokens") or 0)
+            if row.get("primary_cost_usd") is not None:
+                p_cost = float(row["primary_cost_usd"])
+            elif p_tok > 0 or c_tok > 0:
+                p_cost = estimate_cost_usd(row["primary_model"], "https://api.openai.com/v1", p_tok, c_tok)
+            else:
+                p_cost = 0.0
             cid = state.store.insert_capture(
                 capture_id=row.get("id"),
                 session_tag="upload",
@@ -2447,19 +2470,39 @@ def create_shadow_app(
                     if state.config.redact_pii
                     else row.get("expected_tool_calls")
                 ),
-                primary_e2e_ms=500.0,
-                primary_cost_usd=0.002,
+                primary_e2e_ms=row.get("primary_e2e_ms"),
+                primary_prompt_tokens=p_tok,
+                primary_completion_tokens=c_tok,
+                primary_cost_usd=p_cost,
             )
             inserted_ids.append(cid)
 
         replay_res = None
         if run_replay and state.config.candidates:
-            replay_res = await replay_captures(
-                store=state.store,
-                config=state.config,
-                candidate=state.config.candidates[0],
-                limit=len(inserted_ids),
-            )
+            tracked_ids: List[str] = []
+            try:
+                def _track_start(cids: List[str]) -> None:
+                    tracked_ids.extend(cids)
+                    _begin_replay_queue(cids)
+
+                replay_res = await replay_captures(
+                    store=state.store,
+                    config=state.config,
+                    candidate=state.config.candidates[0],
+                    capture_ids=inserted_ids,
+                    on_start=_track_start,
+                    on_progress=_finish_replay_item,
+                    circuit_breaker=state.circuit_breaker,
+                )
+            finally:
+                for qid in tracked_ids:
+                    if qid in state._queued_captures:
+                        try:
+                            state._queued_captures.remove(qid)
+                        except ValueError:
+                            pass
+                    state.store.dequeue_shadow(qid)
+                state.notify_ui("queue")
         return web.json_response(
             {
                 "ok": True,
@@ -2489,15 +2532,47 @@ def create_shadow_app(
         use_cache_arg = body.get("use_cache")
         if body.get("no_cache"):
             use_cache_arg = False
-        res = await replay_captures(
-            store=state.store,
-            config=state.config,
-            candidate=cand,
-            only_diverged=only_diverged,
-            source_candidate_label=body.get("source_candidate"),
-            limit=int(limit) if limit else None,
-            use_cache=use_cache_arg,
-        )
+
+        tracked_ids: List[str] = []
+
+        def _track_start(cids: List[str]) -> None:
+            tracked_ids.extend(cids)
+            for qid in cids:
+                if qid not in state._queued_captures:
+                    state._queued_captures.append(qid)
+                state.store.enqueue_shadow(qid)
+            state.notify_ui("queue")
+
+        def _track_done(_done: int, _total: int, qid: str, _outcome: Dict[str, Any]) -> None:
+            try:
+                state._queued_captures.remove(qid)
+            except ValueError:
+                pass
+            state.store.dequeue_shadow(qid)
+            state.notify_ui("queue")
+
+        try:
+            res = await replay_captures(
+                store=state.store,
+                config=state.config,
+                candidate=cand,
+                only_diverged=only_diverged,
+                source_candidate_label=body.get("source_candidate"),
+                limit=int(limit) if limit else None,
+                use_cache=use_cache_arg,
+                on_start=_track_start,
+                on_progress=_track_done,
+                circuit_breaker=state.circuit_breaker,
+            )
+        finally:
+            for qid in tracked_ids:
+                if qid in state._queued_captures:
+                    try:
+                        state._queued_captures.remove(qid)
+                    except ValueError:
+                        pass
+                state.store.dequeue_shadow(qid)
+            state.notify_ui("queue")
         return web.json_response({"ok": True, **res})
 
     async def api_judge(request: web.Request) -> web.Response:

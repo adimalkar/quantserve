@@ -467,7 +467,17 @@ def cmd_replay(args: Any) -> int:
             if not fpath.is_file():
                 raise FileNotFoundError(f"Log file not found: {args.file}")
             rows = parse_uploaded_logs(fpath.read_text(encoding="utf-8"), filename=fpath.name)
+            from quantserve.shadow.config import estimate_cost_usd
+
             for row in rows:
+                p_tok = int(row.get("primary_prompt_tokens") or 0)
+                c_tok = int(row.get("primary_completion_tokens") or 0)
+                if row.get("primary_cost_usd") is not None:
+                    p_cost = float(row["primary_cost_usd"])
+                elif p_tok > 0 or c_tok > 0:
+                    p_cost = estimate_cost_usd(row["primary_model"], "https://api.openai.com/v1", p_tok, c_tok)
+                else:
+                    p_cost = 0.0
                 store.insert_capture(
                     capture_id=row.get("id"),
                     session_tag="replay-import",
@@ -484,6 +494,10 @@ def cmd_replay(args: Any) -> int:
                         if cfg.redact_pii
                         else row.get("expected_tool_calls")
                     ),
+                    primary_e2e_ms=row.get("primary_e2e_ms"),
+                    primary_prompt_tokens=p_tok,
+                    primary_completion_tokens=c_tok,
+                    primary_cost_usd=p_cost,
                 )
 
         if getattr(args, "candidate_url", None) and getattr(args, "candidate_model", None):

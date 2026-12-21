@@ -40,6 +40,13 @@ class CandidateCircuitBreaker:
             self._entries[key] = ent
         return ent
 
+    def is_open(self, key: str) -> bool:
+        """Return True when `key` is currently inside an active open cooldown window (non-mutating)."""
+        ent = self._entries.get(key)
+        if ent is None or ent.open_until <= 0.0:
+            return False
+        return self._clock() < ent.open_until
+
     def try_acquire(
         self,
         key: str,

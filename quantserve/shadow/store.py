@@ -453,6 +453,29 @@ class CaptureStore:
                     primary_prompt_tokens, primary_completion_tokens, primary_cost_usd,
                     primary_status, streamed, extra_params_json, session_id, route, shadow_skip_reason
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    created_at = excluded.created_at,
+                    session_tag = excluded.session_tag,
+                    primary_label = excluded.primary_label,
+                    primary_url = excluded.primary_url,
+                    primary_model = excluded.primary_model,
+                    request_hash = excluded.request_hash,
+                    messages_json = excluded.messages_json,
+                    tools_json = excluded.tools_json,
+                    temperature = excluded.temperature,
+                    primary_content = excluded.primary_content,
+                    primary_tool_calls_json = excluded.primary_tool_calls_json,
+                    primary_ttft_ms = excluded.primary_ttft_ms,
+                    primary_e2e_ms = excluded.primary_e2e_ms,
+                    primary_prompt_tokens = excluded.primary_prompt_tokens,
+                    primary_completion_tokens = excluded.primary_completion_tokens,
+                    primary_cost_usd = excluded.primary_cost_usd,
+                    primary_status = excluded.primary_status,
+                    streamed = excluded.streamed,
+                    extra_params_json = excluded.extra_params_json,
+                    session_id = excluded.session_id,
+                    route = excluded.route,
+                    shadow_skip_reason = excluded.shadow_skip_reason
                 """,
                 (
                     cid,
@@ -848,18 +871,25 @@ class CaptureStore:
                     s.failure_type, s.similarity_score, s.diff_details_json, s.human_verdict
                 FROM shadow_results s
                 JOIN captures c ON c.id = s.capture_id
-                WHERE s.failure_type IN ('match', 'text_divergence', 'latency_spike')
+                WHERE (
+                    s.failure_type = 'text_divergence'
+                    OR (s.failure_type IN ('match', 'latency_spike') AND s.similarity_score <= ?)
+                )
                   AND s.human_verdict IS NULL
-                  AND s.similarity_score <= ?
                   AND (? IS NULL OR s.candidate_label = ?)
-                ORDER BY s.similarity_score ASC, c.created_at DESC
+                ORDER BY
+                    CASE WHEN s.failure_type = 'text_divergence' THEN 0 ELSE 1 END,
+                    s.similarity_score ASC,
+                    c.created_at DESC
                 """,
                 (max_similarity, candidate_label, candidate_label),
             ).fetchall()
 
         out: List[Dict[str, Any]] = []
         for r in rows:
-            if r["primary_tool_calls_json"] or r["tool_calls_json"]:
+            p_tc_parsed = json.loads(r["primary_tool_calls_json"]) if r["primary_tool_calls_json"] else []
+            c_tc_parsed = json.loads(r["tool_calls_json"]) if r["tool_calls_json"] else []
+            if p_tc_parsed or c_tc_parsed:
                 continue
             p_text = (r["primary_content"] or "").strip()
             c_text = (r["candidate_content"] or "").strip()
@@ -1451,13 +1481,53 @@ class CaptureStore:
             for r in rows
         ]
 
-    def export_jsonl(self, only_diverged: bool = False) -> str:
-        """Export captured requests + primary ground-truth outputs as a JSONL regression dataset."""
+    def export_jsonl(self, only_diverged: bool = False, include_results: bool = True) -> str:
+        """Export captured requests + primary baselines (+ candidate results/verdicts) as JSONL."""
         rows = self.iter_captures_for_replay(only_diverged=only_diverged)
+        results_by_cid: Dict[str, List[Dict[str, Any]]] = {}
+        primary_meta_by_cid: Dict[str, Dict[str, Any]] = {}
+        if include_results and rows:
+            cids = [str(r["id"]) for r in rows]
+            placeholders = ",".join("?" for _ in cids)
+            with self._lock:
+                cap_rows = self._conn.execute(
+                    f"SELECT id, primary_model, primary_e2e_ms, primary_prompt_tokens, primary_completion_tokens, primary_cost_usd FROM captures WHERE id IN ({placeholders})",
+                    cids,
+                ).fetchall()
+                for cr in cap_rows:
+                    primary_meta_by_cid[str(cr["id"])] = {
+                        "model": cr["primary_model"],
+                        "e2e_ms": cr["primary_e2e_ms"],
+                        "prompt_tokens": cr["primary_prompt_tokens"],
+                        "completion_tokens": cr["primary_completion_tokens"],
+                        "cost_usd": cr["primary_cost_usd"],
+                    }
+                sh_rows = self._conn.execute(
+                    f"SELECT capture_id, candidate_label, candidate_model, content, tool_calls_json, e2e_ms, prompt_tokens, completion_tokens, diff_status, failure_type, similarity_score, human_verdict FROM shadow_results WHERE capture_id IN ({placeholders}) ORDER BY created_at ASC",
+                    cids,
+                ).fetchall()
+                for sr in sh_rows:
+                    results_by_cid.setdefault(str(sr["capture_id"]), []).append(
+                        {
+                            "candidate_label": sr["candidate_label"],
+                            "candidate_model": sr["candidate_model"],
+                            "content": sr["content"],
+                            "tool_calls": json.loads(sr["tool_calls_json"]) if sr["tool_calls_json"] else [],
+                            "e2e_ms": sr["e2e_ms"],
+                            "prompt_tokens": sr["prompt_tokens"],
+                            "completion_tokens": sr["completion_tokens"],
+                            "diff_status": sr["diff_status"],
+                            "failure_type": sr["failure_type"],
+                            "similarity_score": sr["similarity_score"],
+                            "human_verdict": sr["human_verdict"],
+                        }
+                    )
+
         lines: List[str] = []
         for r in rows:
+            cid = str(r["id"])
             rec: Dict[str, Any] = {
-                "id": r["id"],
+                "id": cid,
                 "messages": r["messages"],
                 "tools": r["tools"],
                 "expected_content": r["primary_content"],
@@ -1465,5 +1535,10 @@ class CaptureStore:
             }
             if r.get("extra_params"):
                 rec["extra_params"] = r["extra_params"]
+            if include_results:
+                if cid in primary_meta_by_cid:
+                    rec["primary_meta"] = primary_meta_by_cid[cid]
+                if cid in results_by_cid:
+                    rec["results"] = results_by_cid[cid]
             lines.append(json.dumps(rec))
         return "\n".join(lines) + ("\n" if lines else "")

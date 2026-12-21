@@ -408,6 +408,10 @@ def test_filtered_exports_match_one_effective_result(tmp_path):
         filters = dict(only_diverged=True, candidate_label=label, failure_type="human_regression")
         record = json.loads(store.export_jsonl(**filters))
         assert record["id"] == "demo_005"
+        assert "primary_meta" in record
+        assert [(r["candidate_label"], r["human_verdict"]) for r in record["results"]] == [(label, "regression")]
+        baseline = json.loads(store.export_jsonl(include_results=False, **filters))
+        assert baseline == {k: v for k, v in record.items() if k not in ("results", "primary_meta")}
         rows = list(csv.DictReader(io.StringIO(store.export_csv(**filters))))
         assert [r["id"] for r in rows] == ["demo_005"]
         assert json.loads(rows[0]["messages"]) == record["messages"]
@@ -416,7 +420,6 @@ def test_filtered_exports_match_one_effective_result(tmp_path):
         assert not store.export_jsonl(candidate_label=label, failure_type="missing_json_key")
     finally:
         store.close()
-
 
 
 def test_csv_quoting_and_ungraded_captures(tmp_path):

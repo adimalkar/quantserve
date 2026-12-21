@@ -451,6 +451,28 @@ class CaptureStore:
                     primary_prompt_tokens, primary_completion_tokens, primary_cost_usd,
                     primary_status, streamed, extra_params_json, session_id, route
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    created_at = excluded.created_at,
+                    session_tag = excluded.session_tag,
+                    primary_label = excluded.primary_label,
+                    primary_url = excluded.primary_url,
+                    primary_model = excluded.primary_model,
+                    request_hash = excluded.request_hash,
+                    messages_json = excluded.messages_json,
+                    tools_json = excluded.tools_json,
+                    temperature = excluded.temperature,
+                    primary_content = excluded.primary_content,
+                    primary_tool_calls_json = excluded.primary_tool_calls_json,
+                    primary_ttft_ms = excluded.primary_ttft_ms,
+                    primary_e2e_ms = excluded.primary_e2e_ms,
+                    primary_prompt_tokens = excluded.primary_prompt_tokens,
+                    primary_completion_tokens = excluded.primary_completion_tokens,
+                    primary_cost_usd = excluded.primary_cost_usd,
+                    primary_status = excluded.primary_status,
+                    streamed = excluded.streamed,
+                    extra_params_json = excluded.extra_params_json,
+                    session_id = excluded.session_id,
+                    route = excluded.route
                 """,
                 (
                     cid,
@@ -861,18 +883,25 @@ class CaptureStore:
                     s.failure_type, s.similarity_score, s.diff_details_json, s.human_verdict
                 FROM shadow_results s
                 JOIN captures c ON c.id = s.capture_id
-                WHERE s.failure_type IN ('match', 'text_divergence', 'latency_spike')
+                WHERE (
+                    s.failure_type = 'text_divergence'
+                    OR (s.failure_type IN ('match', 'latency_spike') AND s.similarity_score <= ?)
+                )
                   AND s.human_verdict IS NULL
-                  AND s.similarity_score <= ?
                   AND (? IS NULL OR s.candidate_label = ?)
-                ORDER BY s.similarity_score ASC, c.created_at DESC
+                ORDER BY
+                    CASE WHEN s.failure_type = 'text_divergence' THEN 0 ELSE 1 END,
+                    s.similarity_score ASC,
+                    c.created_at DESC
                 """,
                 (max_similarity, candidate_label, candidate_label),
             ).fetchall()
 
         out: List[Dict[str, Any]] = []
         for r in rows:
-            if r["primary_tool_calls_json"] or r["tool_calls_json"]:
+            p_tc_parsed = json.loads(r["primary_tool_calls_json"]) if r["primary_tool_calls_json"] else []
+            c_tc_parsed = json.loads(r["tool_calls_json"]) if r["tool_calls_json"] else []
+            if p_tc_parsed or c_tc_parsed:
                 continue
             p_text = (r["primary_content"] or "").strip()
             c_text = (r["candidate_content"] or "").strip()
@@ -1462,18 +1491,22 @@ class CaptureStore:
 
     def _export_records(
         self, only_diverged: bool, candidate_label: Optional[str], failure_type: Optional[str],
+        include_results: bool = False,
     ) -> Iterator[Dict[str, Any]]:
         # Do not change replay semantics: replay can target a brand new candidate.
         # Exports with filters require a single matching result, not one per filter.
         with self._lock:
-            matched = None
-            if candidate_label or failure_type or only_diverged:
-                matched = set()
+            filtered = bool(candidate_label or failure_type or only_diverged)
+            matched = set()
+            results_by_cid: Dict[str, List[Dict[str, Any]]] = {}
+            if include_results or filtered:
                 results = self._conn.execute(
                     """
                     SELECT capture_id, diff_status, failure_type, human_verdict, status,
-                           error, content, tool_calls_json
+                           error, content, tool_calls_json, candidate_label, candidate_model,
+                           e2e_ms, prompt_tokens, completion_tokens, similarity_score
                     FROM shadow_results WHERE (? IS NULL OR candidate_label = ?)
+                    ORDER BY created_at ASC
                     """,
                     (candidate_label, candidate_label),
                 )
@@ -1485,12 +1518,31 @@ class CaptureStore:
                     if failure_type and _effective_diff(result)[1] != failure_type:
                         continue
                     matched.add(result["capture_id"])
+                    if not include_results:
+                        continue
+                    results_by_cid.setdefault(result["capture_id"], []).append(
+                        {
+                            "candidate_label": result["candidate_label"],
+                            "candidate_model": result["candidate_model"],
+                            "content": result["content"],
+                            "tool_calls": json.loads(result["tool_calls_json"]) if result["tool_calls_json"] else [],
+                            "e2e_ms": result["e2e_ms"],
+                            "prompt_tokens": result["prompt_tokens"],
+                            "completion_tokens": result["completion_tokens"],
+                            "diff_status": result["diff_status"],
+                            "failure_type": result["failure_type"],
+                            "similarity_score": result["similarity_score"],
+                            "human_verdict": result["human_verdict"],
+                        }
+                    )
+
             rows = [
                 row for row in self._conn.execute(
                     """SELECT id, messages_json, tools_json, primary_content, primary_tool_calls_json,
-                              extra_params_json FROM captures ORDER BY created_at DESC"""
+                              extra_params_json, primary_model, primary_e2e_ms, primary_prompt_tokens,
+                              primary_completion_tokens, primary_cost_usd FROM captures ORDER BY created_at DESC"""
                 )
-                if matched is None or row["id"] in matched
+                if not filtered or row["id"] in matched
             ]
         for row in rows:
             record = {
@@ -1503,14 +1555,24 @@ class CaptureStore:
             extra = json.loads(row["extra_params_json"] or "{}")
             if extra:
                 record["extra_params"] = extra
+            if include_results:
+                record["primary_meta"] = {
+                    "model": row["primary_model"],
+                    "e2e_ms": row["primary_e2e_ms"],
+                    "prompt_tokens": row["primary_prompt_tokens"],
+                    "completion_tokens": row["primary_completion_tokens"],
+                    "cost_usd": row["primary_cost_usd"],
+                }
+                if row["id"] in results_by_cid:
+                    record["results"] = results_by_cid[row["id"]]
             yield record
 
     def export_jsonl(
-        self, only_diverged: bool = False, *, candidate_label: Optional[str] = None,
+        self, only_diverged: bool = False, include_results: bool = True, *, candidate_label: Optional[str] = None,
         failure_type: Optional[str] = None,
     ) -> str:
-        """Export captured requests + primary ground-truth outputs as a JSONL regression dataset."""
-        records = self._export_records(only_diverged, candidate_label, failure_type)
+        """Export requests, primary baselines and optionally matching results and verdicts."""
+        records = self._export_records(only_diverged, candidate_label, failure_type, include_results)
         return "".join(json.dumps(record) + "\n" for record in records)
 
     def export_csv(

@@ -16,7 +16,7 @@ quantserve = [
 
 [project]
 name = "quantserve"
-version = "2.2.1"
+version = "2.2.2"
 description = "Open-source OpenAI & Anthropic LLM shadow proxy, token/quota saver for coding harnesses, gradual canary router, visual diff studio & thin 3-tool MCP server"
 readme = "README.md"
 license = "MIT"

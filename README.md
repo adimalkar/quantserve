@@ -348,7 +348,7 @@ Prevent model upgrades, quantization changes, or serving-flag tweaks from silent
 
 ```yaml
 - name: QuantServe Regression Gate
-  uses: adimalkar/quantserve@v2.2.1
+  uses: adimalkar/quantserve@v2.2.2
   with:
     baseline: benchmarks/baseline.json
     candidate: benchmarks/candidate.json
@@ -394,7 +394,7 @@ Use **Delete Capture** in the Inspector (`DELETE /api/captures/{capture_id}`) to
 
 `GET /api/export/jsonl` and `GET /api/export/csv` accept `candidate` (label), `failure_type` (Studio cluster including manual verdicts), and `only_diverged=true`. For example, `/api/export/csv?candidate=Local%20Q4&failure_type=missing_json_key` returns one row per capture where that candidate has that failure. Unfiltered exports include captures without results. The Studio candidate/cluster downloads use those two filters, not search text or status tabs.
 
-Both formats contain the original request and primary answer, so review before sharing. CSV encodes nested values as JSON and prefixes formula-like text with an apostrophe; use JSONL for exact regression data.
+Both formats contain the original request and primary answer. JSONL also includes primary metadata and matching candidate results and verdicts. Review before sharing. CSV encodes nested values as JSON and prefixes formula-like text with an apostrophe; use JSONL for exact regression data.
 
 ## Security & Privacy by Default
 

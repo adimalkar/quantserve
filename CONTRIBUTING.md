@@ -47,6 +47,7 @@ If you change a command or flag, update the places that document it: the CLI ref
 ## Pull Request & Evidence Standards
 
 - Direct pushes to `main` are blocked by repository rules. Open a pull request from a feature branch.
+- **Maximum 3 open PRs per contributor:** External and new contributors may have **at most 3 open pull requests at a time** (enforced automatically by CI). Wait for existing PRs to be reviewed/merged—or close superseded ones—before opening additional PRs.
 - All PRs must pass `Tests / Python 3.10`, `Tests / Python 3.12`, and `Build package`.
 - Keep core runtime dependencies lightweight (no PyTorch/NumPy/SciPy in base dependencies).
 - Clearly distinguish **analytical estimates** (`quantserve plan`) from **live measured runs** (`quantserve bench`). Never submit synthetic or fabricated benchmark numbers as live evidence.

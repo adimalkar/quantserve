@@ -1004,7 +1004,7 @@ class CaptureStore:
                 continue
             if query:
                 q_low = query.lower()
-                hay = f"{cid} {user_preview} {item['failure_type']} {item['candidate_model'] or ''}".lower()
+                hay = f"{cid} {item['session_tag']} {user_preview} {item['failure_type']} {item['candidate_model'] or ''}".lower()
                 if q_low not in hay:
                     continue
 

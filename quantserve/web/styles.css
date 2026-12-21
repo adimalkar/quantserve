@@ -518,6 +518,18 @@ html, body {
   .bridge-compare-grid { grid-template-columns: 1fr; }
   .bridge-arrow { text-align: center; transform: rotate(90deg); }
 }
+.capture-tag {
+  display: inline-block;
+  max-width: min(100%, 18ch);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border: 1px solid currentColor;
+  border-radius: 1em;
+  padding: 1px 7px;
+  color: var(--muted);
+  font: 11px var(--mono);
+}
 .cache-badge {
   font-family: var(--mono);
   font-size: 11px;

@@ -365,10 +365,23 @@ async def test_per_request_control_headers_tag_shadow_route_and_cache(tmp_path: 
             detail1 = store.get_capture_detail(cid1)
             assert detail1 is not None
             assert detail1["session_tag"] == "checkout-agent"
+            assert "X-QuantServe-Warning" not in r1.headers
+            matches = await client.get(f"{proxy_url}/api/captures", params={"q": "CHECKOUT-agent"})
+            assert [row["id"] for row in matches.json()["items"]] == [cid1]
             assert calls["candidate"] == 1
 
             # 2. Identical request normally hits primary TTL cache; X-QuantServe-Cache: bypass skips it
-            r_hit = await client.post(f"{proxy_url}/v1/chat/completions", json=payload)
+            r_hit = await client.post(
+                f"{proxy_url}/v1/chat/completions",
+                headers={"X-QuantServe-Route-Override": "canray", "X-QuantServe-Shadow": "oops",
+                         "X-QuantServe-Cache": "typo"},
+                json=payload,
+            )
+            assert r_hit.status_code == 200
+            warning = r_hit.headers["X-QuantServe-Warning"]
+            for name in ("Route-Override", "Shadow", "Cache"):
+                assert f"X-QuantServe-{name}" in warning
+            assert "canray" not in warning
             assert r_hit.headers["X-QuantServe-Route"] == "primary-cache-hit"
             assert calls["primary"] == 1
 

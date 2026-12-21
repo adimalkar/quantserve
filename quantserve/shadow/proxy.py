@@ -382,6 +382,15 @@ class ShadowServerState:
             except asyncio.QueueFull:
                 pass
 
+    def shadow_decision(self, mode: Optional[str]) -> Tuple[bool, Optional[str]]:
+        if mode == "off":
+            return False, "shadow_opt_out"
+        if not self.config.candidates:
+            return False, None
+        if mode == "force" or self.should_mirror_turn():
+            return True, None
+        return False, "shadow_sampled_out"
+
     def should_mirror_turn(self) -> bool:
         cfg = self.config
         if not cfg.candidates or cfg.sample_rate <= 0.0:
@@ -1282,12 +1291,7 @@ def create_shadow_app(
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
-        if controls["shadow_mode"] == "off":
-            should_mirror = False
-        elif controls["shadow_mode"] == "force":
-            should_mirror = bool(cfg.candidates)
-        else:
-            should_mirror = state.should_mirror_turn()
+        should_mirror, skip_reason = state.shadow_decision(controls["shadow_mode"])
         t_start = time.perf_counter()
 
         # --- Streaming pass-through (zero blocking delay to caller) ---
@@ -1370,6 +1374,7 @@ def create_shadow_app(
 
                 cid = state.store.insert_capture(
                     session_tag=capture_tag,
+                    shadow_skip_reason=skip_reason,
                     primary_label=primary.label,
                     primary_url=v1_url,
                     primary_model=req_model,
@@ -1525,6 +1530,7 @@ def create_shadow_app(
 
         cid = state.store.insert_capture(
             session_tag=capture_tag,
+            shadow_skip_reason=skip_reason,
             primary_label=primary.label,
             primary_url=v1_url,
             primary_model=req_model,
@@ -1630,12 +1636,7 @@ def create_shadow_app(
             anth_extra_params["parallel_tool_calls"] = normalized["parallel_tool_calls"]
         if normalized.get("response_format") is not None:
             anth_extra_params["response_format"] = normalized["response_format"]
-        if controls["shadow_mode"] == "off":
-            should_mirror = False
-        elif controls["shadow_mode"] == "force":
-            should_mirror = bool(cfg.candidates)
-        else:
-            should_mirror = state.should_mirror_turn()
+        should_mirror, skip_reason = state.shadow_decision(controls["shadow_mode"])
         route_header = "primary"
         t_start = time.perf_counter()
 
@@ -1890,6 +1891,7 @@ def create_shadow_app(
 
                 cid = state.store.insert_capture(
                     session_tag=capture_tag,
+                    shadow_skip_reason=skip_reason,
                     session_id=session_id,
                     route=route_header,
                     primary_label=f"{req_model} (Anthropic)",
@@ -2020,6 +2022,7 @@ def create_shadow_app(
 
         cid = state.store.insert_capture(
             session_tag=capture_tag,
+            shadow_skip_reason=skip_reason,
             session_id=session_id,
             route=route_header,
             primary_label=f"{req_model} (Anthropic)",
@@ -2228,7 +2231,8 @@ def create_shadow_app(
         for item in res["items"]:
             pos = state.queue_position(item["id"])
             item["queue_position"] = pos
-            if pos is not None and item.get("diff_status") == "pending":
+            if pos is not None and not item["candidate_label"]:
+                item["diff_status"] = "pending"
                 item["failure_type"] = "running" if pos == 0 else f"queued ({pos} ahead)"
         return web.json_response(res)
 

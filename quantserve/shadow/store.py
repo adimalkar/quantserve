@@ -188,6 +188,7 @@ class CaptureStore:
                     primary_status INTEGER NOT NULL DEFAULT 200,
                     streamed INTEGER NOT NULL DEFAULT 0,
                     extra_params_json TEXT,
+                    shadow_skip_reason TEXT,
                     session_id TEXT,
                     route TEXT NOT NULL DEFAULT 'primary'
                 );
@@ -279,6 +280,8 @@ class CaptureStore:
                 self._conn.execute("ALTER TABLE captures ADD COLUMN extra_params_json TEXT")
             if "session_id" not in cap_cols:
                 self._conn.execute("ALTER TABLE captures ADD COLUMN session_id TEXT")
+            if "shadow_skip_reason" not in cap_cols:
+                self._conn.execute("ALTER TABLE captures ADD COLUMN shadow_skip_reason TEXT")
             if "route" not in cap_cols:
                 self._conn.execute("ALTER TABLE captures ADD COLUMN route TEXT NOT NULL DEFAULT 'primary'")
             self._conn.commit()
@@ -435,6 +438,7 @@ class CaptureStore:
         extra_params: Optional[Dict[str, Any]] = None,
         session_id: Optional[str] = None,
         route: str = "primary",
+        shadow_skip_reason: Optional[str] = None,
     ) -> str:
         cid = capture_id or f"req_{uuid.uuid4().hex[:8]}"
         clean_extra = extract_forwarded_request_params(extra_params) if extra_params else {}
@@ -447,8 +451,8 @@ class CaptureStore:
                     request_hash, messages_json, tools_json, temperature,
                     primary_content, primary_tool_calls_json, primary_ttft_ms, primary_e2e_ms,
                     primary_prompt_tokens, primary_completion_tokens, primary_cost_usd,
-                    primary_status, streamed, extra_params_json, session_id, route
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    primary_status, streamed, extra_params_json, session_id, route, shadow_skip_reason
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     created_at = excluded.created_at,
                     session_tag = excluded.session_tag,
@@ -470,7 +474,8 @@ class CaptureStore:
                     streamed = excluded.streamed,
                     extra_params_json = excluded.extra_params_json,
                     session_id = excluded.session_id,
-                    route = excluded.route
+                    route = excluded.route,
+                    shadow_skip_reason = excluded.shadow_skip_reason
                 """,
                 (
                     cid,
@@ -495,6 +500,7 @@ class CaptureStore:
                     json.dumps(clean_extra) if clean_extra else None,
                     session_id,
                     route or "primary",
+                    shadow_skip_reason,
                 ),
             )
             self._conn.commit()
@@ -972,7 +978,7 @@ class CaptureStore:
             rows = self._conn.execute(
                 """
                 SELECT
-                    c.id, c.created_at, c.session_tag, c.primary_model, c.messages_json,
+                    c.id, c.created_at, c.session_tag, c.shadow_skip_reason, c.primary_model, c.messages_json,
                     c.tools_json, c.primary_e2e_ms, c.primary_cost_usd,
                     s.candidate_label, s.candidate_model, s.e2e_ms AS cand_e2e_ms,
                     s.cost_usd AS cand_cost_usd, s.diff_status, s.failure_type,
@@ -1003,6 +1009,9 @@ class CaptureStore:
                 user_preview = str(msgs[-1].get("content", "")).replace("\n", " ").strip()
 
             eff_status, eff_failure = _effective_diff(r)
+            # A manual replay takes precedence over the original skip.
+            if r["candidate_label"] is None and r["shadow_skip_reason"]:
+                eff_status, eff_failure = "untested", r["shadow_skip_reason"]
             item = {
                 "id": cid,
                 "created_at": r["created_at"],
@@ -1061,6 +1070,7 @@ class CaptureStore:
             "id": cap["id"],
             "created_at": cap["created_at"],
             "session_tag": cap["session_tag"],
+            "shadow_skip_reason": cap["shadow_skip_reason"],
             "primary": {
                 "label": cap["primary_label"],
                 "url": cap["primary_url"],

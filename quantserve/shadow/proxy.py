@@ -620,7 +620,7 @@ def create_shadow_app(
                 )
             else:
                 state.circuit_breaker.release_probe(cb_key)
-            if record_canary_session and session_id:
+            if record_canary_session and session_id and not cfg.canary_fallback_to_primary:
                 state.store.record_session_turn(
                     session_id=session_id,
                     route="canary",
@@ -1067,15 +1067,15 @@ def create_shadow_app(
                         )
                     else:
                         state.circuit_breaker.release_probe(cb_key)
-                    state.store.record_session_turn(
-                        session_id=session_id,
-                        route="canary",
-                        model=canary.model,
-                        label=canary.label,
-                        first_prompt=first_user_prompt,
-                        is_error=True,
-                    )
                     if not cfg.canary_fallback_to_primary:
+                        state.store.record_session_turn(
+                            session_id=session_id,
+                            route="canary",
+                            model=canary.model,
+                            label=canary.label,
+                            first_prompt=first_user_prompt,
+                            is_error=True,
+                        )
                         return web.Response(status=c_resp.status_code, body=err_bytes, content_type="application/json", headers={"X-QuantServe-Route": "canary", "X-QuantServe-Session": session_id})
                     route_header = "canary-fallback-primary"
                 except Exception as exc:
@@ -1086,15 +1086,15 @@ def create_shadow_app(
                         cooldown_s=cfg.circuit_breaker_cooldown_s,
                         reason=f"{type(exc).__name__}: {exc}",
                     )
-                    state.store.record_session_turn(
-                        session_id=session_id,
-                        route="canary",
-                        model=canary.model,
-                        label=canary.label,
-                        first_prompt=first_user_prompt,
-                        is_error=True,
-                    )
                     if not cfg.canary_fallback_to_primary:
+                        state.store.record_session_turn(
+                            session_id=session_id,
+                            route="canary",
+                            model=canary.model,
+                            label=canary.label,
+                            first_prompt=first_user_prompt,
+                            is_error=True,
+                        )
                         return web.json_response({"error": {"message": "Canary candidate unavailable"}}, status=502, headers={"X-QuantServe-Route": "canary", "X-QuantServe-Session": session_id})
                     route_header = "canary-fallback-primary"
             else:
@@ -1164,16 +1164,16 @@ def create_shadow_app(
                         )
                     else:
                         state.circuit_breaker.release_probe(cb_key)
-                    state.store.record_session_turn(
-                        session_id=session_id,
-                        route="canary",
-                        model=canary.model,
-                        label=canary.label,
-                        first_prompt=first_user_prompt,
-                        is_error=True,
-                        e2e_ms=c_e2e_ms,
-                    )
                     if not cfg.canary_fallback_to_primary:
+                        state.store.record_session_turn(
+                            session_id=session_id,
+                            route="canary",
+                            model=canary.model,
+                            label=canary.label,
+                            first_prompt=first_user_prompt,
+                            is_error=True,
+                            e2e_ms=c_e2e_ms,
+                        )
                         return web.Response(status=c_resp.status_code, body=c_resp.content, content_type="application/json", headers={"X-QuantServe-Route": "canary", "X-QuantServe-Session": session_id})
                     route_header = "canary-fallback-primary"
                 except Exception as exc:
@@ -1183,15 +1183,15 @@ def create_shadow_app(
                         cooldown_s=cfg.circuit_breaker_cooldown_s,
                         reason=f"{type(exc).__name__}: {exc}",
                     )
-                    state.store.record_session_turn(
-                        session_id=session_id,
-                        route="canary",
-                        model=canary.model,
-                        label=canary.label,
-                        first_prompt=first_user_prompt,
-                        is_error=True,
-                    )
                     if not cfg.canary_fallback_to_primary:
+                        state.store.record_session_turn(
+                            session_id=session_id,
+                            route="canary",
+                            model=canary.model,
+                            label=canary.label,
+                            first_prompt=first_user_prompt,
+                            is_error=True,
+                        )
                         return web.json_response({"error": {"message": "Canary candidate unavailable"}}, status=502, headers={"X-QuantServe-Route": "canary", "X-QuantServe-Session": session_id})
                     route_header = "canary-fallback-primary"
 

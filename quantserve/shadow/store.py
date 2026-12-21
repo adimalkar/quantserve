@@ -201,6 +201,7 @@ class CaptureStore:
                     label TEXT NOT NULL DEFAULT '',
                     first_prompt TEXT NOT NULL DEFAULT '',
                     turns INTEGER NOT NULL DEFAULT 0,
+                    fallback_count INTEGER NOT NULL DEFAULT 0,
                     tool_calls INTEGER NOT NULL DEFAULT 0,
                     errors INTEGER NOT NULL DEFAULT 0,
                     loop_hits INTEGER NOT NULL DEFAULT 0,
@@ -279,6 +280,9 @@ class CaptureStore:
                 self._conn.execute("ALTER TABLE captures ADD COLUMN extra_params_json TEXT")
             if "session_id" not in cap_cols:
                 self._conn.execute("ALTER TABLE captures ADD COLUMN session_id TEXT")
+            session_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(agent_sessions)")}
+            if "fallback_count" not in session_cols:
+                self._conn.execute("ALTER TABLE agent_sessions ADD COLUMN fallback_count INTEGER NOT NULL DEFAULT 0")
             if "route" not in cap_cols:
                 self._conn.execute("ALTER TABLE captures ADD COLUMN route TEXT NOT NULL DEFAULT 'primary'")
             self._conn.commit()
@@ -499,11 +503,15 @@ class CaptureStore:
                 """
                 INSERT INTO agent_sessions (
                     session_id, created_at, updated_at, route, model, label, first_prompt,
-                    turns, tool_calls, errors, loop_hits, total_e2e_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                    turns, fallback_count, tool_calls, errors, loop_hits, total_e2e_ms
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
                 ON CONFLICT(session_id) DO UPDATE SET
                     updated_at = excluded.updated_at,
+                    route = excluded.route,
+                    model = excluded.model,
+                    label = excluded.label,
                     turns = agent_sessions.turns + 1,
+                    fallback_count = agent_sessions.fallback_count + excluded.fallback_count,
                     tool_calls = agent_sessions.tool_calls + excluded.tool_calls,
                     errors = agent_sessions.errors + excluded.errors,
                     loop_hits = agent_sessions.loop_hits + excluded.loop_hits,
@@ -518,6 +526,7 @@ class CaptureStore:
                     model or "",
                     label or model or "",
                     preview,
+                    int(route == "canary-fallback-primary"),
                     max(0, int(tool_calls)),
                     1 if is_error else 0,
                     1 if is_loop_hit else 0,
@@ -645,6 +654,7 @@ class CaptureStore:
                 "label": r["label"],
                 "first_prompt": r["first_prompt"],
                 "turns": int(r["turns"]),
+                "fallback_count": int(r["fallback_count"]),
                 "tool_calls": int(r["tool_calls"]),
                 "errors": int(r["errors"]),
                 "loop_hits": int(r["loop_hits"]),
@@ -658,7 +668,9 @@ class CaptureStore:
     def get_session_summary(self) -> Dict[str, Any]:
         with self._lock:
             rows = self._conn.execute(
-                "SELECT route, outcome, COUNT(*) AS cnt FROM agent_sessions GROUP BY route, outcome"
+                """SELECT route, outcome, fallback_count > 0 AS had_fallback, COUNT(*) AS cnt,
+                          SUM(fallback_count) AS fallbacks, SUM(turns) AS turns
+                   FROM agent_sessions GROUP BY route, outcome, had_fallback"""
             ).fetchall()
         total = 0
         canary_total = 0
@@ -667,9 +679,16 @@ class CaptureStore:
         primary_total = 0
         primary_pass = 0
         primary_fail = 0
+        fallback_sessions = fallback_count = turns = 0
         for r in rows:
             cnt = int(r["cnt"])
             total += cnt
+            turns += int(r["turns"])
+            fallback_count += int(r["fallbacks"])
+            # A mixed session cannot establish an end-to-end canary pass.
+            if r["had_fallback"]:
+                fallback_sessions += cnt
+                continue
             rt = str(r["route"] or "primary")
             out = r["outcome"]
             if rt == "canary":
@@ -688,6 +707,9 @@ class CaptureStore:
         canary_pass_rate = round((canary_pass / canary_reviewed) * 100.0, 1) if canary_reviewed > 0 else None
         return {
             "total_sessions": total,
+            "fallback_sessions": fallback_sessions,
+            "fallback_count": fallback_count,
+            "fallback_rate_pct": round(100 * fallback_count / turns, 1) if turns else None,
             "canary_sessions": canary_total,
             "canary_passed": canary_pass,
             "canary_failed": canary_fail,

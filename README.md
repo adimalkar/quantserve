@@ -373,7 +373,7 @@ quantserve status --min-parity 95.0
 | `quantserve inspect <id> --agent` | ~200-token single-request Primary vs. Candidate diff |
 | `quantserve bridge --offline --agent` | Synthesize & prove a candidate-only Auto-Bridge adapter (`--apply` / `--disable`) |
 | `quantserve replay --only-diverged` | Re-test only failing prompts using `$0` SQLite cache |
-| `quantserve task list --agent` | List tracked multi-turn agent sessions (`quantserve task mark <id> pass\|fail` to grade) |
+| `quantserve task list --agent` | Show the latest route and model, turns and fallback count. The fallback rate is the percentage of recorded turns served by primary after a canary failure. Sessions with any fallback are excluded from canary task grades (`quantserve task mark <id> pass\|fail` to grade) |
 | `quantserve judge --limit 10` | Opt-in semantic AI Judge for ambiguous plain-text diffs |
 | `quantserve mcp` | Run ultra-thin 3-tool stdio MCP server |
 | `quantserve skill install` | Install progressive-disclosure `SKILL.md` for OpenCode/Hermes/Claude/Cursor/Gemini/Codex |

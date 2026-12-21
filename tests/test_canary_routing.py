@@ -104,18 +104,31 @@ async def test_canary_live_split_and_auto_fallback(tmp_path: Path):
                     "canary_fallback_to_primary": True,
                 },
             )
-            r3 = await client.post("/v1/chat/completions", json={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]})
+            r3 = await client.post("/v1/chat/completions", headers={"X-QuantServe-Session": "fallback"}, json={"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}]})
             assert r3.status == 200
             assert r3.headers["X-QuantServe-Route"] == "canary-fallback-primary"
             assert (await r3.json())["choices"][0]["message"]["content"] == "hello-from-primary"
+            row = next(s for s in store.list_sessions() if s["session_id"] == "fallback")
+            assert row["turns"] == 1
+            assert row["errors"] == 0
+            assert row["fallback_count"] == 1
+            assert row["route"] == "canary-fallback-primary"
+            assert row["label"] == "Primary" and row["model"] == "gpt-4o"
             assert bad_cnt["calls"] == 1
             assert p_cnt["calls"] == 1
 
             # 3. Streaming fallback also works seamlessly
-            r4 = await client.post("/v1/chat/completions", json={"model": "gpt-4o", "stream": True, "messages": [{"role": "user", "content": "hi"}]})
+            r4 = await client.post("/v1/chat/completions", headers={"X-QuantServe-Session": "fallback"}, json={"model": "gpt-4o", "stream": True, "messages": [{"role": "user", "content": "hi"}]})
             assert r4.status == 200
             assert r4.headers["X-QuantServe-Route"] == "canary-fallback-primary"
             assert "hello-from-primary" in await r4.text()
+
+            row = next(s for s in store.list_sessions() if s["session_id"] == "fallback")
+            assert row["turns"] == row["fallback_count"] == 2
+            stats = store.get_session_summary()
+            assert stats["fallback_count"] == 2
+            assert stats["fallback_rate_pct"] == 50.0
+            assert stats["canary_sessions"] == stats["fallback_sessions"] == 1
 
             # 4. Summary reports active canary_weight
             summary = await (await client.get("/api/summary")).json()
@@ -228,3 +241,19 @@ async def test_session_sticky_canary_task_outcomes_and_agent_status(tmp_path: Pa
         store.close()
         p_srv.shutdown(); p_srv.server_close()
         c_srv.shutdown(); c_srv.server_close()
+
+
+def test_mixed_session_is_not_a_canary_pass(tmp_path: Path):
+    store = CaptureStore(tmp_path / "mixed.db")
+    try:
+        store.record_session_turn("mixed", "canary-fallback-primary", "primary-model")
+        store.record_session_turn("mixed", "canary", "candidate-model")
+        store.set_session_outcome("mixed", "pass")
+        row = store.list_sessions()[0]
+        assert row["turns"] == 2 and row["fallback_count"] == 1
+        assert row["model"] == "candidate-model" and row["route"] == "canary"
+        stats = store.get_session_summary()
+        assert stats["fallback_sessions"] == 1
+        assert stats["canary_passed"] == stats["canary_sessions"] == 0
+    finally:
+        store.close()

@@ -60,6 +60,7 @@
         <div id="kpi-bridge-row" class="kpi-bridge-row hidden">
           <button id="btn-auto-bridge" type="button" class="btn btn-sm btn-bridge">✨ Auto-Bridge &amp; Prove</button>
           <span id="bridge-active-pill" class="bridge-pill hidden">⚡ Bridge Active</span>
+          <button id="btn-open-workflows" type="button" class="btn btn-sm btn-split hidden">⚡ Split Ready</button>
         </div>
       </div>
 
@@ -120,7 +121,7 @@
         <div class="empty-card highlight">
           <div class="step-num">1</div>
           <h3>See It Working in 1 Second</h3>
-          <p>Load 16 realistic GPT-4o vs Qwen2.5-32B (FP8 &amp; 4-bit AWQ) shadow captures—complete with dropped JSON keys, tool-call leaks, and cost savings.</p>
+          <p>Load 36 full-scale real GPT-4o shadow captures across 7 famous GitHub repos (vLLM, FastAPI, LiteLLM, LangChain, Pydantic, llama.cpp, OpenCode)—complete with 4 coding-agent sessions, Primary A/A baseline, and Verified Workflow Split.</p>
           <button id="empty-load-demo" class="btn btn-primary btn-full">Load Interactive Demo (No API Key)</button>
         </div>
 
@@ -163,6 +164,7 @@
           <div class="stream-mode-tabs">
             <button id="tab-requests" class="pill active" data-stream-mode="requests">Requests</button>
             <button id="tab-sessions" class="pill" data-stream-mode="sessions">Sessions <span id="sessions-count-badge" class="mono-muted"></span></button>
+            <button id="tab-workflows" class="pill" data-stream-mode="workflows">Workflows <span id="workflows-count-badge" class="mono-muted"></span></button>
           </div>
           <div id="requests-controls">
             <input id="search-input" type="search" class="search-input" placeholder="Filter prompts, IDs, or failure types (/)" aria-label="Filter captured requests" />
@@ -171,6 +173,7 @@
               <button class="pill" data-status="diverged">Diverged</button>
               <button class="pill" data-status="match">Matched</button>
             </div>
+            <div id="active-workflow-chip" class="active-workflow-chip hidden"></div>
             <div id="cluster-pills" class="cluster-pills"></div>
           </div>
           <div id="sessions-controls" class="hidden">
@@ -180,9 +183,17 @@
               Show single-request calls (<span id="single-sessions-count">0</span>)
             </label>
           </div>
+          <div id="workflows-controls" class="hidden">
+            <div class="mono-muted" style="font-size:11px; line-height:1.35;">Deterministic SHA-256 prompt/tool fingerprints · 5% shadow verify + auto-revert · unseen shapes stay on Primary.</div>
+            <div class="workflow-bulk-actions">
+              <button id="btn-offload-ready-workflows" type="button" class="btn btn-sm btn-primary btn-full">⚡ Offload All 100%-Parity Workflows</button>
+              <button id="btn-disable-all-workflows" type="button" class="btn btn-sm btn-secondary hidden">Disable All</button>
+            </div>
+          </div>
         </div>
         <div id="capture-list" class="capture-list" role="listbox" aria-label="Captured requests"></div>
         <div id="session-list" class="capture-list hidden" aria-label="Agent sessions"></div>
+        <div id="workflow-list" class="capture-list hidden" aria-label="Fingerprinted workflows"></div>
       </aside>
 
       <!-- Center Pane: GitHub-Style Side-by-Side Diff Stage -->

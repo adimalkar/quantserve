@@ -140,6 +140,34 @@ quantserve bridge --apply
 
 ---
 
+## Verified Workflow Split: Offload 100%-Parity Workflows Now (Zero ML Router)
+
+Even after Auto-Bridge fixes wire formatting, a cheaper model often nails **100% of your JSON extractors, commit messages, and read/verify agent steps** while still failing on **complex PR reviews or multi-line code edits**. A single global `77.8% DO NOT SWITCH` verdict leaves half your savings on the table — and opaque ML prompt routers break production schemas.
+
+**QuantServe's Verified Workflow Split** deterministically fingerprints every request's `(system_prompt_skeleton, output_contract, tool_schema_set, agent_turn_phase)` using pure-Python SHA-256 (zero ML classifier, zero extra dependencies):
+
+<div align="center">
+<img src="docs/assets/workflow-split.png" alt="QuantServe Verified Workflow Split showing 4 verified 100%-parity workflows offloaded on GPT-4.1-mini saving $309.54/mo (47.2% of traffic) while keeping PR reviews, SRE triage, and Post-Read Edit turns safely on GPT-4o Primary" width="100%" />
+</div>
+
+1. **Deterministic Per-Workflow Proof:** Breaks parity %, traffic share %, and `$/mo` savings down per workflow (`Build-systems Metadata Extractor 5/5 = 100%`, `Commit Messages 4/4 = 100%`, `Coding Agent Initial & Post-Edit 4/4 = 100%` → **Ready to Offload**; `PR Review 57%`, `SRE Bug Triage 50%`, `Coding Agent Post-Read Edit 50%` → **Keep on Primary**).
+2. **1-Click Selective Offload (OpenAI + Anthropic):** Click **`⚡ Offload Verified Workflows`** in Studio (or run `quantserve split --apply`). Routes *only* 100%-proven workflows (`X-QuantServe-Route: workflow-split`, `X-QuantServe-Workflow: wf_...`) to the cheaper candidate; **all unverified and unseen prompt shapes stay safely on Primary**.
+3. **Self-Protecting Auto-Revert:** Continuously shadows **5%** of offloaded requests against Primary in the background — and **automatically reverts a workflow back to Primary** (persisted to `quantserve.yaml` + surfaced in Studio) if live parity drops or a dangerous `tool_side_effect_mismatch` occurs.
+
+```bash
+# Inspect fingerprinted workflows & 100%-parity savings breakdown
+quantserve split --demo
+
+# Offload all 100%-parity verified workflows (persists rules to quantserve.yaml)
+quantserve split --apply
+
+# Toggle one workflow or revert all traffic back to Primary
+quantserve split --workflow wf_5354dfc34af2 --disable
+quantserve split --disable
+```
+
+---
+
 ## Zero-Code Configure & Gradual Canary Rollout
 
 No hand-editing YAML unless you want to. Click **Configure** in the Web Studio to auto-scan local servers (**Ollama, vLLM, SGLang, llama.cpp**), pick 1-click cloud presets (**OpenAI, Anthropic, DeepSeek, Groq, OpenRouter, Together, Fireworks**), verify connectivity, and tune your rollout safely:

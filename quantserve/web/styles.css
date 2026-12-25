@@ -57,6 +57,7 @@ html, body {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
 }
 
 .brand {
@@ -190,7 +191,7 @@ html, body {
 .test-conn-row { display: flex; align-items: center; gap: 8px; margin-top: 6px; flex-wrap: wrap; }
 .conn-status { font-size: 11.5px; font-family: var(--mono); color: var(--muted); }
 .link-btn { background: none; border: 0; padding: 0; color: var(--accent); text-decoration: underline; cursor: pointer; font: inherit; }
-.stream-mode-tabs { display: flex; gap: 6px; margin-bottom: 8px; }
+.stream-mode-tabs { display: flex; gap: 6px; margin-bottom: 8px; flex-wrap: wrap; }
 .session-outcome-btns { display: flex; gap: 6px; margin-top: 6px; }
 
 /* KPI Strip */
@@ -258,6 +259,61 @@ html, body {
 .verdict-pill.warn { background: var(--amber-bg); color: var(--amber); }
 .verdict-pill.bad { background: var(--red-bg); color: var(--red); }
 .verdict-pill.neutral { background: var(--surface-3); color: var(--muted); }
+.verdict-pill.wf-ready { background: rgba(56, 189, 248, 0.16); color: var(--accent); }
+
+.btn-split {
+  background: rgba(56, 189, 248, 0.14);
+  color: var(--accent);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+}
+.btn-split:hover { background: rgba(56, 189, 248, 0.24); }
+.btn-split.split-active {
+  background: var(--green-bg);
+  color: var(--green);
+  border-color: rgba(34, 197, 94, 0.45);
+}
+.workflow-bulk-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+.workflow-bulk-actions .btn {
+  width: 100%;
+  white-space: normal;
+  text-align: center;
+  line-height: 1.3;
+}
+.workflow-card.wf-offloaded {
+  border-left: 3px solid var(--green);
+}
+.wf-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+}
+.wf-revert-note {
+  margin-top: 4px;
+  padding: 4px 7px;
+  border-radius: 6px;
+  background: var(--amber-bg);
+  color: var(--amber);
+  font-size: 11px;
+  line-height: 1.3;
+}
+.active-workflow-chip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: rgba(56, 189, 248, 0.12);
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  font-size: 11.5px;
+  color: #e0f2fe;
+}
 
 .down-banner {
   margin: 0 18px 10px;

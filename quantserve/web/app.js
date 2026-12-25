@@ -11,6 +11,9 @@
     proxyUrl: `${window.location.origin}/v1`,
     captures: [],
     sessions: [],
+    workflows: null,
+    workflowFilter: "",
+    workflowFilterName: "",
     showSingleSessions: false,
     streamMode: "requests",
     summary: null,
@@ -168,17 +171,34 @@
       ? `${s.compared} tested (${s.matched} matched${slowPart}${reviewPart}, ${s.diverged} diverged${incompatPart}) · ${queuedCnt} queued${untestedPart}`
       : `${s.matched}/${s.compared} matched${slowPart}${reviewPart} · ${s.diverged} diverged · ${errLabel}${incompatPart}${untestedPart}${sbPart}${queuedPart}`;
 
-    // 1-Click Auto-Bridge button / active badge
+    // 1-Click Auto-Bridge & Verified Workflow Split action row
     const bridgeRow = $("kpi-bridge-row");
     const bridgeBtn = $("btn-auto-bridge");
     const bridgePill = $("bridge-active-pill");
+    const splitBtn = $("btn-open-workflows");
     const hasFixableIssues = (Number(s.diverged || 0) + Number(s.incompatible || 0) + Number(s.errors || 0)) > 0;
     const bridgeActive = Boolean(s.bridge_enabled);
+    const ws = s.workflow_split || null;
+    const hasSplitAction = Boolean(ws && (ws.ready_count > 0 || ws.offloaded_count > 0 || ws.reverted_count > 0));
     if (bridgeRow) {
-      bridgeRow.classList.toggle("hidden", !hasFixableIssues && !bridgeActive);
+      bridgeRow.classList.toggle("hidden", !hasFixableIssues && !bridgeActive && !hasSplitAction);
       if (bridgePill) bridgePill.classList.toggle("hidden", !bridgeActive);
       if (bridgeBtn) {
+        bridgeBtn.classList.toggle("hidden", !hasFixableIssues && !bridgeActive);
         bridgeBtn.textContent = bridgeActive ? "Inspect / Edit Bridge" : "✨ Auto-Bridge & Prove";
+      }
+      if (splitBtn) {
+        splitBtn.classList.toggle("hidden", !hasSplitAction);
+        if (ws && ws.offloaded_count > 0) {
+          splitBtn.textContent = `⚡ Split: ${ws.offloaded_count} Offloaded (${fmtUsd(ws.offloaded_monthly_savings_usd)}/mo)`;
+          splitBtn.classList.add("split-active");
+        } else if (ws && ws.ready_count > 0) {
+          splitBtn.textContent = `⚡ Split: ${ws.ready_count} Ready (${fmtUsd(ws.ready_monthly_savings_usd)}/mo)`;
+          splitBtn.classList.remove("split-active");
+        } else if (ws && ws.reverted_count > 0) {
+          splitBtn.textContent = `⚠ Split: ${ws.reverted_count} Auto-Reverted`;
+          splitBtn.classList.remove("split-active");
+        }
       }
     }
 
@@ -588,11 +608,157 @@
     } catch {}
   }
 
+  function renderWorkflows(data) {
+    state.workflows = data || null;
+    const wfs = (data && data.workflows) || [];
+    if ($("workflows-count-badge")) {
+      $("workflows-count-badge").textContent = wfs.length > 0 ? `(${wfs.length})` : "";
+    }
+    const offloadBtn = $("btn-offload-ready-workflows");
+    const disableBtn = $("btn-disable-all-workflows");
+    if (offloadBtn && data) {
+      if (data.ready_count > 0) {
+        offloadBtn.textContent = `⚡ Offload ${data.ready_count} Verified Workflow${data.ready_count === 1 ? "" : "s"} (Save ${fmtUsd(data.ready_monthly_savings_usd)}/mo)`;
+        offloadBtn.disabled = false;
+      } else if (data.offloaded_count > 0) {
+        offloadBtn.textContent = `⚡ ${data.offloaded_count} Workflow${data.offloaded_count === 1 ? "" : "s"} Offloaded (${data.offloaded_traffic_pct}% · Save ${fmtUsd(data.offloaded_monthly_savings_usd)}/mo)`;
+        offloadBtn.disabled = true;
+      } else {
+        offloadBtn.textContent = `No 100%-Parity Workflows Ready Yet (min ${data.min_samples || 4} samples)`;
+        offloadBtn.disabled = true;
+      }
+    }
+    if (disableBtn && data) {
+      disableBtn.classList.toggle("hidden", !(data.offloaded_count > 0 || data.enabled));
+    }
+    const el = $("workflow-list");
+    if (!el) return;
+    if (!wfs.length) {
+      el.innerHTML = `<div class="inspector-empty">No workflows fingerprinted yet. Load demo or send shadow traffic.</div>`;
+      return;
+    }
+    const statusBadge = (w) => {
+      if (w.status === "offloaded") return `<span class="verdict-pill ok">⚡ OFFLOADED</span>`;
+      if (w.status === "ready") return `<span class="verdict-pill wf-ready">100% READY</span>`;
+      if (w.status === "auto_reverted") return `<span class="verdict-pill warn">⚠ AUTO-REVERTED</span>`;
+      if (w.status === "low_sample") return `<span class="verdict-pill neutral">LOW SAMPLE</span>`;
+      return `<span class="verdict-pill neutral">KEEP PRIMARY</span>`;
+    };
+    el.innerHTML = wfs.map((w) => {
+      const isOff = w.status === "offloaded";
+      const revertNote = (w.rule && w.rule.auto_revert_reason && w.status === "auto_reverted")
+        ? `<div class="wf-revert-note">${esc(w.rule.auto_revert_reason)}</div>`
+        : "";
+      const toggleLabel = isOff ? "Revert to Primary" : (w.status === "auto_reverted" ? "Re-enable Offload" : "Offload");
+      const toggleDisabled = !isOff && !w.eligible && w.status !== "auto_reverted";
+      const toggleTitle = toggleDisabled
+        ? `Requires ${data.min_samples || 4}+ compared samples with 100% parity and 0 failures before offloading`
+        : (isOff ? "Route this workflow back to Primary" : "Route this verified workflow to Candidate with 5% shadow verification");
+      return `
+        <div class="capture-row workflow-card${isOff ? " wf-offloaded" : ""}" data-wf-id="${esc(w.workflow_id)}">
+          <div class="row-top">
+            <span class="row-id">${esc(w.workflow_id)}</span>
+            ${statusBadge(w)}
+          </div>
+          <div class="row-prompt">${esc(w.name)}</div>
+          <div class="row-meta">
+            <span>${Number(w.parity_pct).toFixed(1)}% (${w.matched}/${w.compared}) · ${w.traffic_share_pct}% traffic</span>
+            <span class="accent-green">${fmtUsd(w.est_monthly_savings_usd)}/mo</span>
+          </div>
+          ${revertNote}
+          <div class="wf-actions">
+            <button type="button" class="btn btn-sm ${isOff ? "btn-secondary" : "btn-ok"}" data-wf-toggle="${esc(w.workflow_id)}" data-wf-enable="${isOff ? "0" : "1"}" ${toggleDisabled ? "disabled" : ""} title="${esc(toggleTitle)}">${toggleLabel}</button>
+            <button type="button" class="btn btn-sm btn-ghost" data-wf-filter="${esc(w.workflow_id)}" data-wf-name="${esc(w.name)}">View ${w.total_requests} Req${w.total_requests === 1 ? "" : "s"}</button>
+          </div>
+        </div>`;
+    }).join("");
+
+    el.querySelectorAll("[data-wf-toggle]").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const wfId = btn.dataset.wfToggle;
+        const enable = btn.dataset.wfEnable === "1";
+        try {
+          await api("/api/workflows/split", {
+            method: "POST",
+            body: JSON.stringify({
+              action: "toggle",
+              workflow_id: wfId,
+              candidate: state.candidate || null,
+              enabled: enable,
+              monthly_volume: state.monthlyVolume,
+            }),
+          });
+          showToast(enable ? `Offloaded workflow ${wfId} (5% shadow verify + auto-revert active)` : `Reverted workflow ${wfId} to Primary`);
+          await refreshAll();
+        } catch (err) { showToast(err.message); }
+      });
+    });
+    el.querySelectorAll("[data-wf-filter]").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        state.workflowFilter = btn.dataset.wfFilter;
+        state.workflowFilterName = btn.dataset.wfName || state.workflowFilter;
+        setStreamMode("requests");
+        renderActiveWorkflowChip();
+        await refreshCaptures();
+      });
+    });
+  }
+
+  function renderActiveWorkflowChip() {
+    const chip = $("active-workflow-chip");
+    if (!chip) return;
+    if (!state.workflowFilter) {
+      chip.classList.add("hidden");
+      chip.innerHTML = "";
+      return;
+    }
+    chip.classList.remove("hidden");
+    chip.innerHTML = `<span>Workflow: <strong>${esc(state.workflowFilterName)}</strong></span><button type="button" class="link-btn" id="btn-clear-wf-filter">✕ Clear</button>`;
+    const clr = $("btn-clear-wf-filter");
+    if (clr) {
+      clr.addEventListener("click", async () => {
+        state.workflowFilter = "";
+        state.workflowFilterName = "";
+        renderActiveWorkflowChip();
+        await refreshCaptures();
+      });
+    }
+  }
+
+  async function refreshWorkflows() {
+    try {
+      const params = new URLSearchParams();
+      if (state.candidate) params.set("candidate", state.candidate);
+      params.set("monthly_volume", String(state.monthlyVolume));
+      const data = await api(`/api/workflows?${params.toString()}`);
+      renderWorkflows(data);
+    } catch {}
+  }
+
+  function setStreamMode(mode) {
+    state.streamMode = mode;
+    document.querySelectorAll("[data-stream-mode]").forEach((b) => b.classList.toggle("active", b.dataset.streamMode === mode));
+    const isReq = mode === "requests";
+    const isSess = mode === "sessions";
+    const isWf = mode === "workflows";
+    if ($("requests-controls")) $("requests-controls").classList.toggle("hidden", !isReq);
+    if ($("sessions-controls")) $("sessions-controls").classList.toggle("hidden", !isSess);
+    if ($("workflows-controls")) $("workflows-controls").classList.toggle("hidden", !isWf);
+    $("capture-list").classList.toggle("hidden", !isReq);
+    if ($("session-list")) $("session-list").classList.toggle("hidden", !isSess);
+    if ($("workflow-list")) $("workflow-list").classList.toggle("hidden", !isWf);
+    if (isSess) refreshSessions();
+    if (isWf) refreshWorkflows();
+  }
+
   async function refreshCaptures() {
     const params = new URLSearchParams();
     if (state.candidate) params.set("candidate", state.candidate);
     if (state.statusFilter) params.set("status", state.statusFilter);
     if (state.failureType) params.set("failure_type", state.failureType);
+    if (state.workflowFilter) params.set("workflow_id", state.workflowFilter);
     if (state.query) params.set("q", state.query);
     params.set("limit", "80");
     const data = await api(`/api/captures?${params.toString()}`);
@@ -622,7 +788,7 @@
         retryParams.set("monthly_volume", String(state.monthlyVolume));
         renderSummary(await api(`/api/summary?${retryParams.toString()}`));
       }
-      await Promise.allSettled([refreshCaptures(), refreshSessions()]);
+      await Promise.allSettled([refreshCaptures(), refreshSessions(), refreshWorkflows()]);
       if (state.selectedId) {
         try {
           const d = await api(`/api/captures/${encodeURIComponent(state.selectedId)}`);
@@ -988,17 +1154,43 @@
   });
 
   document.querySelectorAll("[data-stream-mode]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      state.streamMode = btn.dataset.streamMode;
-      document.querySelectorAll("[data-stream-mode]").forEach((b) => b.classList.toggle("active", b.dataset.streamMode === state.streamMode));
-      const isSess = state.streamMode === "sessions";
-      if ($("requests-controls")) $("requests-controls").classList.toggle("hidden", isSess);
-      if ($("sessions-controls")) $("sessions-controls").classList.toggle("hidden", !isSess);
-      $("capture-list").classList.toggle("hidden", isSess);
-      if ($("session-list")) $("session-list").classList.toggle("hidden", !isSess);
-      if (isSess) refreshSessions();
-    });
+    btn.addEventListener("click", () => setStreamMode(btn.dataset.streamMode));
   });
+
+  if ($("btn-open-workflows")) {
+    $("btn-open-workflows").addEventListener("click", () => {
+      setStreamMode("workflows");
+      switchMobilePane("stream");
+    });
+  }
+  if ($("btn-offload-ready-workflows")) {
+    $("btn-offload-ready-workflows").addEventListener("click", async () => {
+      try {
+        const res = await api("/api/workflows/split", {
+          method: "POST",
+          body: JSON.stringify({
+            action: "offload_ready",
+            candidate: state.candidate || null,
+            monthly_volume: state.monthlyVolume,
+          }),
+        });
+        showToast(`Offloaded ${res.offloaded_count} verified workflow(s) — saving ${fmtUsd(res.offloaded_monthly_savings_usd)}/mo`);
+        await refreshAll();
+      } catch (err) { showToast(err.message); }
+    });
+  }
+  if ($("btn-disable-all-workflows")) {
+    $("btn-disable-all-workflows").addEventListener("click", async () => {
+      try {
+        await api("/api/workflows/split", {
+          method: "POST",
+          body: JSON.stringify({ action: "disable_all", candidate: state.candidate || null }),
+        });
+        showToast("Disabled Verified Workflow Split — all traffic routed to Primary");
+        await refreshAll();
+      } catch (err) { showToast(err.message); }
+    });
+  }
 
   if ($("chk-show-single-sessions")) {
     $("chk-show-single-sessions").addEventListener("change", (e) => {

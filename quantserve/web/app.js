@@ -160,9 +160,13 @@
     }
     const untestedPart = s.untested > 0 ? ` · ${s.untested} untested (${untestedReasonTxt})` : "";
     const queuedPart = queuedCnt > 0 ? ` · ${s.compared} tested · ${queuedCnt} queued` : "";
+    const sb = s.self_baseline;
+    const sbPart = (sb && sb.compared > 0 && sb.relative_parity_pct != null)
+      ? ` · vs Primary A/A ${Number(sb.parity_pct).toFixed(1)}% (${Number(sb.relative_parity_pct).toFixed(0)}% of ceiling)`
+      : "";
     $("kpi-sub-parity").textContent = queuedCnt > 0
       ? `${s.compared} tested (${s.matched} matched${slowPart}${reviewPart}, ${s.diverged} diverged${incompatPart}) · ${queuedCnt} queued${untestedPart}`
-      : `${s.matched}/${s.compared} matched${slowPart}${reviewPart} · ${s.diverged} diverged · ${errLabel}${incompatPart}${untestedPart}${queuedPart}`;
+      : `${s.matched}/${s.compared} matched${slowPart}${reviewPart} · ${s.diverged} diverged · ${errLabel}${incompatPart}${untestedPart}${sbPart}${queuedPart}`;
 
     // 1-Click Auto-Bridge button / active badge
     const bridgeRow = $("kpi-bridge-row");
@@ -1203,6 +1207,21 @@
       showToast(e.message);
     }
   });
+
+  const baselineBtn = $("btn-run-baseline");
+  if (baselineBtn) {
+    baselineBtn.addEventListener("click", async () => {
+      showToast("Running Primary vs Primary A/A self-baseline…");
+      try {
+        const res = await api("/api/baseline", { method: "POST", body: JSON.stringify({}) });
+        const pct = res.summary ? res.summary.parity_pct : 0;
+        showToast(`Primary A/A Self-Baseline: ${pct}% across ${res.replayed} capture(s)`);
+        await refreshAll();
+      } catch (e) {
+        showToast(e.message);
+      }
+    });
+  }
 
   $("btn-run-judge").addEventListener("click", async () => {
     showToast("Running opt-in AI Judge on ambiguous text diffs…");

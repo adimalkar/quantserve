@@ -103,6 +103,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--limit", type=int, default=None, help="Max requests to replay")
     p_rep.add_argument("--concurrency", type=int, default=None, help="Concurrent candidate requests (default: 1 for local URLs, 4 for cloud)")
     p_rep.add_argument("--no-cache", action="store_true", help="Bypass local SQLite response cache and force fresh candidate calls")
+    p_rep.add_argument(
+        "--self-baseline",
+        "--aa",
+        dest="self_baseline",
+        action="store_true",
+        help="Compare Primary against itself (A/A self-consistency baseline; bypasses cache)",
+    )
     p_rep.add_argument("--db", type=str, default=None, help="SQLite capture database path")
     p_rep.add_argument("--config", type=str, default=None, help="Path to quantserve.yaml")
     p_rep.add_argument("--agent", action="store_true", help="Emit compact JSON digest for coding agents")

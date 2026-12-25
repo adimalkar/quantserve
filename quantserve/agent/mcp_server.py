@@ -290,6 +290,13 @@ def format_compact_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
     }
     if summary.get("needs_review", 0) > 0:
         out["needs_review"] = int(summary["needs_review"])
+    sb = summary.get("self_baseline")
+    if isinstance(sb, dict) and sb.get("compared", 0) > 0:
+        out["self_baseline"] = {
+            "parity_pct": sb["parity_pct"],
+            "relative_pct": sb.get("relative_parity_pct"),
+            "compared": sb["compared"],
+        }
     if summary.get("primary_pricing_unknown"):
         out["pricing_unknown"] = True
         out["pricing_note"] = summary.get("pricing_note")

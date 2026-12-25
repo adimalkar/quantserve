@@ -2604,10 +2604,15 @@ def create_shadow_app(
         )
 
     async def api_replay(request: web.Request) -> web.Response:
-        body = await request.json()
-        only_diverged = bool(body.get("only_diverged", False))
+        body = await request.json() if request.can_read_body else {}
+        is_self_baseline = bool(body.get("self_baseline", False))
+        only_diverged = False if is_self_baseline else bool(body.get("only_diverged", False))
         limit = body.get("limit")
-        if body.get("candidate_url") and body.get("candidate_model"):
+        if is_self_baseline:
+            from quantserve.shadow.store import SELF_BASELINE_LABEL
+
+            cand = state.config.primary.model_copy(update={"label": SELF_BASELINE_LABEL})
+        elif body.get("candidate_url") and body.get("candidate_model"):
             cand = EndpointTarget(
                 label=str(body.get("candidate_label") or body["candidate_model"]),
                 base_url=str(body["candidate_url"]),
@@ -2619,7 +2624,7 @@ def create_shadow_app(
         else:
             return web.json_response({"error": "No candidate configured"}, status=400)
 
-        use_cache_arg = body.get("use_cache")
+        use_cache_arg = False if is_self_baseline else body.get("use_cache")
         if body.get("no_cache"):
             use_cache_arg = False
 
@@ -2650,6 +2655,54 @@ def create_shadow_app(
                 source_candidate_label=body.get("source_candidate"),
                 limit=int(limit) if limit else None,
                 use_cache=use_cache_arg,
+                on_start=_track_start,
+                on_progress=_track_done,
+                circuit_breaker=state.circuit_breaker,
+            )
+        finally:
+            for qid in tracked_ids:
+                if qid in state._queued_captures:
+                    try:
+                        state._queued_captures.remove(qid)
+                    except ValueError:
+                        pass
+                state.store.dequeue_shadow(qid)
+            state.notify_ui("queue")
+        return web.json_response({"ok": True, **res})
+
+    async def api_baseline(request: web.Request) -> web.Response:
+        """Run an A/A self-consistency baseline (Primary vs Primary) bypassing cache (QA-47)."""
+        body = await request.json() if request.can_read_body else {}
+        from quantserve.shadow.store import SELF_BASELINE_LABEL
+
+        cand = state.config.primary.model_copy(update={"label": SELF_BASELINE_LABEL})
+        limit = body.get("limit")
+        tracked_ids: List[str] = []
+
+        def _track_start(cids: List[str]) -> None:
+            tracked_ids.extend(cids)
+            for qid in cids:
+                if qid not in state._queued_captures:
+                    state._queued_captures.append(qid)
+                state.store.enqueue_shadow(qid)
+            state.notify_ui("queue")
+
+        def _track_done(_done: int, _total: int, qid: str, _outcome: Dict[str, Any]) -> None:
+            try:
+                state._queued_captures.remove(qid)
+            except ValueError:
+                pass
+            state.store.dequeue_shadow(qid)
+            state.notify_ui("queue")
+
+        try:
+            res = await replay_captures(
+                store=state.store,
+                config=state.config,
+                candidate=cand,
+                only_diverged=False,
+                limit=int(limit) if limit else None,
+                use_cache=False,
                 on_start=_track_start,
                 on_progress=_track_done,
                 circuit_breaker=state.circuit_breaker,
@@ -2833,6 +2886,7 @@ def create_shadow_app(
     app.router.add_post("/api/playground", api_playground)
     app.router.add_post("/api/upload", api_upload)
     app.router.add_post("/api/replay", api_replay)
+    app.router.add_post("/api/baseline", api_baseline)
     app.router.add_post("/api/judge", api_judge)
     app.router.add_post("/api/bridge/prove", api_bridge_prove)
     app.router.add_post("/api/bridge/apply", api_bridge_apply)

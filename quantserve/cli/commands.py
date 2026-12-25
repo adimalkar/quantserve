@@ -333,6 +333,12 @@ def cmd_status(args: Any) -> int:
     verdict_detail = summary.get("verdict_summary") or f"{summary['parity_pct']}% parity across {summary['compared']} reqs"
     verdict_line = f"[bold]{summary['verdict']}[/bold] ({verdict_detail})"
     table.add_row("Verdict", verdict_line)
+    sb = summary.get("self_baseline")
+    if isinstance(sb, dict) and sb.get("compared", 0) > 0:
+        rel = f" · candidate is {sb['relative_parity_pct']}% of Primary ceiling" if sb.get("relative_parity_pct") is not None else ""
+        table.add_row("Primary A/A Baseline", f"{sb['parity_pct']}% ({sb['matched']}/{sb['compared']}){rel}")
+    elif summary.get("self_baseline_hint"):
+        table.add_row("A/A Tip", f"[dim]{summary['self_baseline_hint']}[/dim]")
     breakdown = f"matched={summary['matched']}"
     if summary.get("slow_matches", 0) > 0:
         breakdown += f" ({summary['slow_matches']} slow)"
@@ -502,7 +508,18 @@ def cmd_replay(args: Any) -> int:
                     primary_cost_usd=p_cost,
                 )
 
-        if getattr(args, "candidate_url", None) and getattr(args, "candidate_model", None):
+        is_self_baseline = bool(getattr(args, "self_baseline", False))
+        if is_self_baseline:
+            from quantserve.shadow.store import SELF_BASELINE_LABEL
+
+            cand = cfg.primary.model_copy(update={"label": getattr(args, "label", None) or SELF_BASELINE_LABEL})
+            if getattr(args, "candidate_url", None):
+                cand = cand.model_copy(update={"base_url": args.candidate_url})
+            if getattr(args, "candidate_model", None):
+                cand = cand.model_copy(update={"model": args.candidate_model})
+            if getattr(args, "api_key", None):
+                cand = cand.model_copy(update={"api_key": args.api_key})
+        elif getattr(args, "candidate_url", None) and getattr(args, "candidate_model", None):
             cand = EndpointTarget(
                 label=getattr(args, "label", None) or args.candidate_model,
                 base_url=args.candidate_url,
@@ -516,8 +533,8 @@ def cmd_replay(args: Any) -> int:
         else:
             raise ValueError("No candidate configured. Pass --candidate-url & --candidate-model or run `quantserve init`.")
 
-        only_diverged = bool(getattr(args, "only_diverged", False))
-        no_cache = bool(getattr(args, "no_cache", False))
+        only_diverged = False if is_self_baseline else bool(getattr(args, "only_diverged", False))
+        no_cache = True if is_self_baseline else bool(getattr(args, "no_cache", False))
         use_cache_override: Optional[bool] = False if no_cache else None
         is_machine_out = bool(getattr(args, "agent", False) or getattr(args, "json", False))
 

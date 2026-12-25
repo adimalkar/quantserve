@@ -728,6 +728,67 @@ def _is_same_readonly_shell_action(
     return True
 
 
+_SHELL_FILE_VIEW_VERBS = frozenset({"cat", "sed", "head", "tail", "nl", "bat", "less", "more"})
+_SHELL_SEARCH_VERBS = frozenset({"rg", "grep", "egrep", "fgrep", "ag"})
+
+
+def _extract_readonly_exploration_atoms(calls: List[Dict[str, Any]]) -> Optional[List[Tuple[Any, ...]]]:
+    """Convert purely read-only exploration tool calls into canonical atoms for QA-47 equivalence matching.
+
+    Returns None if ANY call mutates state, edits files, runs an unknown command, or is a non-exploration tool.
+    """
+    if not calls:
+        return None
+    atoms: List[Tuple[Any, ...]] = []
+    for tc in calls:
+        tlow = str(tc.get("name") or "").strip().lower()
+        args = tc.get("arguments") if isinstance(tc.get("arguments"), dict) else {}
+
+        if tlow in {"read", "read_file", "view_file"}:
+            fp = _extract_file_path_arg(args)
+            if not fp:
+                return None
+            atoms.append(("read", fp))
+            continue
+
+        if tlow in {"grep", "grep_search", "search_code"}:
+            pat = str(args.get("pattern") or args.get("query") or "").strip()
+            fp = _extract_file_path_arg(args) or ""
+            atoms.append(("search", pat, fp))
+            continue
+
+        if tlow in {"glob", "find_by_name", "ls", "list_dir"}:
+            pat = str(args.get("pattern") or args.get("glob") or "").strip()
+            fp = _extract_file_path_arg(args) or ""
+            atoms.append(("list", fp, pat))
+            continue
+
+        if tlow in _SHELL_TOOL_NAMES:
+            cmd = _extract_shell_cmd_arg(args)
+            if not cmd:
+                return None
+            risk, analyses = _analyze_shell_command(cmd)
+            if risk != "read_only" or not analyses:
+                return None
+            for _r, verb, targets in analyses:
+                if verb in _SHELL_FILE_VIEW_VERBS and targets:
+                    # For `sed -n '1,60p' file.py`, the file path is typically the last positional target
+                    file_targets = [t for t in targets if ("/" in t or "." in t) and not t.startswith("'")]
+                    picked = file_targets[-1:] if (verb == "sed" and file_targets) else (file_targets or targets)
+                    for ft in picked:
+                        atoms.append(("read", ft))
+                elif verb in _SHELL_SEARCH_VERBS and targets:
+                    pat = targets[0]
+                    fp = targets[1] if len(targets) > 1 else ""
+                    atoms.append(("search", pat, fp))
+                else:
+                    atoms.append(("shell_ro", verb, tuple(targets)))
+            continue
+
+        return None
+    return atoms if atoms else None
+
+
 def _find_decision_json_flips(primary: Any, candidate: Any, prefix: str = "") -> List[str]:
     """Return decision-changing JSON value flips (booleans & classification/severity/status keys)."""
     flips: List[str] = []
@@ -1323,18 +1384,80 @@ def compare_outputs(
                     ],
                     tool_diff={"primary_tools": p_names, "candidate_tools": c_names},
                 )
-            elif set(p_names) == set(c_names):
-                return DiffOutcome(
-                    status="diverged",
-                    failure_type="tool_call_count_mismatch",
-                    similarity_score=0.5,
-                    details=[
-                        f"Tool call count mismatch: primary called {p_names} ({len(p_names)}x), "
-                        f"candidate called {c_names} ({len(c_names)}x)."
-                    ],
-                    tool_diff={"primary_tools": p_names, "candidate_tools": c_names},
-                )
             else:
+                # QA-47: Check harmless read-only agent exploration equivalence before failing on tool count/choice alone
+                # (e.g., `Bash("cmd1 && cmd2")` split into 2 `Bash` calls, `Read(f)` vs `Bash("sed ... f")`, or `Read(f)` + extra `Grep`)
+                if not strict_json_values:
+                    p_ro_atoms = _extract_readonly_exploration_atoms(p_calls)
+                    c_ro_atoms = _extract_readonly_exploration_atoms(c_calls)
+                    if p_ro_atoms and c_ro_atoms:
+                        # Ensure all candidate calls still satisfy declared tool schemas
+                        ro_schema_errs: List[str] = []
+                        if tool_schemas:
+                            for ct in c_calls:
+                                tsch = tool_schemas.get(ct["name"])
+                                if tsch:
+                                    ro_schema_errs.extend(
+                                        validate_against_json_schema(
+                                            ct["arguments"], tsch, prefix=ct["name"], reject_unknown_properties=True
+                                        )
+                                    )
+                        if not ro_schema_errs:
+                            if Counter(p_ro_atoms) == Counter(c_ro_atoms):
+                                return _check_latency_tail(
+                                    DiffOutcome(
+                                        status="match",
+                                        failure_type="match",
+                                        similarity_score=0.95,
+                                        details=[
+                                            f"Equivalent read-only exploration ({p_names} vs {c_names} cover the same read-only action(s))."
+                                        ],
+                                        tool_diff={
+                                            "primary_tools": p_names,
+                                            "candidate_tools": c_names,
+                                            "readonly_exploration_equivalent": True,
+                                        },
+                                    ),
+                                    primary_e2e_ms,
+                                    candidate_e2e_ms,
+                                    latency_ratio_warn=latency_ratio_warn,
+                                    latency_slo_ms=latency_slo_ms,
+                                    fail_on_latency=fail_on_latency,
+                                )
+                            p_set, c_set = set(p_ro_atoms), set(c_ro_atoms)
+                            if p_set.issubset(c_set) and len(c_set) > len(p_set):
+                                return _check_latency_tail(
+                                    DiffOutcome(
+                                        status="match",
+                                        failure_type="match",
+                                        similarity_score=0.9,
+                                        details=[
+                                            f"Read-only exploration superset ({c_names} covered primary {p_names} plus extra read-only lookup(s))."
+                                        ],
+                                        tool_diff={
+                                            "primary_tools": p_names,
+                                            "candidate_tools": c_names,
+                                            "readonly_exploration_superset": True,
+                                        },
+                                    ),
+                                    primary_e2e_ms,
+                                    candidate_e2e_ms,
+                                    latency_ratio_warn=latency_ratio_warn,
+                                    latency_slo_ms=latency_slo_ms,
+                                    fail_on_latency=fail_on_latency,
+                                )
+
+                if set(p_names) == set(c_names):
+                    return DiffOutcome(
+                        status="diverged",
+                        failure_type="tool_call_count_mismatch",
+                        similarity_score=0.5,
+                        details=[
+                            f"Tool call count mismatch: primary called {p_names} ({len(p_names)}x), "
+                            f"candidate called {c_names} ({len(c_names)}x)."
+                        ],
+                        tool_diff={"primary_tools": p_names, "candidate_tools": c_names},
+                    )
                 return DiffOutcome(
                     status="diverged",
                     failure_type="wrong_tool_name",

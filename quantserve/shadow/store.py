@@ -92,6 +92,30 @@ def make_cache_key(
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
+SELF_BASELINE_LABEL = "Primary (Self A/A)"
+
+_HARD_DEFECT_FAILURES = frozenset(
+    {
+        "broken_json",
+        "missing_json_key",
+        "json_type_mismatch",
+        "json_value_mismatch",
+        "json_decision_flip",
+        "tool_markup_leak",
+        "tool_arg_mismatch",
+        "tool_side_effect_mismatch",
+        "tool_arg_value_mismatch",
+        "empty_output",
+        "refusal_mismatch",
+        "markdown_fence_leak",
+        "thinking_leak",
+        "candidate_error",
+        "request_incompatible",
+        "human_regression",
+    }
+)
+
+
 def _is_non_gradable_row(row: sqlite3.Row) -> bool:
     """Return True if a shadow row has no candidate answer and must never be graded as a match."""
     keys = row.keys()
@@ -1135,7 +1159,9 @@ class CaptureStore:
         labels = self.list_candidate_labels()
         # An explicit label that has no results stays selected, so the summary reports
         # NO_DATA instead of silently describing another candidate.
-        active_label = candidate_label if candidate_label else (labels[0] if labels else None)
+        # When omitted, prefer real candidates over the Primary (Self A/A) baseline label.
+        non_baseline_labels = [lbl for lbl in labels if lbl != SELF_BASELINE_LABEL]
+        active_label = candidate_label if candidate_label else (non_baseline_labels[0] if non_baseline_labels else (labels[0] if labels else None))
 
         with self._lock:
             total_captures = int(self._conn.execute("SELECT COUNT(*) FROM captures").fetchone()[0])
@@ -1366,6 +1392,46 @@ class CaptureStore:
         queued_count = len(queued_ids)
         min_ready = max(1, int(min_ready_samples))
 
+        # QA-47: Check Primary (Self A/A) self-consistency baseline when comparing a real candidate
+        is_self_baseline = active_label == SELF_BASELINE_LABEL
+        self_baseline: Optional[Dict[str, Any]] = None
+        if not is_self_baseline and SELF_BASELINE_LABEL in labels:
+            with self._lock:
+                b_rows = self._conn.execute(
+                    """
+                    SELECT
+                        s.diff_status, s.failure_type, s.human_verdict,
+                        s.status AS cand_http_status, s.error AS cand_error,
+                        s.content AS cand_content, s.tool_calls_json AS cand_tool_calls_json
+                    FROM shadow_results s
+                    WHERE s.candidate_label = ?
+                    """,
+                    (SELF_BASELINE_LABEL,),
+                ).fetchall()
+            b_matched = 0
+            b_compared = 0
+            for br in b_rows:
+                b_eff, _b_ft = _effective_diff(br)
+                if b_eff in {"untested", "incompatible", "pending", "queued"}:
+                    continue
+                b_compared += 1
+                if b_eff == "match":
+                    b_matched += 1
+            if b_compared > 0:
+                b_parity = round((b_matched / b_compared) * 100.0, 1)
+                rel_parity = round(min(100.0, (parity_pct / b_parity) * 100.0), 1) if (b_parity > 0 and compared > 0) else None
+                delta_pct = round(parity_pct - b_parity, 1) if compared > 0 else None
+                self_baseline = {
+                    "label": SELF_BASELINE_LABEL,
+                    "matched": b_matched,
+                    "compared": b_compared,
+                    "parity_pct": b_parity,
+                    "relative_parity_pct": rel_parity,
+                    "delta_vs_baseline_pct": delta_pct,
+                }
+
+        has_hard_defect = any(ft in _HARD_DEFECT_FAILURES for ft in clusters)
+
         if queued_count > 0:
             verdict = "TESTING"
         elif compared == 0 and incompatible > 0:
@@ -1374,6 +1440,22 @@ class CaptureStore:
             verdict = "NO_DATA"
         elif parity_pct >= 95.0 and errors == 0 and incompatible == 0 and needs_review == 0:
             verdict = "READY_TO_SWITCH" if compared >= min_ready else "LOW_SAMPLE"
+        elif (
+            self_baseline is not None
+            and self_baseline["compared"] >= min_ready
+            and self_baseline["parity_pct"] < 95.0
+            and self_baseline["relative_parity_pct"] is not None
+            and errors == 0
+            and incompatible == 0
+            and needs_review == 0
+            and not has_hard_defect
+        ):
+            if self_baseline["relative_parity_pct"] >= 95.0 and parity_pct >= self_baseline["parity_pct"] - 2.0:
+                verdict = "READY_TO_SWITCH" if compared >= min_ready else "LOW_SAMPLE"
+            elif self_baseline["relative_parity_pct"] >= 85.0 or parity_pct >= 85.0:
+                verdict = "REVIEW_DIVERGENCES"
+            else:
+                verdict = "DO_NOT_SWITCH"
         elif parity_pct >= 85.0 or (needs_review > 0 and diverged == 0 and errors == 0 and incompatible == 0):
             verdict = "REVIEW_DIVERGENCES"
         else:
@@ -1381,7 +1463,14 @@ class CaptureStore:
 
         verdict_parts: List[str] = []
         if compared > 0:
-            verdict_parts.append(f"Correct {matched}/{compared} ({parity_pct:.1f}%)")
+            if is_self_baseline:
+                verdict_parts.append(f"Primary self A/A {matched}/{compared} ({parity_pct:.1f}%)")
+            else:
+                verdict_parts.append(f"Correct {matched}/{compared} ({parity_pct:.1f}%)")
+            if self_baseline is not None and self_baseline["relative_parity_pct"] is not None:
+                verdict_parts.append(
+                    f"vs Primary A/A {self_baseline['parity_pct']:.1f}% ({self_baseline['relative_parity_pct']:.1f}% of ceiling)"
+                )
             if needs_review > 0:
                 verdict_parts.append(f"{needs_review} needs review")
             if queued_count > 0:
@@ -1409,10 +1498,29 @@ class CaptureStore:
 
         sorted_clusters = sorted(clusters.values(), key=lambda x: x["count"], reverse=True)
 
+        self_baseline_hint: Optional[str] = None
+        if (
+            not is_self_baseline
+            and self_baseline is None
+            and compared > 0
+            and parity_pct < 95.0
+            and any(
+                ft in clusters
+                for ft in ("unexpected_tool_call", "tool_call_count_mismatch", "wrong_tool_name", "tool_action_diff")
+            )
+        ):
+            self_baseline_hint = (
+                "Agentic tool turns can vary even for the same model — run `quantserve replay --self-baseline` "
+                "(or click A/A Self-Baseline in Studio) to measure Primary's own consistency ceiling."
+            )
+
         return {
             "total_captures": total_captures,
             "active_candidate": active_label,
             "candidate_labels": labels,
+            "is_self_baseline": is_self_baseline,
+            "self_baseline": self_baseline,
+            "self_baseline_hint": self_baseline_hint,
             "compared": compared,
             "matched": matched,
             "slow_matches": slow_matches,

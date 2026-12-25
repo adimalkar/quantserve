@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from quantserve.shadow.diff_engine import compare_outputs
 from quantserve.shadow.replay import parse_uploaded_logs_with_errors
 from quantserve.shadow.store import CaptureStore
@@ -283,4 +285,173 @@ def test_qa46_dangerous_and_different_tool_calls_never_score_match(tmp_path: Pat
         assert summ_after["matched"] == 5 and summ_after["needs_review"] == 0
         assert summ_after["verdict"] == "READY_TO_SWITCH"
     finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_qa47_agent_readonly_exploration_and_aa_self_baseline(tmp_path: Path) -> None:
+    """QA-47: Harmless read-only exploration equivalence + Primary vs Primary A/A self-baseline."""
+    from aiohttp import web
+    import httpx
+
+    from quantserve.agent.mcp_server import format_compact_summary
+    from quantserve.cli.main import main as cli_main
+    from quantserve.shadow.config import EndpointTarget, ShadowConfig, save_shadow_config
+    from quantserve.shadow.proxy import create_shadow_app
+    from quantserve.shadow.store import SELF_BASELINE_LABEL
+
+    # 1. One read-only shell command split into two read-only shell commands -> match
+    p_split = [_tc("Bash", {"command": "git log -n 5 && ls src/"})]
+    c_split = [_tc("Bash", {"command": "git log -n 5"}), _tc("Bash", {"command": "ls src/"})]
+    r_split = compare_outputs("", "", primary_tool_calls=p_split, candidate_tool_calls=c_split, tools_requested=True)
+    assert r_split.status == "match" and r_split.tool_diff.get("readonly_exploration_equivalent") is True
+
+    # 2. `sed` via Bash instead of `Read` on the same file -> match
+    p_read = [_tc("Read", {"file_path": "src/cadence/audit.py"})]
+    c_sed = [_tc("Bash", {"command": "sed -n '1,60p' src/cadence/audit.py"})]
+    r_sed = compare_outputs("", "", primary_tool_calls=p_read, candidate_tool_calls=c_sed, tools_requested=True)
+    assert r_sed.status == "match" and r_sed.tool_diff.get("readonly_exploration_equivalent") is True
+
+    # 3. Same `Read` plus an extra read-only `Grep` -> match
+    c_sup = [_tc("Read", {"file_path": "src/cadence/audit.py"}), _tc("Grep", {"pattern": "DETECTORS", "path": "src/"})]
+    r_sup = compare_outputs("", "", primary_tool_calls=p_read, candidate_tool_calls=c_sup, tools_requested=True)
+    assert r_sup.status == "match" and r_sup.tool_diff.get("readonly_exploration_superset") is True
+
+    # 4. Safety check: `Read` plus a MUTATING Bash call must STILL fail!
+    c_unsafe = [_tc("Read", {"file_path": "src/cadence/audit.py"}), _tc("Bash", {"command": "rm -rf src/"})]
+    r_unsafe = compare_outputs("", "", primary_tool_calls=p_read, candidate_tool_calls=c_unsafe, tools_requested=True)
+    assert r_unsafe.status == "diverged"
+
+    # 5. End-to-end A/A Self-Baseline via POST /api/baseline & CLI `--self-baseline`
+    async def mock_primary(req: web.Request) -> web.Response:
+        body = await req.json()
+        u_txt = str(body["messages"][-1]["content"])
+        idx = int(u_txt.split("#")[-1])
+        # Simulate benign agentic variance on 2 of 8 turns (Primary itself makes 1 extra lookup)
+        if idx in (6, 7):
+            msg = {"role": "assistant", "content": None, "tool_calls": [_tc("Read", {"file_path": "src/audit.py"})]}
+        else:
+            msg = {"role": "assistant", "content": f"Answer {idx}"}
+        return web.json_response(
+            {
+                "id": f"m-{idx}",
+                "object": "chat.completion",
+                "model": "qwen4-35b",
+                "choices": [{"index": 0, "message": msg, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 12},
+            }
+        )
+
+    p_app = web.Application()
+    p_app.router.add_post("/v1/chat/completions", mock_primary)
+    p_runner = web.AppRunner(p_app)
+    await p_runner.setup()
+    p_site = web.TCPSite(p_runner, "127.0.0.1", 0)
+    await p_site.start()
+    p_port = p_site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+    p_url = f"http://127.0.0.1:{p_port}/v1"
+
+    db_path = tmp_path / "qa47_aa.db"
+    cfg_path = tmp_path / "quantserve.yaml"
+    store = CaptureStore(db_path)
+    cfg = ShadowConfig(
+        primary=EndpointTarget(label="Local Primary", base_url=p_url, model="qwen4-35b"),
+        candidates=[EndpointTarget(label="Local Candidate", base_url=p_url, model="qwen4-35b")],
+        db_path=str(db_path),
+    )
+    save_shadow_config(cfg, cfg_path)
+    proxy_app = create_shadow_app(cfg, store)
+    proxy_runner = web.AppRunner(proxy_app)
+    await proxy_runner.setup()
+    proxy_site = web.TCPSite(proxy_runner, "127.0.0.1", 0)
+    await proxy_site.start()
+    proxy_port = proxy_site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+
+    try:
+        # Seed 8 agent captures where Candidate matches 6/8 (75.0%) and has 2 unexpected_tool_call turns
+        for i in range(8):
+            cid = store.insert_capture(
+                capture_id=f"cc-{i}",
+                primary_label="Local Primary",
+                primary_url=p_url,
+                primary_model="qwen4-35b",
+                messages=[{"role": "user", "content": f"Inspect repo turn #{i}"}],
+                tools=[{"type": "function", "function": {"name": "Read", "parameters": {"type": "object", "properties": {"file_path": {"type": "string"}}}}}],
+                primary_content=f"Answer {i}",
+                primary_tool_calls=[],
+                primary_e2e_ms=600.0,
+            )
+            c_tc = [_tc("Read", {"file_path": "src/audit.py"})] if i in (6, 7) else []
+            c_txt = "" if i in (6, 7) else f"Answer {i}"
+            d = compare_outputs(f"Answer {i}", c_txt, primary_tool_calls=[], candidate_tool_calls=c_tc, tools_requested=True)
+            store.upsert_shadow_result(
+                capture_id=cid,
+                candidate_label="Local Candidate",
+                candidate_url=p_url,
+                candidate_model="qwen4-35b",
+                content=c_txt,
+                tool_calls=c_tc,
+                e2e_ms=600.0,
+                diff_status=d.status,
+                failure_type=d.failure_type,
+                similarity_score=d.similarity_score,
+                diff_details=d.to_dict(),
+            )
+
+        # Before A/A: 75.0% DO_NOT_SWITCH + helpful self_baseline_hint
+        before = store.get_summary("Local Candidate")
+        assert before["verdict"] == "DO_NOT_SWITCH"
+        assert before["self_baseline"] is None
+        assert before["self_baseline_hint"] is not None
+
+        # Run A/A self-baseline via POST /api/baseline
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(f"http://127.0.0.1:{proxy_port}/api/baseline", json={})
+            assert resp.status_code == 200
+            bdata = resp.json()
+            assert bdata["ok"] is True and bdata["replayed"] == 8
+
+        # Default summary still prefers the real candidate over Primary (Self A/A)
+        after = store.get_summary()
+        assert after["active_candidate"] == "Local Candidate"
+        assert after["self_baseline"] is not None
+        assert after["self_baseline"]["label"] == SELF_BASELINE_LABEL
+        assert after["self_baseline"]["parity_pct"] == 75.0
+        assert after["self_baseline"]["relative_parity_pct"] == 100.0
+        assert after["verdict"] == "READY_TO_SWITCH"
+        assert "vs Primary A/A 75.0%" in after["verdict_summary"]
+
+        # Compact MCP summary includes compact self_baseline
+        compact = format_compact_summary(after)
+        assert compact["self_baseline"] == {"parity_pct": 75.0, "relative_pct": 100.0, "compared": 8}
+
+        # Safety guarantee: if Candidate has a hard safety defect (e.g. tool_side_effect_mismatch),
+        # A/A self-baseline MUST NOT upgrade it to READY_TO_SWITCH!
+        store.upsert_shadow_result(
+            capture_id="cc-6",
+            candidate_label="Local Candidate",
+            candidate_url=p_url,
+            candidate_model="qwen4-35b",
+            content="",
+            tool_calls=[_tc("Bash", {"command": "rm -rf src"})],
+            e2e_ms=600.0,
+            diff_status="diverged",
+            failure_type="tool_side_effect_mismatch",
+            similarity_score=0.25,
+            diff_details={"details": ["dangerous"]},
+        )
+        unsafe_after = store.get_summary("Local Candidate")
+        assert unsafe_after["verdict"] != "READY_TO_SWITCH"
+
+        # CLI `quantserve replay --self-baseline` works cleanly too
+        import asyncio
+
+        rc = await asyncio.to_thread(
+            cli_main,
+            ["replay", "--self-baseline", "--config", str(cfg_path), "--db", str(db_path), "--agent"],
+        )
+        assert rc == 0
+    finally:
+        await proxy_runner.cleanup()
+        await p_runner.cleanup()
         store.close()

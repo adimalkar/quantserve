@@ -20,6 +20,7 @@ from quantserve.cli.commands import (
     cmd_plan,
     cmd_replay,
     cmd_skill,
+    cmd_split,
     cmd_status,
     cmd_task,
     cmd_ui,
@@ -160,6 +161,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_br.add_argument("--agent", action="store_true", help="Emit compact JSON for coding agents")
     p_br.add_argument("--json", action="store_true", help="Emit full JSON output")
     p_br.set_defaults(func=cmd_bridge)
+
+    # 8a2. split (Verified Workflow Split — deterministic per-workflow offload + 5% shadow verify + auto-revert)
+    p_sp = sub.add_parser("split", help="Inspect or enable Verified Workflow Split (offload only 100%-parity workflows with 5% shadow auto-revert)")
+    p_sp.add_argument("--candidate", type=str, default=None, help="Candidate label to evaluate/offload")
+    p_sp.add_argument("--apply", action="store_true", help="Offload all 100%-parity verified workflows and save rules to quantserve.yaml")
+    p_sp.add_argument("--disable", action="store_true", help="Disable Verified Workflow Split (route all workflows back to Primary)")
+    p_sp.add_argument("--workflow", type=str, default=None, help="Single workflow ID (wf_...) to toggle")
+    p_sp.add_argument("--enable", action="store_true", help="Enable the specified --workflow")
+    p_sp.add_argument("--min-samples", type=int, default=None, help="Minimum compared samples required before offloading (default: 4)")
+    p_sp.add_argument("--min-parity", type=float, default=None, help="Minimum parity %% required (default: 100.0)")
+    p_sp.add_argument("--shadow-rate", type=float, default=None, help="Background shadow verification rate on offloaded workflows (default: 0.05)")
+    p_sp.add_argument("--monthly-volume", type=int, default=None, help="Monthly request volume for savings projection")
+    p_sp.add_argument("--demo", action="store_true", help="Preload interactive demo dataset if database is empty")
+    p_sp.add_argument("--db", type=str, default=None, help="SQLite capture database path")
+    p_sp.add_argument("--config", type=str, default=None, help="Path to quantserve.yaml")
+    p_sp.add_argument("--agent", action="store_true", help="Emit compact JSON digest for coding agents")
+    p_sp.add_argument("--json", action="store_true", help="Emit full JSON output")
+    p_sp.set_defaults(func=cmd_split)
 
     # 8b. task (per-session canary & agent task outcomes)
     p_task = sub.add_parser("task", help="List agent sessions or mark task-level pass/fail outcomes")

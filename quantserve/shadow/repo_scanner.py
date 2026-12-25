@@ -610,15 +610,17 @@ _SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$")
 
 
 def is_repo_url_like(raw: str) -> bool:
-    """Return True if `raw` looks like a remote HTTPS git URL or GitHub `owner/repo` shorthand."""
+    """Return True if `raw` looks like a remote Git URL or GitHub `owner/repo` shorthand (pure string check)."""
     s = (raw or "").strip()
     if not s:
         return False
     low = s.lower()
     if low.startswith(("https://", "http://", "git://", "ssh://", "file://", "ext::")):
         return True
-    if _SHORTHAND_REPO_RE.match(s) and not Path(s).expanduser().exists():
-        return True
+    if _SHORTHAND_REPO_RE.match(s):
+        owner, repo = s.split("/", 1)
+        if owner not in {".", ".."} and repo not in {".", ".."}:
+            return True
     return False
 
 

@@ -661,7 +661,7 @@ def cmd_scan(args: Any) -> int:
     raw_target = str(getattr(args, "path", ".") or ".").strip()
     remote_meta: dict[str, Any] = {}
     include_agent_sessions = not bool(getattr(args, "no_agent_sessions", False))
-    if is_repo_url_like(raw_target):
+    if not Path(raw_target).expanduser().is_dir() and is_repo_url_like(raw_target):
         cloned_dir, remote_meta = clone_or_update_repo_url(raw_target, ref=getattr(args, "ref", None))
         scan_target: str | Path = cloned_dir
         include_agent_sessions = False

@@ -1976,7 +1976,7 @@
           _sseRetryTimer = setTimeout(() => {
             _sseRetryTimer = null;
             connectLiveEvents();
-          }, 3000);
+          }, 1500);
         }
       };
     } catch {}

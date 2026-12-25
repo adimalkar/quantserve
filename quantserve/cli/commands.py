@@ -2,13 +2,16 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 from pathlib import Path
 import shutil
+import socket
+import sys
 import threading
 import time
-from typing import Any, List
+from typing import Any, Callable, Dict, List, Mapping, Optional
 import webbrowser
 
 from aiohttp import web
@@ -57,7 +60,7 @@ from quantserve.shadow.config import (
 )
 from quantserve.shadow.demo_data import load_demo_dataset
 from quantserve.shadow.judge import run_judge_on_ambiguous
-from quantserve.shadow.proxy import create_shadow_app
+from quantserve.shadow.proxy import STATE_KEY, create_shadow_app
 from quantserve.shadow.replay import parse_uploaded_logs, replay_captures
 from quantserve.shadow.repo_scanner import (
     run_codebase_scan_comparison,
@@ -76,6 +79,106 @@ console = Console()
 # v2 Tri-Surface Commands: UI + Shadow Proxy, Init, Status, Inspect, Replay, MCP, Skill
 # =============================================================================
 
+_CI_ENV_VARS = (
+    "CI",
+    "GITHUB_ACTIONS",
+    "GITLAB_CI",
+    "JENKINS_URL",
+    "BUILDKITE",
+    "CIRCLECI",
+    "TF_BUILD",
+    "CODEBUILD_BUILD_ID",
+    "TRAVIS",
+    "CONTINUOUS_INTEGRATION",
+)
+_SSH_ENV_VARS = ("SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY")
+_FALSY_ENV_VALUES = frozenset({"", "0", "false", "no", "off"})
+
+
+def should_auto_open_browser(
+    cfg: ShadowConfig,
+    no_open_flag: bool = False,
+    *,
+    env: Optional[Mapping[str, str]] = None,
+    stdin_isatty: Optional[bool] = None,
+    stdout_isatty: Optional[bool] = None,
+    platform: Optional[str] = None,
+) -> bool:
+    """Decide whether `quantserve` should auto-open a Studio browser tab (QA-66)."""
+    if no_open_flag or not getattr(cfg, "open_browser", True):
+        return False
+    cur_env = os.environ if env is None else env
+    for key in _CI_ENV_VARS:
+        val = str(cur_env.get(key) or "").strip().lower()
+        if val not in _FALSY_ENV_VALUES:
+            return False
+    for key in _SSH_ENV_VARS:
+        if str(cur_env.get(key) or "").strip():
+            return False
+    in_tty = sys.stdin.isatty() if stdin_isatty is None else bool(stdin_isatty)
+    out_tty = sys.stdout.isatty() if stdout_isatty is None else bool(stdout_isatty)
+    if not (in_tty and out_tty):
+        return False
+    plat = sys.platform if platform is None else platform
+    if plat.startswith("linux") and not (cur_env.get("DISPLAY") or cur_env.get("WAYLAND_DISPLAY")):
+        return False
+    return True
+
+
+def _is_addr_in_use_error(exc: OSError) -> bool:
+    return exc.errno in {errno.EADDRINUSE, 10048}
+
+
+def _check_port_available(host: str, port: int) -> None:
+    """Verify `(host, port)` can be bound before printing startup banners or opening a browser (QA-67)."""
+    if not port:
+        return
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return
+    for family, socktype, proto, _canon, sockaddr in infos:
+        sock = socket.socket(family, socktype, proto)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(sockaddr)
+            return
+        except OSError as exc:
+            if _is_addr_in_use_error(exc):
+                raise
+        finally:
+            sock.close()
+
+
+def _open_browser_when_idle(
+    ui_url: str,
+    state: Any,
+    stop_event: threading.Event,
+    *,
+    wait_s: float = 3.4,
+    poll_s: float = 0.15,
+    open_fn: Optional[Callable[[str], Any]] = None,
+) -> bool:
+    """Wait briefly for an already-open Studio tab to reconnect via SSE/polling before opening a new tab (QA-66)."""
+    deadline = time.monotonic() + max(0.0, wait_s)
+    while True:
+        if stop_event.is_set():
+            return False
+        if state is not None and state.has_ui_client():
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        stop_event.wait(min(poll_s, remaining))
+    if stop_event.is_set() or (state is not None and state.has_ui_client()):
+        return False
+    try:
+        (open_fn or webbrowser.open)(ui_url)
+        return True
+    except Exception:
+        return False
+
+
 def cmd_ui(args: Any) -> int:
     """Launch the unified Local Web UI + Drop-In OpenAI Shadow Proxy."""
     cfg_path = Path(args.config) if getattr(args, "config", None) else DEFAULT_CONFIG_PATH
@@ -87,13 +190,26 @@ def cmd_ui(args: Any) -> int:
     if getattr(args, "db", None):
         cfg.db_path = args.db
 
+    ui_url = f"http://{cfg.host}:{cfg.port}"
+    proxy_url = f"{ui_url}/v1"
+
+    try:
+        _check_port_available(cfg.host, cfg.port)
+    except OSError as exc:
+        if _is_addr_in_use_error(exc):
+            print(
+                f"Port {cfg.port} is already in use. Is QuantServe already running at {ui_url}? Use --port to pick another.",
+                file=sys.stderr,
+            )
+            return 1
+        raise
+
     store = CaptureStore(cfg.db_path)
     if getattr(args, "demo", False):
         load_demo_dataset(store)
 
     app = create_shadow_app(config=cfg, store=store, config_path=cfg_path)
-    ui_url = f"http://{cfg.host}:{cfg.port}"
-    proxy_url = f"{ui_url}/v1"
+    state = app[STATE_KEY]
 
     info = Table(show_header=False, box=None)
     info.add_column("k", style="bold cyan")
@@ -113,20 +229,28 @@ def cmd_ui(args: Any) -> int:
     )
     console.print(Panel(info, title="QuantServe Studio & Shadow Proxy", border_style="cyan"))
 
-    if not getattr(args, "no_open", False):
-        def _open_browser() -> None:
-            time.sleep(0.6)
-            try:
-                webbrowser.open(ui_url)
-            except Exception:
-                pass
-        threading.Thread(target=_open_browser, daemon=True).start()
+    stop_event = threading.Event()
+    if should_auto_open_browser(cfg, no_open_flag=bool(getattr(args, "no_open", False))):
+        threading.Thread(
+            target=_open_browser_when_idle,
+            args=(ui_url, state, stop_event),
+            daemon=True,
+        ).start()
 
     try:
         web.run_app(app, host=cfg.host, port=cfg.port, print=None)
     except KeyboardInterrupt:
         pass
+    except OSError as exc:
+        if _is_addr_in_use_error(exc):
+            print(
+                f"Port {cfg.port} is already in use. Is QuantServe already running at {ui_url}? Use --port to pick another.",
+                file=sys.stderr,
+            )
+            return 1
+        raise
     finally:
+        stop_event.set()
         store.close()
     return 0
 

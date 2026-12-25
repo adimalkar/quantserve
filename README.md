@@ -51,6 +51,9 @@ uvx quantserve --demo
 # Or install via pip:
 pip install quantserve
 quantserve --demo
+
+# Headless / server mode (never auto-open browser; or set `open_browser: false` in quantserve.yaml):
+quantserve --no-open
 ```
 
 <details>
@@ -427,7 +430,7 @@ quantserve status --min-parity 95.0
 
 | Command | What It Does |
 | :--- | :--- |
-| `quantserve` (or `quantserve ui` / `--demo`) | Launch Local Web Studio UI + Shadow/Canary Proxy (`:8080`, or preloaded demo with `--demo`) |
+| `quantserve` (or `quantserve ui` / `--demo` / `--no-open`) | Launch Local Web Studio UI + Shadow/Canary Proxy (`:8080`, `--no-open` or `open_browser: false` in `quantserve.yaml` disables browser tab auto-open) |
 | `quantserve init` | Auto-discover local LLM servers & write `quantserve.yaml` |
 | `quantserve status --agent` | ~150-token verdict, savings, task outcomes, and failure clusters (`--min-parity` for CI) |
 | `quantserve inspect <id> --agent` | ~200-token single-request Primary vs. Candidate diff |

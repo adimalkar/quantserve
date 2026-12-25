@@ -419,6 +419,7 @@ html, body {
 .row-id { font-family: var(--mono); font-size: 11px; color: var(--muted); display: flex; align-items: center; gap: 6px; }
 .status-dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
 .status-dot.match { background: var(--green); }
+.status-dot.needs_review { background: var(--blue, #38bdf8); }
 .status-dot.diverged { background: var(--amber); }
 .status-dot.error { background: var(--red); }
 .row-prompt {
@@ -444,6 +445,7 @@ html, body {
   border-radius: 999px;
 }
 .status-badge.match { background: var(--green-bg); color: var(--green); }
+.status-badge.needs_review { background: rgba(56, 189, 248, 0.16); color: #38bdf8; }
 .status-badge.diverged { background: var(--amber-bg); color: var(--amber); }
 .status-badge.incompatible { background: rgba(245, 158, 11, 0.22); color: #fbbf24; }
 .status-badge.untested { background: rgba(148, 163, 184, 0.16); color: var(--muted); }

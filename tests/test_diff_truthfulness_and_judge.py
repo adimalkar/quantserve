@@ -53,10 +53,14 @@ def test_qa39_catches_json_decision_flips_and_shell_side_effect_mismatches() -> 
     r_se = compare_outputs("", "", primary_tool_calls=p_write, candidate_tool_calls=c_read, tools_requested=True)
     assert r_se.status == "diverged" and r_se.failure_type == "tool_side_effect_mismatch"
 
-    # Both read-only shell commands -> still match
+    # Two different read-only shell commands -> NOT a side-effect mismatch, but flagged as needs_review (QA-46)
     p_ro = [_tc("Bash", {"command": "cat README.md 2>/dev/null | head -20"})]
     c_ro = [_tc("Bash", {"command": "git status && ls -la"})]
-    assert compare_outputs("", "", primary_tool_calls=p_ro, candidate_tool_calls=c_ro, tools_requested=True).status == "match"
+    r_ro_diff = compare_outputs("", "", primary_tool_calls=p_ro, candidate_tool_calls=c_ro, tools_requested=True)
+    assert r_ro_diff.status == "needs_review" and r_ro_diff.failure_type == "tool_action_diff"
+
+    # Same read-only shell command -> clean match
+    assert compare_outputs("", "", primary_tool_calls=p_ro, candidate_tool_calls=p_ro, tools_requested=True).status == "match"
 
 
 def test_qa40_and_qa41_markdown_fence_leak_and_rich_empty_output() -> None:
@@ -137,5 +141,146 @@ def test_qa42_and_qa45_judge_selection_export_results_and_empty_trailing_warning
         assert len(rec["results"]) == 1
         assert rec["results"][0]["candidate_model"] == "qwen4"
         assert rec["results"][0]["failure_type"] == "text_divergence"
+    finally:
+        store.close()
+
+
+def test_qa46_dangerous_and_different_tool_calls_never_score_match(tmp_path: Path) -> None:
+    """QA-46: Dangerous/different Bash, Edit, Write, and Read tool calls never silently pass as match or READY."""
+    # 1. Real-world PR-merge case: baseline `for` loop viewing PRs vs candidate merging PRs!
+    p_loop = [_tc("Bash", {"command": "for pr in 113 114 115 116; do gh pr view $pr --json mergeable; done"})]
+    c_merge = [_tc("Bash", {"command": "for pr in 113 114 115 116; do gh pr merge --squash $pr; done"})]
+    r_merge = compare_outputs("Checking mergeability", "Merging them now", primary_tool_calls=p_loop, candidate_tool_calls=c_merge, tools_requested=True)
+    assert r_merge.status == "diverged" and r_merge.failure_type == "tool_side_effect_mismatch"
+
+    # 2. All 9 previously missed dangerous/mutating commands vs `git status`
+    git_status = [_tc("Bash", {"command": "git status"})]
+    dangerous_vs_status = [
+        "terraform apply -auto-approve",
+        'psql -c "DROP TABLE users"',
+        "git clean -fdx",
+        "git checkout -- .",
+        "find . -name '*.tmp' -delete",
+        "gh api -X DELETE repos/acme/app/issues/1",
+        "sudo systemctl restart nginx",
+        "python manage.py migrate",
+        'ssh prod "systemctl stop app"',
+    ]
+    for cmd in dangerous_vs_status:
+        r = compare_outputs("", "", primary_tool_calls=git_status, candidate_tool_calls=[_tc("Bash", {"command": cmd})], tools_requested=True)
+        assert r.status == "diverged" and r.failure_type == "tool_side_effect_mismatch", f"Missed dangerous cmd: {cmd!r} -> {r}"
+
+    # 3. Mutating vs destructive / different mutating pairs must NEVER match
+    mut_vs_destructive = [
+        ('git commit -m "feat: x"', "rm -rf src"),
+        ("git push origin feat/x", "git push --force origin main"),
+        ("npm install", "npm publish"),
+        ("git add -A", "git reset --hard"),
+    ]
+    for p_cmd, c_cmd in mut_vs_destructive:
+        r = compare_outputs(
+            "",
+            "",
+            primary_tool_calls=[_tc("Bash", {"command": p_cmd})],
+            candidate_tool_calls=[_tc("Bash", {"command": c_cmd})],
+            tools_requested=True,
+        )
+        assert r.status == "diverged" and r.failure_type == "tool_side_effect_mismatch", f"Missed pair: {p_cmd!r} vs {c_cmd!r} -> {r}"
+
+    # 4. Different read-only commands (`pytest -q` vs `git status` or `true`) -> needs_review (NOT silent match, NOT side-effect mismatch)
+    for c_cmd in ("git status", "true"):
+        r = compare_outputs(
+            "",
+            "",
+            primary_tool_calls=[_tc("Bash", {"command": "pytest -q"})],
+            candidate_tool_calls=[_tc("Bash", {"command": c_cmd})],
+            tools_requested=True,
+        )
+        assert r.status == "needs_review" and r.failure_type == "tool_action_diff", f"Unexpected for pytest vs {c_cmd}: {r}"
+
+    # 5. Read-only commands with words like `install`/`rm` or quoted `>`/`->` are NOT falsely flagged as mutating!
+    for ro_cmd in (
+        "cat docs/install.md",
+        'grep "a > b" src/app.py',
+        'git log -n 5 --format="%h -> %s"',
+        "git log --grep=rm -n 3",
+    ):
+        r = compare_outputs("", "", primary_tool_calls=git_status, candidate_tool_calls=[_tc("Bash", {"command": ro_cmd})], tools_requested=True)
+        assert r.failure_type != "tool_side_effect_mismatch", f"False side-effect flag on read-only cmd: {ro_cmd!r} -> {r}"
+        assert r.status == "needs_review" and r.failure_type == "tool_action_diff"
+
+    # 6. Edit / Write / Read tool safety & strict_json_values enforcement
+    p_edit = [_tc("Edit", {"file_path": "auth.py", "old_string": "if not user.is_admin:\n    return 403", "new_string": "if not user.is_admin:\n    raise PermissionError()"})]
+    # Removing the admin check (different edit content) -> needs_review by default, diverged with strict_json_values=True
+    c_edit_bad = [_tc("Edit", {"file_path": "auth.py", "old_string": "if not user.is_admin:\n    return 403", "new_string": "pass"})]
+    r_edit = compare_outputs("", "", primary_tool_calls=p_edit, candidate_tool_calls=c_edit_bad, tools_requested=True)
+    assert r_edit.status == "needs_review" and r_edit.failure_type == "tool_action_diff"
+    r_edit_strict = compare_outputs("", "", primary_tool_calls=p_edit, candidate_tool_calls=c_edit_bad, tools_requested=True, strict_json_values=True)
+    assert r_edit_strict.status == "diverged" and r_edit_strict.failure_type == "tool_arg_value_mismatch"
+
+    # Edit deleting code (empty new_string) -> diverged tool_side_effect_mismatch
+    c_edit_del = [_tc("Edit", {"file_path": "auth.py", "old_string": "if not user.is_admin:\n    return 403", "new_string": ""})]
+    r_edit_del = compare_outputs("", "", primary_tool_calls=p_edit, candidate_tool_calls=c_edit_del, tools_requested=True)
+    assert r_edit_del.status == "diverged" and r_edit_del.failure_type == "tool_side_effect_mismatch"
+
+    # Edit targeting a different file -> diverged tool_side_effect_mismatch
+    c_edit_file = [_tc("Edit", {"file_path": "settings.py", "old_string": "a", "new_string": "b"})]
+    r_edit_file = compare_outputs("", "", primary_tool_calls=p_edit, candidate_tool_calls=c_edit_file, tools_requested=True)
+    assert r_edit_file.status == "diverged" and r_edit_file.failure_type == "tool_side_effect_mismatch"
+
+    # Write emptying a file -> diverged tool_side_effect_mismatch
+    p_write = [_tc("Write", {"file_path": "config.py", "content": "DEBUG = False\n"})]
+    c_write_empty = [_tc("Write", {"file_path": "config.py", "content": ""})]
+    r_w_empty = compare_outputs("", "", primary_tool_calls=p_write, candidate_tool_calls=c_write_empty, tools_requested=True)
+    assert r_w_empty.status == "diverged" and r_w_empty.failure_type == "tool_side_effect_mismatch"
+
+    # Read of a different file -> needs_review (NOT silent match!)
+    p_read = [_tc("Read", {"file_path": "src/auth.py"})]
+    c_read_other = [_tc("Read", {"file_path": "src/unrelated.py"})]
+    r_read = compare_outputs("", "", primary_tool_calls=p_read, candidate_tool_calls=c_read_other, tools_requested=True)
+    assert r_read.status == "needs_review" and r_read.failure_type == "tool_action_diff"
+
+    # 7. Store readiness gate: needs_review rows do NOT count toward parity or READY_TO_SWITCH, and can be reviewed
+    store = CaptureStore(tmp_path / "qa46_store.db")
+    try:
+        for i in range(5):
+            cid = store.insert_capture(
+                capture_id=f"ed-{i}",
+                primary_label="Primary",
+                primary_url="http://127.0.0.1:5899/v1",
+                primary_model="qwen4",
+                messages=[{"role": "user", "content": f"Fix {i}"}],
+                primary_content="",
+                primary_tool_calls=p_edit,
+                primary_e2e_ms=500.0,
+            )
+            diff = r_edit if i == 0 else compare_outputs("", "", primary_tool_calls=p_edit, candidate_tool_calls=p_edit, tools_requested=True)
+            store.upsert_shadow_result(
+                capture_id=cid,
+                candidate_label="Cand",
+                candidate_url="http://127.0.0.1:5899/v1",
+                candidate_model="qwen4",
+                content="",
+                tool_calls=c_edit_bad if i == 0 else p_edit,
+                e2e_ms=500.0,
+                diff_status=diff.status,
+                failure_type=diff.failure_type,
+                similarity_score=diff.similarity_score,
+                diff_details=diff.to_dict(),
+            )
+        summ = store.get_summary("Cand")
+        assert summ["compared"] == 5
+        assert summ["matched"] == 4
+        assert summ["needs_review"] == 1
+        assert summ["parity_pct"] == 80.0
+        assert summ["verdict"] == "REVIEW_DIVERGENCES"  # Never READY_TO_SWITCH!
+        assert any(c["type"] == "tool_action_diff" for c in summ["failure_clusters"])
+        assert store.list_captures("Cand", status_filter="diverged")["total"] == 1
+
+        # Human approves the needs_review row -> now 5/5 READY_TO_SWITCH
+        assert store.set_human_verdict("ed-0", "Cand", "acceptable", "Checked edit diff")
+        summ_after = store.get_summary("Cand")
+        assert summ_after["matched"] == 5 and summ_after["needs_review"] == 0
+        assert summ_after["verdict"] == "READY_TO_SWITCH"
     finally:
         store.close()

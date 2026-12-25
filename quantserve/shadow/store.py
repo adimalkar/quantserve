@@ -1035,7 +1035,7 @@ class CaptureStore:
             }
 
             if status_filter and status_filter != "all":
-                if status_filter == "diverged" and eff_status not in {"diverged", "error", "incompatible"}:
+                if status_filter == "diverged" and eff_status not in {"diverged", "needs_review", "error", "incompatible"}:
                     continue
                 elif status_filter != "diverged" and eff_status != status_filter:
                     continue
@@ -1170,6 +1170,7 @@ class CaptureStore:
 
         matched = 0
         slow_matches = 0
+        needs_review = 0
         diverged = 0
         errors = 0
         incompatible = 0
@@ -1271,9 +1272,18 @@ class CaptureStore:
             ):
                 primary_zero_cost_remote_tokens += int(r["primary_prompt_tokens"] or 0) + int(r["primary_completion_tokens"] or 0)
 
-            if ft in {"broken_json", "missing_json_key", "json_type_mismatch", "json_value_mismatch"}:
+            if ft in {"broken_json", "missing_json_key", "json_type_mismatch", "json_value_mismatch", "json_decision_flip"}:
                 json_total += 1
-            if ft in {"wrong_tool_name", "tool_markup_leak", "tool_arg_mismatch"}:
+            if ft in {
+                "wrong_tool_name",
+                "tool_markup_leak",
+                "tool_arg_mismatch",
+                "tool_side_effect_mismatch",
+                "tool_arg_value_mismatch",
+                "unexpected_tool_call",
+                "missing_tool_call",
+                "tool_call_count_mismatch",
+            }:
                 tool_total += 1
 
             if eff == "match":
@@ -1289,6 +1299,8 @@ class CaptureStore:
                     and float(r["cand_e2e_ms"]) > float(r["primary_e2e_ms"]) * 2.0
                 ):
                     slow_matches += 1
+            elif eff == "needs_review":
+                needs_review += 1
             elif eff == "error":
                 errors += 1
             else:
@@ -1300,7 +1312,7 @@ class CaptureStore:
                 if len(bucket["sample_ids"]) < 3:
                     bucket["sample_ids"].append(str(r["capture_id"]))
 
-        compared = matched + diverged + errors
+        compared = matched + needs_review + diverged + errors
         parity_pct = round((matched / compared) * 100.0, 1) if compared > 0 else 0.0
         avg_p_cost = (sum(p_costs) / compared) if compared > 0 else 0.0
         avg_c_cost = (sum(c_costs) / compared) if compared > 0 else 0.0
@@ -1360,9 +1372,9 @@ class CaptureStore:
             verdict = "DO_NOT_SWITCH"
         elif compared == 0:
             verdict = "NO_DATA"
-        elif parity_pct >= 95.0 and errors == 0 and incompatible == 0:
+        elif parity_pct >= 95.0 and errors == 0 and incompatible == 0 and needs_review == 0:
             verdict = "READY_TO_SWITCH" if compared >= min_ready else "LOW_SAMPLE"
-        elif parity_pct >= 85.0:
+        elif parity_pct >= 85.0 or (needs_review > 0 and diverged == 0 and errors == 0 and incompatible == 0):
             verdict = "REVIEW_DIVERGENCES"
         else:
             verdict = "DO_NOT_SWITCH"
@@ -1370,6 +1382,8 @@ class CaptureStore:
         verdict_parts: List[str] = []
         if compared > 0:
             verdict_parts.append(f"Correct {matched}/{compared} ({parity_pct:.1f}%)")
+            if needs_review > 0:
+                verdict_parts.append(f"{needs_review} needs review")
             if queued_count > 0:
                 verdict_parts.append(f"{queued_count} queued")
             elif verdict == "LOW_SAMPLE":
@@ -1402,6 +1416,7 @@ class CaptureStore:
             "compared": compared,
             "matched": matched,
             "slow_matches": slow_matches,
+            "needs_review": needs_review,
             "diverged": diverged,
             "errors": errors,
             "incompatible": incompatible,

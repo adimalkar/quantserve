@@ -180,7 +180,7 @@ Even before you switch models, routing **OpenCode, Hermes Agent, Cline, Roo Code
 | :--- | :--- |
 | **`$0` Primary Re-billing** | Primary responses are captured once in SQLite; `quantserve replay` and `quantserve bridge` test new candidates without ever calling GPT-4o / Claude again. |
 | **SHA256 SQLite Cache** | Content-addressed `response_cache` serves repeated candidate prompts instantly at **`$0` / 0 tokens**. |
-| **`$0` Deterministic Diffs** | Catches broken JSON, missing keys, type mismatches, `<tool_call>` leaks, wrong tool names/args, refusal mismatches, and 2× latency spikes locally. |
+| **`$0` Deterministic Diffs** | Catches broken JSON, missing keys, type mismatches, decision flips, `<tool_call>` leaks, wrong tool names/args, dangerous shell/file side-effect mismatches, unreviewed tool-action diffs (`needs_review`), refusals, and 2× latency spikes locally. Set `strict_json_values: true` in `quantserve.yaml` to fail on any JSON or tool argument value difference. |
 | **Daily Spend Circuit-Breaker** | `max_daily_spend_usd` auto-pauses paid cloud shadow/judge calls when hit, while keeping `$0` local Ollama/vLLM mirroring unlimited. |
 | **3-Tool Thin MCP (~1.3K tok)** | Exposes only `quantserve_summary`, `quantserve_inspect`, and `quantserve_replay` with full annotations & `outputSchema` — 10×–30× smaller than typical 30–50 tool MCP servers. |
 

@@ -139,6 +139,8 @@
       );
     }
     const errLabel = s.errors === 1 ? "1 error" : `${s.errors} errors`;
+    const reviewCnt = Number(s.needs_review || 0);
+    const reviewPart = reviewCnt > 0 ? ` · ${reviewCnt} needs review` : "";
     const incompatCnt = Number(s.incompatible || 0);
     const incompatPart = incompatCnt > 0 ? ` · ${incompatCnt} incompatible` : "";
     const slowPart = s.slow_matches > 0 ? ` (${s.slow_matches} slow)` : "";
@@ -159,8 +161,8 @@
     const untestedPart = s.untested > 0 ? ` · ${s.untested} untested (${untestedReasonTxt})` : "";
     const queuedPart = queuedCnt > 0 ? ` · ${s.compared} tested · ${queuedCnt} queued` : "";
     $("kpi-sub-parity").textContent = queuedCnt > 0
-      ? `${s.compared} tested (${s.matched} matched${slowPart}, ${s.diverged} diverged${incompatPart}) · ${queuedCnt} queued${untestedPart}`
-      : `${s.matched}/${s.compared} matched${slowPart} · ${s.diverged} diverged · ${errLabel}${incompatPart}${untestedPart}${queuedPart}`;
+      ? `${s.compared} tested (${s.matched} matched${slowPart}${reviewPart}, ${s.diverged} diverged${incompatPart}) · ${queuedCnt} queued${untestedPart}`
+      : `${s.matched}/${s.compared} matched${slowPart}${reviewPart} · ${s.diverged} diverged · ${errLabel}${incompatPart}${untestedPart}${queuedPart}`;
 
     // 1-Click Auto-Bridge button / active badge
     const bridgeRow = $("kpi-bridge-row");
@@ -328,7 +330,7 @@
     });
 
     if (!state.selectedId && items.length > 0) {
-      const firstIssue = items.find((it) => it.diff_status === "diverged" || it.diff_status === "error");
+      const firstIssue = items.find((it) => it.diff_status === "diverged" || it.diff_status === "needs_review" || it.diff_status === "error");
       selectCapture((firstIssue || items[0]).id);
     }
   }

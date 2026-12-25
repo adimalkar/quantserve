@@ -336,6 +336,8 @@ def cmd_status(args: Any) -> int:
     breakdown = f"matched={summary['matched']}"
     if summary.get("slow_matches", 0) > 0:
         breakdown += f" ({summary['slow_matches']} slow)"
+    if summary.get("needs_review", 0) > 0:
+        breakdown += f" · needs_review={summary['needs_review']}"
     breakdown += f" · diverged={summary['diverged']} · errors={summary['errors']}"
     if summary.get("incompatible", 0) > 0:
         breakdown += f" · incompatible={summary['incompatible']}"

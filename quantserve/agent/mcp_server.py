@@ -288,6 +288,8 @@ def format_compact_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
         },
         "failure_clusters": summary.get("failure_clusters", [])[:6],
     }
+    if summary.get("needs_review", 0) > 0:
+        out["needs_review"] = int(summary["needs_review"])
     if summary.get("primary_pricing_unknown"):
         out["pricing_unknown"] = True
         out["pricing_note"] = summary.get("pricing_note")

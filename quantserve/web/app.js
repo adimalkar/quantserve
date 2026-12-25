@@ -113,6 +113,13 @@
       sel.innerHTML = labels.map((lbl) => `<option value="${esc(lbl)}"${lbl === state.candidate ? " selected" : ""}>${esc(lbl)}${esc(suffix)}</option>`).join("");
     }
 
+    const lbBtn = $("btn-leaderboard");
+    if (lbBtn) {
+      const lbCount = observed.length > 0 ? observed.length : configured.length;
+      lbBtn.classList.toggle("hidden", lbCount === 0);
+      lbBtn.textContent = lbCount > 1 ? `Leaderboard (${lbCount})` : "Leaderboard";
+    }
+
     // Toggle Empty State vs Workspace & downgrade Load Demo button once real traffic exists
     const sessTotal = (s.sessions && s.sessions.total_sessions) || 0;
     const hasData = (s.total_captures || 0) > 0 || sessTotal > 0;
@@ -416,6 +423,32 @@
     badge.textContent = cand ? cand.failure_type : (isQueued ? (qPos === 0 ? "running" : `queued (${qPos} ahead)`) : "pending");
     badge.className = `status-badge ${effStatus}`;
     $("detail-cache-badge").classList.toggle("hidden", !(cand && cand.from_cache));
+
+    // Per-Request Multi-Model Comparison Pills (when 2+ models evaluated on this capture)
+    const pillsEl = $("diff-model-pills");
+    const allCands = detail.candidates || [];
+    if (pillsEl) {
+      if (allCands.length > 1) {
+        pillsEl.classList.remove("hidden");
+        pillsEl.innerHTML = `<span class="mono-muted" style="font-size:11px;">Models on this request:</span>` + allCands.map((c) => {
+          const isAct = cand && c.label === cand.label;
+          const st = c.human_verdict === "acceptable" ? "match" : (c.human_verdict === "regression" ? "diverged" : c.diff_status);
+          const icon = st === "match" ? "✓" : (st === "needs_review" ? "?" : "✗");
+          return `<button type="button" class="model-diff-pill status-${esc(st)}${isAct ? " active" : ""}" data-diff-cand="${esc(c.label)}" title="${esc(c.model)} — ${esc(c.failure_type)}"><span class="mdp-icon">${icon}</span> ${esc(c.label)} <span class="mdp-ft">${esc(c.failure_type)}</span></button>`;
+        }).join("");
+        pillsEl.querySelectorAll("[data-diff-cand]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            state.candidate = btn.dataset.diffCand;
+            if ($("candidate-select")) $("candidate-select").value = state.candidate;
+            renderDetail(detail);
+            refreshAll();
+          });
+        });
+      } else {
+        pillsEl.classList.add("hidden");
+        pillsEl.innerHTML = "";
+      }
+    }
 
     // Diff Alerts
     const alerts = $("diff-alerts");
@@ -941,6 +974,10 @@
       inEl.dataset.autoPrice = "1";
       outEl.dataset.autoPrice = "1";
     }
+    if (side === "candidate") {
+      _syncActiveCandFromForm();
+      _renderCfgCandidateTabs();
+    }
     showToast(`Applied ${preset.name} preset — checking /v1/models…`);
     // Immediately query /v1/models so local servers (e.g. llama-swap) and configured cloud providers
     // populate the model dropdown & chips right away without overwriting real detected models.
@@ -1002,6 +1039,78 @@
     }
   }
 
+  // Multi-Candidate Config Editor State
+  let _cfgCandidates = [];
+  let _cfgActiveCandIdx = 0;
+
+  function _readCandidateForm() {
+    const parseOptNum = (id) => {
+      const el = $(id);
+      if (!el || el.value === "" || el.value === null) return null;
+      const n = Number(el.value);
+      return Number.isFinite(n) && n >= 0 ? n : null;
+    };
+    const existing = _cfgCandidates[_cfgActiveCandIdx] || {};
+    return {
+      ...existing,
+      label: $("cfg-c-label").value.trim() || `Candidate ${_cfgActiveCandIdx + 1}`,
+      base_url: $("cfg-c-url").value.trim(),
+      model: $("cfg-c-model").value.trim(),
+      api_key_env: $("cfg-c-env").value.trim(),
+      input_price_per_1m: parseOptNum("cfg-c-in-price"),
+      output_price_per_1m: parseOptNum("cfg-c-out-price"),
+      max_concurrency: $("cfg-c-concurrency") && $("cfg-c-concurrency").value ? Number($("cfg-c-concurrency").value) : null,
+    };
+  }
+
+  function _syncActiveCandFromForm() {
+    if (_cfgCandidates.length && _cfgActiveCandIdx >= 0 && _cfgActiveCandIdx < _cfgCandidates.length) {
+      _cfgCandidates[_cfgActiveCandIdx] = _readCandidateForm();
+    }
+  }
+
+  function _loadCandidateIntoForm(idx) {
+    _cfgActiveCandIdx = Math.max(0, Math.min(idx, Math.max(0, _cfgCandidates.length - 1)));
+    const c = _cfgCandidates[_cfgActiveCandIdx] || {};
+    if ($("cfg-c-preset")) $("cfg-c-preset").value = "";
+    if ($("test-candidate-status")) $("test-candidate-status").textContent = "";
+    renderModelChips("candidate", [], "");
+    $("cfg-c-label").value = c.label || "";
+    $("cfg-c-url").value = c.base_url || "";
+    $("cfg-c-model").value = c.model || "";
+    $("cfg-c-env").value = c.api_key_env || "";
+    const cLocal = /^https?:\/\/(127\.0\.0\.1|localhost)/i.test(c.base_url || "");
+    const cCat = cLocal ? [0, 0] : lookupCatalogPrice(c.model || "");
+    $("cfg-c-in-price").value = c.input_price_per_1m ?? (cCat ? cCat[0] : "");
+    $("cfg-c-out-price").value = c.output_price_per_1m ?? (cCat ? cCat[1] : "");
+    $("cfg-c-label").dataset.autoLabel = (!c.label || /\([^)]+\)\s*$/.test(c.label)) ? "1" : "0";
+    $("cfg-c-label").dataset.providerPrefix = (c.label || "Candidate").replace(/\s*\([^)]*\)\s*$/, "").trim();
+    $("cfg-c-in-price").dataset.autoPrice = c.input_price_per_1m == null ? "1" : "0";
+    $("cfg-c-out-price").dataset.autoPrice = c.output_price_per_1m == null ? "1" : "0";
+    if ($("cfg-c-concurrency")) $("cfg-c-concurrency").value = c.max_concurrency ?? "";
+    _renderCfgCandidateTabs();
+  }
+
+  function _renderCfgCandidateTabs() {
+    const tabsEl = $("cfg-cand-tabs");
+    const delBtn = $("btn-cfg-del-cand");
+    if (delBtn) delBtn.disabled = _cfgCandidates.length <= 1;
+    if (!tabsEl) return;
+    tabsEl.innerHTML = _cfgCandidates.map((c, idx) => {
+      const name = (c.label || c.model || `Model ${idx + 1}`).trim();
+      const shortName = name.length > 22 ? `${name.slice(0, 20)}…` : name;
+      return `<button type="button" class="cand-tab-chip${idx === _cfgActiveCandIdx ? " active" : ""}" data-cand-idx="${idx}" title="${esc(name)}">${idx + 1}. ${esc(shortName)}</button>`;
+    }).join("");
+    tabsEl.querySelectorAll("[data-cand-idx]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nextIdx = Number(btn.dataset.candIdx);
+        if (nextIdx === _cfgActiveCandIdx) return;
+        _syncActiveCandFromForm();
+        _loadCandidateIntoForm(nextIdx);
+      });
+    });
+  }
+
   async function openConfigModal() {
     $("modal-config").classList.remove("hidden");
     if ($("test-primary-status")) $("test-primary-status").textContent = "";
@@ -1023,20 +1132,10 @@
       $("cfg-p-label").dataset.providerPrefix = (config.primary.label || "Primary").replace(/\s*\([^)]*\)\s*$/, "").trim();
       $("cfg-p-in-price").dataset.autoPrice = config.primary.input_price_per_1m == null ? "1" : "0";
       $("cfg-p-out-price").dataset.autoPrice = config.primary.output_price_per_1m == null ? "1" : "0";
-      const c0 = (config.candidates && config.candidates[0]) || {};
-      $("cfg-c-label").value = c0.label || "";
-      $("cfg-c-url").value = c0.base_url || "";
-      $("cfg-c-model").value = c0.model || "";
-      $("cfg-c-env").value = c0.api_key_env || "";
-      const cLocal = /^https?:\/\/(127\.0\.0\.1|localhost)/i.test(c0.base_url || "");
-      const cCat = cLocal ? [0, 0] : lookupCatalogPrice(c0.model);
-      $("cfg-c-in-price").value = c0.input_price_per_1m ?? (cCat ? cCat[0] : "");
-      $("cfg-c-out-price").value = c0.output_price_per_1m ?? (cCat ? cCat[1] : "");
-      $("cfg-c-label").dataset.autoLabel = /\([^)]+\)\s*$/.test(c0.label || "") ? "1" : "0";
-      $("cfg-c-label").dataset.providerPrefix = (c0.label || "Candidate").replace(/\s*\([^)]*\)\s*$/, "").trim();
-      $("cfg-c-in-price").dataset.autoPrice = c0.input_price_per_1m == null ? "1" : "0";
-      $("cfg-c-out-price").dataset.autoPrice = c0.output_price_per_1m == null ? "1" : "0";
-      if ($("cfg-c-concurrency")) $("cfg-c-concurrency").value = c0.max_concurrency ?? "";
+      _cfgCandidates = (config.candidates && config.candidates.length)
+        ? config.candidates.map((c) => ({ ...c }))
+        : [{ label: "Candidate (Local Ollama)", base_url: "http://127.0.0.1:11434/v1", model: "qwen2.5:14b", api_key_env: "" }];
+      _loadCandidateIntoForm(0);
       $("cfg-sample").value = config.sample_rate;
       if ($("cfg-timeout")) $("cfg-timeout").value = config.candidate_timeout_s ?? 120;
       $("cfg-canary").value = config.canary_weight ?? 0;
@@ -1088,6 +1187,8 @@
           $("cfg-c-env").value = "";
           $("cfg-c-in-price").value = "0";
           $("cfg-c-out-price").value = "0";
+          _syncActiveCandFromForm();
+          _renderCfgCandidateTabs();
           showToast(`Selected ${chip.dataset.name}: ${chip.dataset.model} as Candidate`);
         });
       });
@@ -1266,10 +1367,59 @@
     const n = Number(el.value);
     return Number.isFinite(n) && n >= 0 ? n : null;
   };
+  if ($("btn-cfg-add-cand")) {
+    $("btn-cfg-add-cand").addEventListener("click", () => {
+      _syncActiveCandFromForm();
+      _cfgCandidates.push({
+        label: `Candidate ${_cfgCandidates.length + 1}`,
+        base_url: "",
+        model: "",
+        api_key_env: "",
+        input_price_per_1m: null,
+        output_price_per_1m: null,
+        max_concurrency: null,
+      });
+      _loadCandidateIntoForm(_cfgCandidates.length - 1);
+      if ($("cfg-c-preset")) $("cfg-c-preset").focus();
+      showToast(`Added Candidate #${_cfgCandidates.length} — pick a preset or enter endpoint details`);
+    });
+  }
+  if ($("btn-cfg-del-cand")) {
+    $("btn-cfg-del-cand").addEventListener("click", () => {
+      if (_cfgCandidates.length <= 1) return;
+      _cfgCandidates.splice(_cfgActiveCandIdx, 1);
+      _loadCandidateIntoForm(Math.max(0, _cfgActiveCandIdx - 1));
+      showToast("Removed candidate");
+    });
+  }
+  if ($("cfg-c-label")) {
+    $("cfg-c-label").addEventListener("input", () => {
+      if (_cfgCandidates[_cfgActiveCandIdx]) {
+        _cfgCandidates[_cfgActiveCandIdx].label = $("cfg-c-label").value.trim();
+        _renderCfgCandidateTabs();
+      }
+    });
+  }
+
   $("btn-save-config").addEventListener("click", async () => {
     try {
+      _syncActiveCandFromForm();
       const pLabel = $("cfg-p-label").value.trim() || "Primary";
-      const cLabel = $("cfg-c-label").value.trim() || "Candidate";
+      const validCands = _cfgCandidates
+        .filter((c) => (c.base_url || "").trim() && (c.model || "").trim())
+        .map((c, idx) => ({
+          label: (c.label || "").trim() || `Candidate ${idx + 1}`,
+          base_url: (c.base_url || "").trim(),
+          model: (c.model || "").trim(),
+          api_key_env: (c.api_key_env || "").trim(),
+          input_price_per_1m: c.input_price_per_1m,
+          output_price_per_1m: c.output_price_per_1m,
+          max_concurrency: c.max_concurrency,
+        }));
+      if (!validCands.length) {
+        showToast("Configure at least one candidate with a Base URL and Model ID.");
+        return;
+      }
       await api("/api/config", {
         method: "POST",
         body: JSON.stringify({
@@ -1281,17 +1431,7 @@
             input_price_per_1m: parseOptFloat("cfg-p-in-price"),
             output_price_per_1m: parseOptFloat("cfg-p-out-price"),
           },
-          candidates: [
-            {
-              label: cLabel,
-              base_url: $("cfg-c-url").value.trim(),
-              model: $("cfg-c-model").value.trim(),
-              api_key_env: $("cfg-c-env").value.trim(),
-              input_price_per_1m: parseOptFloat("cfg-c-in-price"),
-              output_price_per_1m: parseOptFloat("cfg-c-out-price"),
-              max_concurrency: $("cfg-c-concurrency") && $("cfg-c-concurrency").value ? Number($("cfg-c-concurrency").value) : null,
-            },
-          ],
+          candidates: validCands,
           sample_rate: Number($("cfg-sample").value),
           candidate_timeout_s: $("cfg-timeout") && $("cfg-timeout").value ? Number($("cfg-timeout").value) : 120,
           canary_weight: Number($("cfg-canary").value),
@@ -1310,12 +1450,100 @@
         }),
       });
       $("modal-config").classList.add("hidden");
-      showToast(`Saved: ${pLabel} → ${cLabel}`);
+      showToast(`Saved: ${pLabel} → ${validCands.length} candidate${validCands.length === 1 ? "" : "s"}`);
       await refreshAll();
     } catch (e) {
       showToast(e.message);
     }
   });
+
+  // Model Leaderboard Modal
+  async function loadLeaderboard() {
+    const tbody = $("lb-tbody");
+    const metaEl = $("lb-meta");
+    const emptyEl = $("lb-empty");
+    if (!tbody) return;
+    tbody.innerHTML = `<tr><td colspan="8" class="mono-muted" style="text-align:center; padding:18px;">Loading model leaderboard…</td></tr>`;
+    try {
+      const res = await api(`/api/leaderboard?monthly_volume=${state.monthlyVolume}`);
+      const models = res.models || [];
+      if (metaEl) {
+        metaEl.textContent = `Primary: ${res.primary_label || res.primary_model} · ${models.length} model(s) · ${res.total_captures || 0} capture(s) · ${fmtVol(res.monthly_request_volume || state.monthlyVolume)}`;
+      }
+      if (!models.length) {
+        tbody.innerHTML = "";
+        if (emptyEl) emptyEl.classList.remove("hidden");
+        return;
+      }
+      if (emptyEl) emptyEl.classList.add("hidden");
+      tbody.innerHTML = models.map((m) => {
+        const isActive = m.label === state.candidate;
+        const vCls = m.verdict === "READY_TO_SWITCH" ? "ok" : (m.verdict === "DO_NOT_SWITCH" ? "bad" : (m.verdict === "NO_DATA" ? "neutral" : "warn"));
+        const tags = [];
+        if (m.is_self_baseline) tags.push(`<span class="lb-tag aa">A/A CEILING</span>`);
+        if (m.is_local) tags.push(`<span class="lb-tag local">LOCAL $0</span>`);
+        if (m.bridge_enabled) tags.push(`<span class="lb-tag bridge">BRIDGE ON</span>`);
+        const parityStr = m.compared > 0
+          ? `<div class="lb-parity-val"><strong>${Number(m.parity_pct).toFixed(1)}%</strong> <span class="mono-muted">(${m.matched}/${m.compared})</span></div>`
+            + `<div class="lb-bar"><div class="lb-bar-fill ${vCls}" style="width:${Math.min(100, Math.max(2, m.parity_pct))}%"></div></div>`
+            + (m.relative_to_aa_pct != null && !m.is_self_baseline ? `<div class="mono-muted" style="font-size:10.5px;">${Math.round(m.relative_to_aa_pct)}% of A/A ceiling</div>` : "")
+          : `<span class="mono-muted">Not tested</span>`;
+        const latStr = m.candidate_p95_ms
+          ? `<div>${Math.round(m.candidate_p95_ms)} ms</div><div class="mono-muted" style="font-size:10.5px;">${esc(m.latency_summary || "")}</div>`
+          : `<span class="mono-muted">—</span>`;
+        const savStr = m.compared > 0 && !m.primary_pricing_unknown
+          ? `<div class="${m.est_monthly_savings_usd > 0 ? "accent-green" : ""}"><strong>${m.est_monthly_savings_usd >= 0 ? "Save " : "+"}${fmtUsd(Math.abs(m.est_monthly_savings_usd))}/mo</strong></div>`
+            + (m.savings_pct ? `<div class="mono-muted" style="font-size:10.5px;">${Math.abs(m.savings_pct)}% ${m.savings_pct > 0 ? "cheaper" : "more"}</div>` : "")
+          : `<span class="mono-muted">—</span>`;
+        const si = m.structural_issues || { json_failures: 0, tool_failures: 0 };
+        const structStr = m.compared > 0
+          ? `<span class="${si.json_failures > 0 ? "accent-red" : "accent-green"}">JSON:${si.json_failures}</span> · <span class="${si.tool_failures > 0 ? "accent-red" : "accent-green"}">Tools:${si.tool_failures}</span>`
+          : `<span class="mono-muted">—</span>`;
+        const wfStr = m.ready_workflows > 0 || m.offloaded_workflows > 0
+          ? `<div class="accent-green"><strong>${m.offloaded_workflows > 0 ? `${m.offloaded_workflows} offloaded` : `${m.ready_workflows} ready`}</strong></div><div class="mono-muted" style="font-size:10.5px;">${fmtUsd(m.ready_monthly_savings_usd)}/mo</div>`
+          : `<span class="mono-muted">0 ready</span>`;
+        return `
+          <tr class="${isActive ? "lb-row-active" : ""}${m.is_self_baseline ? " lb-row-aa" : ""}">
+            <td>
+              <div class="lb-model-name"><strong>${esc(m.label)}</strong> ${tags.join(" ")}</div>
+              <div class="mono-muted" style="font-size:11px;">${esc(m.model)}</div>
+            </td>
+            <td>${parityStr}</td>
+            <td><span class="verdict-pill ${vCls}">${esc(String(m.verdict || "NO_DATA").replace(/_/g, " "))}</span></td>
+            <td>${latStr}</td>
+            <td>${savStr}</td>
+            <td style="font-family:var(--mono); font-size:11.5px;">${structStr}</td>
+            <td>${wfStr}</td>
+            <td><button type="button" class="btn btn-sm ${isActive ? "btn-primary" : "btn-secondary"} lb-inspect-btn" data-lb-cand="${esc(m.label)}">${isActive ? "Active" : "Inspect →"}</button></td>
+          </tr>`;
+      }).join("");
+      tbody.querySelectorAll(".lb-inspect-btn").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          state.candidate = btn.dataset.lbCand;
+          state.failureType = "";
+          $("modal-leaderboard").classList.add("hidden");
+          await refreshAll();
+        });
+      });
+    } catch (e) {
+      tbody.innerHTML = `<tr><td colspan="8" class="accent-red" style="padding:12px;">Error: ${esc(e.message)}</td></tr>`;
+    }
+  }
+
+  function openLeaderboardModal() {
+    const modal = $("modal-leaderboard");
+    if (!modal) return;
+    modal.classList.remove("hidden");
+    loadLeaderboard();
+  }
+  if ($("btn-leaderboard")) $("btn-leaderboard").addEventListener("click", openLeaderboardModal);
+  if ($("btn-lb-refresh")) $("btn-lb-refresh").addEventListener("click", loadLeaderboard);
+  if ($("btn-lb-add-models")) {
+    $("btn-lb-add-models").addEventListener("click", () => {
+      $("modal-leaderboard").classList.add("hidden");
+      openConfigModal();
+    });
+  }
 
   // Playground
   const openPlayground = (sysText = "", userText = "") => {

@@ -1292,4 +1292,61 @@ async def test_qa79_url_normalization_and_primary_candidate_error_labels(tmp_pat
             store2.close()
 
 
+@pytest.mark.asyncio
+async def test_api_leaderboard_and_multi_candidate_config(tmp_path: Path) -> None:
+    """Verify GET /api/leaderboard ranks demo candidates + A/A baseline and multi-candidate POST /api/config saves all."""
+    from aiohttp.test_utils import TestClient, TestServer
+    from quantserve.shadow.config import ShadowConfig
+    from quantserve.shadow.demo_data import load_demo_dataset
+    from quantserve.shadow.proxy import create_shadow_app
+    from quantserve.shadow.store import CaptureStore, SELF_BASELINE_LABEL
+
+    cfg_path = tmp_path / "quantserve.yaml"
+    cfg = ShadowConfig(db_path=str(tmp_path / "lb.db"))
+    store = CaptureStore(cfg.db_path)
+    load_demo_dataset(store)
+    app = create_shadow_app(cfg, store, config_path=cfg_path)
+    try:
+        async with TestClient(TestServer(app)) as client:
+            # 1. Save 3 configured candidates via POST /api/config
+            save_r = await client.post(
+                "/api/config",
+                json={
+                    "candidates": [
+                        {"label": "GPT-4.1-mini", "base_url": "https://api.openai.com/v1", "model": "gpt-4.1-mini", "api_key_env": "OPENAI_API_KEY"},
+                        {"label": "DeepSeek V3", "base_url": "https://api.deepseek.com/v1", "model": "deepseek-chat", "api_key_env": "DEEPSEEK_API_KEY"},
+                        {"label": "Local Ollama", "base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5:14b", "api_key_env": ""},
+                    ],
+                    "save_yaml": True,
+                },
+            )
+            assert save_r.status == 200
+            save_data = await save_r.json()
+            assert len(save_data["config"]["candidates"]) == 3
+
+            # 2. Fetch /api/leaderboard -> includes all 4 demo models + untested configured candidates, A/A last
+            lb_r = await client.get("/api/leaderboard?monthly_volume=100000")
+            assert lb_r.status == 200
+            lb = await lb_r.json()
+            assert lb["ok"] is True
+            assert lb["total_captures"] == 36
+            labels = [m["label"] for m in lb["models"]]
+            assert "GPT-4.1-mini" in labels
+            assert "Gemini-2.5-Flash-Lite" in labels
+            assert "Llama-4-Maverick" in labels
+            assert "DeepSeek V3" in labels
+            assert "Local Ollama" in labels
+            assert labels[-1] == SELF_BASELINE_LABEL
+            assert lb["self_baseline"]["parity_pct"] == 94.4
+
+            # Top ranked non-AA model has highest parity
+            tested_non_aa = [m for m in lb["models"] if not m["is_self_baseline"] and m["compared"] > 0]
+            assert tested_non_aa[0]["parity_pct"] >= tested_non_aa[-1]["parity_pct"]
+            # Workflow Split metrics present
+            gpt41 = next(m for m in lb["models"] if m["label"] == "GPT-4.1-mini")
+            assert gpt41["ready_workflows"] >= 4
+    finally:
+        store.close()
+
+
 

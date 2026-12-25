@@ -2487,6 +2487,102 @@ def create_shadow_app(
         }
         return web.json_response(summary)
 
+    async def api_leaderboard(request: web.Request) -> web.Response:
+        """Multi-model comparison leaderboard across all observed & configured candidates."""
+        from quantserve.shadow.store import SELF_BASELINE_LABEL
+
+        vol_raw = request.query.get("monthly_volume")
+        vol = int(vol_raw) if (vol_raw and vol_raw.isdigit()) else state.config.monthly_request_volume
+        vol = max(100, vol)
+
+        base_summary = state.store.get_summary(monthly_volume=vol)
+        observed_labels: List[str] = list(base_summary.get("candidate_labels") or [])
+        configured_map = {c.label: c for c in state.config.candidates}
+
+        all_labels: List[str] = list(observed_labels)
+        for c in state.config.candidates:
+            if c.label not in all_labels:
+                all_labels.append(c.label)
+
+        rows: List[Dict[str, Any]] = []
+        self_baseline_row: Optional[Dict[str, Any]] = None
+        for lbl in all_labels:
+            summ = state.store.get_summary(candidate_label=lbl, monthly_volume=vol)
+            wf = state.store.get_workflow_breakdown(
+                candidate_label=lbl,
+                monthly_volume=vol,
+                split_config=state.config.workflow_split,
+            )
+            cfg_c = configured_map.get(lbl)
+            is_self = lbl == SELF_BASELINE_LABEL
+            is_local = (
+                is_private_or_local_url(cfg_c.base_url)
+                if cfg_c is not None
+                else bool(summ.get("candidate_is_local", False))
+            )
+            row = {
+                "label": lbl,
+                "model": (cfg_c.model if cfg_c else (state.config.primary.model if is_self else lbl)),
+                "base_url": (cfg_c.base_url if cfg_c else ""),
+                "is_configured": cfg_c is not None,
+                "is_self_baseline": is_self,
+                "is_local": is_local,
+                "bridge_enabled": bool(cfg_c and cfg_c.bridge and cfg_c.bridge.is_active()),
+                "verdict": summ.get("verdict", "NO_DATA"),
+                "parity_pct": float(summ.get("parity_pct") or 0.0),
+                "matched": int(summ.get("matched") or 0),
+                "compared": int(summ.get("compared") or 0),
+                "diverged": int(summ.get("diverged") or 0),
+                "needs_review": int(summ.get("needs_review") or 0),
+                "errors": int(summ.get("errors") or 0),
+                "incompatible": int(summ.get("incompatible") or 0),
+                "untested": int(summ.get("untested") or 0),
+                "primary_p95_ms": summ.get("primary_p95_ms"),
+                "candidate_p95_ms": summ.get("candidate_p95_ms"),
+                "latency_summary": summ.get("latency_summary"),
+                "speedup_x": summ.get("speedup_x"),
+                "slowdown_x": summ.get("slowdown_x"),
+                "est_monthly_savings_usd": float(summ.get("est_monthly_savings_usd") or 0.0),
+                "savings_pct": float(summ.get("savings_pct") or 0.0),
+                "primary_pricing_unknown": bool(summ.get("primary_pricing_unknown", False)),
+                "structural_issues": summ.get("structural_issues") or {"json_failures": 0, "tool_failures": 0},
+                "ready_workflows": int(wf.get("ready_count") or 0),
+                "offloaded_workflows": int(wf.get("offloaded_count") or 0),
+                "ready_monthly_savings_usd": float(wf.get("ready_monthly_savings_usd") or 0.0),
+                "relative_to_aa_pct": (
+                    (summ.get("self_baseline") or {}).get("relative_parity_pct")
+                    if not is_self
+                    else 100.0
+                ),
+            }
+            if is_self:
+                self_baseline_row = row
+            else:
+                rows.append(row)
+
+        rows.sort(
+            key=lambda r: (
+                0 if r["compared"] > 0 else 1,
+                -r["parity_pct"],
+                -r["est_monthly_savings_usd"],
+                r["label"].lower(),
+            )
+        )
+        if self_baseline_row is not None:
+            rows.append(self_baseline_row)
+
+        return web.json_response(
+            {
+                "ok": True,
+                "primary_label": state.config.primary.label,
+                "primary_model": state.config.primary.model,
+                "monthly_request_volume": vol,
+                "total_captures": int(base_summary.get("total_captures") or 0),
+                "self_baseline": self_baseline_row,
+                "models": rows,
+            }
+        )
+
     async def api_workflows(request: web.Request) -> web.Response:
         cand = request.query.get("candidate") or None
         vol_raw = request.query.get("monthly_volume")
@@ -3588,6 +3684,7 @@ def create_shadow_app(
     app.router.add_get("/api/health", api_health)
     app.router.add_get("/api/events", api_events)
     app.router.add_get("/api/summary", api_summary)
+    app.router.add_get("/api/leaderboard", api_leaderboard)
     app.router.add_get("/api/captures", api_captures)
     app.router.add_get("/api/captures/{capture_id}", api_capture_detail)
     app.router.add_post("/api/captures/{capture_id}/verdict", api_verdict)

@@ -838,6 +838,16 @@ class CaptureStore:
     def clear_captures(self, session_tag: Optional[str] = None) -> int:
         with self._lock:
             if session_tag:
+                self._conn.execute(
+                    """
+                    DELETE FROM agent_sessions
+                    WHERE session_id IN (
+                        SELECT DISTINCT session_id FROM captures
+                        WHERE session_tag = ? AND session_id IS NOT NULL
+                    )
+                    """,
+                    (session_tag,),
+                )
                 cur = self._conn.execute("DELETE FROM captures WHERE session_tag = ?", (session_tag,))
             else:
                 cur = self._conn.execute("DELETE FROM captures")

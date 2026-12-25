@@ -1,0 +1,2141 @@
+{
+  "schema_version": 1,
+  "description": "Real shadow-replay captures run through QuantServe against 7 popular open-source GitHub repositories (vllm-project/vllm, fastapi/fastapi, BerriAI/litellm, langchain-ai/langchain, pydantic/pydantic, ggml-org/llama.cpp, anomalyco/opencode). Primary: GPT-4o vs. DeepSeek-V3, GPT-4.1-mini, and Llama-3.3-70B. All outputs, latencies, token counts, and USD costs are real recorded measurements.",
+  "captured_at": "2026-12-24",
+  "repos": [
+    "vllm-project/vllm",
+    "fastapi/fastapi",
+    "BerriAI/litellm",
+    "langchain-ai/langchain",
+    "pydantic/pydantic",
+    "ggml-org/llama.cpp",
+    "anomalyco/opencode"
+  ],
+  "primary_model": "openai/gpt-4o",
+  "candidates": [
+    "DeepSeek-V3",
+    "GPT-4.1-mini",
+    "Llama-3.3-70B"
+  ],
+  "captures": [
+    {
+      "id": "vllm-manifest-json",
+      "repo": "vllm-project/vllm",
+      "task": "manifest_json",
+      "source_url": "https://github.com/vllm-project/vllm/blob/main/pyproject.toml",
+      "session_id": null,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Extract repository package metadata into a single raw JSON object ONLY. Start directly with `{` and end with `}` — NEVER wrap in markdown ```json fences or add prose. Match the exact requested key names and JSON value types (boolean, integer, string). Required keys: repo (string), build_backend (string), uses_rust (boolean), torch_pin (string), min_cmake (string), build_dep_count (integer)."
+        },
+        {
+          "role": "user",
+          "content": "Repository: vllm-project/vllm\nFile: pyproject.toml\n\n[build-system]\n# Should be mirrored in requirements/build/cuda.txt\nrequires = [\n    \"cmake>=3.26.1\",\n    \"ninja\",\n    \"packaging>=24.2\",\n    \"setuptools>=77.0.3,<81.0.0\",\n    \"setuptools-scm>=8.0\",\n    \"setuptools-rust>=1.9.0\",\n    \"torch == 2.14.0\",\n    \"wheel\",\n    \"jinja2\",\n]\nbuild-backend = \"setuptools.build_meta\"\n\n[project]\nname = \"vllm\"\nauthors = [{name = \"vLLM Team\"}]\nlicense = \"Apache-2.0\"\nlicense-files = [\"LICENSE\"]\nreadme = \"README.md\"\ndescription = \"A high-throughput and memory-efficient inference and serving engine for LLMs\"\nclassifiers = [\n    \"Programming Language :: Python :: 3.11\",\n    \"Programming Language :: Python :: 3.12\",\n    \"Programming Language :: Python :: 3.13\",\n    \"Programming Language :: Python :: 3.14\",\n    \"Intended Audience :: Developers\",\n    \"Intended Audience :: Information Technology\",\n    \"Intended Audience :: Science/Research\",\n    \"Topic :: Scientific/Engineering :: Artificial Intelligence\",\n    \"Topic :: Scientific/Engineering :: Information Analysis\",\n]\nrequires-python = \">=3.11,<3.15\"\ndynamic = [ \"version\", \"dependencies\", \"optional-dependencies\"]\n\n[project.urls]\nHomepage=\"https://github.com/vllm-project/vllm\"\nDocumentation=\"https://docs.vllm.ai/en/latest/\"\nSlack=\"https://slack.vllm.ai/\"\n\n[project.scripts]\nvllm = \"vllm.entrypoints.cli.main:main\"\n\n[project.entry-points.\"vllm.general_plugins\"]\nlora_filesystem_resolver = \"vllm.plugins.lora_resolvers.filesystem_resolver:register_filesystem_resolver\"\nlora_hf_hub_resolver = \"vllm.plugins.lo"
+        }
+      ],
+      "tools": null,
+      "temperature": 0.0,
+      "extra_params": {
+        "max_tokens": 256
+      },
+      "primary": {
+        "label": "GPT-4o (Primary)",
+        "url": "https://openrouter.ai/api/v1",
+        "model": "openai/gpt-4o",
+        "content": "{  \n  \"repo\": \"vllm-project/vllm\",  \n  \"build_backend\": \"setuptools.build_meta\",  \n  \"uses_rust\": true,  \n  \"torch_pin\": \"2.14.0\",  \n  \"min_cmake\": \"3.26.1\",  \n  \"build_dep_count\": 9  \n}",
+        "tool_calls": [],
+        "ttft_ms": 512.0,
+        "e2e_ms": 1462.8,
+        "prompt_tokens": 538,
+        "completion_tokens": 74,
+        "cost_usd": 0.002085
+      },
+      "candidates": [
+        {
+          "label": "DeepSeek-V3",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "deepseek/deepseek-chat-v3-0324",
+          "content": "```json\n{\n  \"repo\": \"vllm-project/vllm\",\n  \"build_backend\": \"setuptools.build_meta\",\n  \"uses_rust\": true,\n  \"torch_pin\": \"2.14.0\",\n  \"min_cmake\": \"3.26.1\",\n  \"build_dep_count\": 9\n}\n```",
+          "tool_calls": [],
+          "ttft_ms": 1225.3,
+          "e2e_ms": 3501.0,
+          "prompt_tokens": 563,
+          "completion_tokens": 79,
+          "cost_usd": 0.00022
+        },
+        {
+          "label": "GPT-4.1-mini",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "openai/gpt-4.1-mini",
+          "content": "{\n  \"repo\": \"vllm-project/vllm\",\n  \"build_backend\": \"setuptools.build_meta\",\n  \"uses_rust\": true,\n  \"torch_pin\": \"2.14.0\",\n  \"min_cmake\": \"3.26.1\",\n  \"build_dep_count\": 9\n}",
+          "tool_calls": [],
+          "ttft_ms": 424.5,
+          "e2e_ms": 1212.8,
+          "prompt_tokens": 538,
+          "completion_tokens": 69,
+          "cost_usd": 0.000326
+        },
+        {
+          "label": "Llama-3.3-70B",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "meta-llama/llama-3.3-70b-instruct",
+          "content": "{ \"repo\": \"vllm-project/vllm\", \"build_backend\": \"setuptools.build_meta\", \"uses_rust\": true, \"torch_pin\": \"2.14.0\", \"min_cmake\": \"3.26.1\", \"build_dep_count\": 9 }",
+          "tool_calls": [],
+          "ttft_ms": 114.5,
+          "e2e_ms": 327.1,
+          "prompt_tokens": 554,
+          "completion_tokens": 62,
+          "cost_usd": 0.000376
+        }
+      ]
+    },
+    {
+      "id": "vllm-issue-triage",
+      "repo": "vllm-project/vllm",
+      "task": "issue_triage_json",
+      "source_url": "https://github.com/vllm-project/vllm/issues/77680",
+      "session_id": null,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Triage this GitHub issue into a single raw JSON object ONLY. Start directly with `{` and end with `}` — NEVER wrap in markdown ```json fences or add prose. Required keys: repo (string), issue_number (integer), severity ('critical'|'high'|'medium'|'low'), subsystem (string), needs_maintainer (boolean), breaking_change (boolean), summary (string). Severity rubric: 'critical' ONLY for data corruption/security/segfault crash; 'high' for broken core runtime/API feature or unhandled exception in normal usage; 'medium' for wrong CLI flag/metadata/edge-case bug where a workaround exists; 'low' for docs-only or cosmetic issues. Set needs_maintainer=true for critical/high/medium code bugs, false only for docs-only/low issues. Set breaking_change=false unless the fix requires breaking public API compatibility."
+        },
+        {
+          "role": "user",
+          "content": "Repo: vllm-project/vllm\nIssue #77680: [Bug]: Ergo one-shot all-reduce does not wait for its own multicast copy (same defect as #71964)\n\n### Your current environment\n\nFound by static analysis, not on a GPU, so there is no `collect_env.py` output. Source checked: `main` at `59e27f24ef28`.\n\n### 🐛 Describe the bug\n\nErgo's one-shot all-reduce (`csrc/ergo/allreduce_norm.cu`) never waits for its own multicast copy to land. This is the same defect as #71964 in `mnnvl_lamport_all_gather`, where stale words were measured on GB200. We found it while auditing the multi-GPU kernels with [Revolta](https://github.com/francois141/revolta), a symbolic checker for GPU kernels.\n\n**Confirmed:** the missing wait. **Not observed:** a wrong sum. That consequence is by reasoning, and I have not run this on GPUs.\n\n**Cause.** In [`csrc/mnnvl_lamport.cuh`](https://github.com/vllm-project/vllm/blob/59e27f24ef28035ebc97338749acbc1be2f5a5b0/csrc/mnnvl_lamport.cuh#L380-L392), `pollOneshotRemoteRank` skips the local rank:\n\n```cpp\nif constexpr (Rank == LocalRank) {\n  return true;\n}\n```\n\nSo the kernel can finish before its own copy reaches its buffer.\n\n**How this could give a wrong sum:**\n\n1. The late copy lands after the buffer has been reset to sentinels.\n2. A later call reuses that buffer with another row layout. Ergo shares one workspace between attention (one row per token) and MoE (two rows when the shared expert's partial rows are passed).\n3. The stale data then sits in a slot that belongs to a peer, and is accepted as that peer's payloa"
+        }
+      ],
+      "tools": null,
+      "temperature": 0.0,
+      "extra_params": {
+        "max_tokens": 300
+      },
+      "primary": {
+        "label": "GPT-4o (Primary)",
+        "url": "https://openrouter.ai/api/v1",
+        "model": "openai/gpt-4o",
+        "content": "{ \"repo\": \"vllm-project/vllm\", \"issue_number\": 77680, \"severity\": \"high\", \"subsystem\": \"GPU kernel\", \"needs_maintainer\": true, \"breaking_change\": false, \"summary\": \"Ergo one-shot all-reduce does not wait for its own multicast copy, potentially causing stale data issues.\" }",
+        "tool_calls": [],
+        "ttft_ms": 393.1,
+        "e2e_ms": 1123.0,
+        "prompt_tokens": 613,
+        "completion_tokens": 76,
+        "cost_usd": 0.002292
+      },
+      "candidates": [
+        {
+          "label": "DeepSeek-V3",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "deepseek/deepseek-chat-v3-0324",
+          "content": "```json\n{\n  \"repo\": \"vllm-project/vllm\",\n  \"issue_number\": 77680,\n  \"severity\": \"high\",\n  \"subsystem\": \"ergo/allreduce\",\n  \"needs_maintainer\": true,\n  \"breaking_change\": false,\n  \"summary\": \"Ergo one-shot all-reduce does not wait for its own multicast copy, potentially causing stale data in shared buffers\"\n}\n```",
+          "tool_calls": [],
+          "ttft_ms": 1315.2,
+          "e2e_ms": 3757.8,
+          "prompt_tokens": 621,
+          "completion_tokens": 94,
+          "cost_usd": 0.000249
+        },
+        {
+          "label": "GPT-4.1-mini",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "openai/gpt-4.1-mini",
+          "content": "{\n  \"repo\": \"vllm-project/vllm\",\n  \"issue_number\": 77680,\n  \"severity\": \"high\",\n  \"subsystem\": \"multi-GPU kernels / Ergo one-shot all-reduce\",\n  \"needs_maintainer\": true,\n  \"breaking_change\": false,\n  \"summary\": \"Ergo's one-shot all-reduce does not wait for its own multicast copy, causing potential stale data usage due to missing synchronization, similar to defect #71964 in mnnvl_lamport_all_gather.\"\n}",
+          "tool_calls": [],
+          "ttft_ms": 628.0,
+          "e2e_ms": 1794.3,
+          "prompt_tokens": 613,
+          "completion_tokens": 115,
+          "cost_usd": 0.000429
+        },
+        {
+          "label": "Llama-3.3-70B",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "meta-llama/llama-3.3-70b-instruct",
+          "content": "{ \"repo\": \"vllm-project/vllm\", \"issue_number\": 77680, \"severity\": \"high\", \"subsystem\": \"Ergo all-reduce\", \"needs_maintainer\": true, \"breaking_change\": false, \"summary\": \"Ergo one-shot all-reduce does not wait for its own multicast copy, potentially leading to wrong sums\" }",
+          "tool_calls": [],
+          "ttft_ms": 218.7,
+          "e2e_ms": 624.9,
+          "prompt_tokens": 642,
+          "completion_tokens": 82,
+          "cost_usd": 0.000444
+        }
+      ]
+    },
+    {
+      "id": "vllm-pr-changelog",
+      "repo": "vllm-project/vllm",
+      "task": "pr_changelog",
+      "source_url": "https://github.com/vllm-project/vllm/commit/0a8fb6e9e92593514e014dbf50c7cbefd5bf813f",
+      "session_id": null,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Summarize this vLLM commit diff into exactly 2 concise bullet points for release notes. Plain text only, no code fences."
+        },
+        {
+          "role": "user",
+          "content": "Repo: vllm-project/vllm (commit 0a8fb6e9e9)\nTitle: [Bugfix][EC] Free Mooncake receive slots of images the engine caches (#76579)\n\nDiff:\n--- a/docs/features/mooncake_ec_connector_usage.md\n+++ b/docs/features/mooncake_ec_connector_usage.md\n@@ -132,7 +132,7 @@ Producer and consumer must use the same `mooncake_protocol`.\n | --------- | ------- | --------- | ------- |\n | `mooncake_protocol` | `ec_connector_extra_config` | `rdma` | Set `tcp` when no verbs device is available. With TCP, also export `MC_FORCE_TCP=1`. |\n | `ec_ip` / `ec_port` | consumer `ECTransferConfig` | `127.0.0.1` / `14579` | ZMQ control host and base port. Each PCP/TP shard on the first pipeline stage listens on `ec_port + (dp_index * pcp_size + pcp_rank) * tp_size + tp_rank`. |\n-| `ec_buffer_size` | `ECTransferConfig` | `1e9` | Registered receive arena on the consumer, in bytes. |\n+| `ec_buffer_size` | `ECTransferConfig` | `1e9` | Registered receive arena on the consumer, in bytes. On an `ec_consumer`, proactive eviction makes slots reusable after the requests using them finish, subject to outstanding pushes needed by waiting requests. |\n | `control_timeout_s` | `ec_connector_extra_config` | `30` | Reservation RPC timeout. |\n | `push_wait_timeout_s` | `ec_connector_extra_config` | `60` | How long the consumer waits for a matching encoder push. Requests without `ec_transfer_params` do not wait and are encoded locally. |\n | `WITH_NVIDIA_PEERMEM` | process environment | `1` | Read by Mooncake. Set `0` on hosts without `nvidia-peermem` (DMA-BUF path). |\n\n--- a/tests/v1/core/test_encoder_cache_manager.py\n+++ b/tests/v1/core/test_encoder_cache_manager.py\n@@ -612,6 +612,34 @@ def test_events_report_gpu_store_and_eviction():\n     ]\n \n \n+def test_evict_unreferenced_skips_referenced_and_unknown_entries():\n+    manager = EncoderCacheManager(cache_size"
+        }
+      ],
+      "tools": null,
+      "temperature": 0.0,
+      "extra_params": {
+        "max_tokens": 220
+      },
+      "primary": {
+        "label": "GPT-4o (Primary)",
+        "url": "https://openrouter.ai/api/v1",
+        "model": "openai/gpt-4o",
+        "content": "- Fixed a bug in the Mooncake EC connector to ensure that receive slots of images cached by the engine are freed and made reusable after the requests using them are completed, improving resource management.\n- Added a new test to verify that the eviction process in the encoder cache manager correctly skips entries that are still referenced or unknown, enhancing the robustness of cache management.",
+        "tool_calls": [],
+        "ttft_ms": 531.2,
+        "e2e_ms": 1517.7,
+        "prompt_tokens": 537,
+        "completion_tokens": 71,
+        "cost_usd": 0.002053
+      },
+      "candidates": [
+        {
+          "label": "DeepSeek-V3",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "deepseek/deepseek-chat-v3-0324",
+          "content": "- Fixed Mooncake receive slot management by enabling proactive eviction of unused slots after request completion, improving resource utilization\n- Updated documentation to clarify `ec_buffer_size` behavior regarding slot reuse and outstanding push dependencies",
+          "tool_calls": [],
+          "ttft_ms": 852.0,
+          "e2e_ms": 2434.3,
+          "prompt_tokens": 584,
+          "completion_tokens": 41,
+          "cost_usd": 0.000187
+        },
+        {
+          "label": "GPT-4.1-mini",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "openai/gpt-4.1-mini",
+          "content": "- Fixed a bug in the Mooncake EC connector where receive slots of images cached by the engine are proactively evicted and made reusable after requests finish, improving slot management and resource reuse.\n- Updated documentation to clarify the behavior of `ec_buffer_size` regarding proactive eviction on the consumer side, and added new tests to ensure referenced and unknown cache entries are correctly handled during eviction.",
+          "tool_calls": [],
+          "ttft_ms": 454.2,
+          "e2e_ms": 1297.8,
+          "prompt_tokens": 537,
+          "completion_tokens": 76,
+          "cost_usd": 0.000336
+        },
+        {
+          "label": "Llama-3.3-70B",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "meta-llama/llama-3.3-70b-instruct",
+          "content": "* The Mooncake EC connector now proactively evicts and reuses receive slots after requests finish, allowing for more efficient use of resources.\n* Documentation and testing have been updated to reflect this change, including new test cases for the Encoder Cache Manager to ensure correct eviction behavior.",
+          "tool_calls": [],
+          "ttft_ms": 216.3,
+          "e2e_ms": 618.0,
+          "prompt_tokens": 559,
+          "completion_tokens": 56,
+          "cost_usd": 0.000374
+        }
+      ]
+    },
+    {
+      "id": "fastapi-manifest-json",
+      "repo": "fastapi/fastapi",
+      "task": "manifest_json",
+      "source_url": "https://github.com/fastapi/fastapi/blob/master/pyproject.toml",
+      "session_id": null,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Extract repository package metadata into a single raw JSON object ONLY. Start directly with `{` and end with `}` — NEVER wrap in markdown ```json fences or add prose. Match the exact requested key names and JSON value types (boolean, integer, string). Required keys: package (string), build_backend (string), license (string), dynamic_version (boolean), min_python (string)."
+        },
+        {
+          "role": "user",
+          "content": "Repository: fastapi/fastapi\nFile: pyproject.toml\n\n[build-system]\nrequires = [\"pdm-backend\"]\nbuild-backend = \"pdm.backend\"\n\n[project]\nname = \"fastapi\"\ndynamic = [\"version\"]\ndescription = \"FastAPI framework, high performance, easy to learn, fast to code, ready for production\"\nreadme = \"README.md\"\nlicense = \"MIT\"\nlicense-files = [\"LICENSE\"]\nrequires-python = \">=3.11\"\nauthors = [\n    { name = \"Sebastián Ramírez\", email = \"maintainer@example.org\" },\n]\nclassifiers = [\n    \"Intended Audience :: Information Technology\",\n    \"Intended Audience :: System Administrators\",\n    \"Operating System :: OS Independent\",\n    \"Programming Language :: Python :: 3\",\n    \"Programming Language :: Python\",\n    \"Topic :: Internet\",\n    \"Topic :: Software Development :: Libraries :: Application Frameworks\",\n    \"Topic :: Software Development :: Libraries :: Python Modules\",\n    \"Topic :: Software Development :: Libraries\",\n    \"Topic :: Software Development\",\n    \"Typing :: Typed\",\n    \"Development Status :: 4 - Beta\",\n    \"Environment :: Web Environment\",\n    \"Framework :: AsyncIO\",\n    \"Framework :: FastAPI\",\n    \"Framework :: Pydantic\",\n    \"Framework :: Pydantic :: 2\",\n    \"Intended Audience :: Developers\",\n    \"Programming Language :: Python :: 3 :: Only\",\n    \"Programming Language :: Python :: 3.11\",\n    \"Programming Language :: Python :: 3.12\",\n    \"Programming Language :: Python :: 3.13\",\n    \"Programming Language :: Python :: 3.14\",\n    \"Programming Language :: Python :: 3.15\",\n    \"Topic :: Internet :: WWW/HTTP :: HTTP Servers\",\n    \"Topic :"
+        }
+      ],
+      "tools": null,
+      "temperature": 0.0,
+      "extra_params": {
+        "max_tokens": 220
+      },
+      "primary": {
+        "label": "GPT-4o (Primary)",
+        "url": "https://openrouter.ai/api/v1",
+        "model": "openai/gpt-4o",
+        "content": "{ \"package\": \"fastapi\", \"build_backend\": \"pdm.backend\", \"license\": \"MIT\", \"dynamic_version\": true, \"min_python\": \">=3.11\" }",
+        "tool_calls": [],
+        "ttft_ms": 557.4,
+        "e2e_ms": 1592.7,
+        "prompt_tokens": 460,
+        "completion_tokens": 40,
+        "cost_usd": 0.00155
+      },
+      "candidates": [
+        {
+          "label": "DeepSeek-V3",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "deepseek/deepseek-chat-v3-0324",
+          "content": "```json\n{\n  \"package\": \"fastapi\",\n  \"build_backend\": \"pdm.backend\",\n  \"license\": \"MIT\",\n  \"dynamic_version\": true,\n  \"min_python\": \">=3.11\"\n}\n```",
+          "tool_calls": [],
+          "ttft_ms": 908.4,
+          "e2e_ms": 2595.5,
+          "prompt_tokens": 468,
+          "completion_tokens": 52,
+          "cost_usd": 0.000169
+        },
+        {
+          "label": "GPT-4.1-mini",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "openai/gpt-4.1-mini",
+          "content": "{\n  \"package\": \"fastapi\",\n  \"build_backend\": \"pdm.backend\",\n  \"license\": \"MIT\",\n  \"dynamic_version\": true,\n  \"min_python\": \"3.11\"\n}",
+          "tool_calls": [],
+          "ttft_ms": 381.8,
+          "e2e_ms": 1090.9,
+          "prompt_tokens": 460,
+          "completion_tokens": 45,
+          "cost_usd": 0.000256
+        },
+        {
+          "label": "Llama-3.3-70B",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "meta-llama/llama-3.3-70b-instruct",
+          "content": "{\n\"package\": \"fastapi\",\n\"build_backend\": \"pdm.backend\",\n\"license\": \"MIT\",\n\"dynamic_version\": true,\n\"min_python\": \"3.11\"\n}",
+          "tool_calls": [],
+          "ttft_ms": 208.5,
+          "e2e_ms": 595.8,
+          "prompt_tokens": 484,
+          "completion_tokens": 40,
+          "cost_usd": 0.000317
+        }
+      ]
+    },
+    {
+      "id": "fastapi-agent-turn-1",
+      "repo": "fastapi/fastapi",
+      "task": "agent_turn",
+      "source_url": "https://github.com/fastapi/fastapi/commit/426e303d7e6998ebdf99cb457a6cf2e26107f86c",
+      "session_id": "sess_fastapi_routing_17009",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a coding agent investigating a routing performance issue in fastapi/fastapi. Use the provided tools carefully with exact parameter types."
+        },
+        {
+          "role": "user",
+          "content": "In fastapi/fastapi, included routers currently re-match routes twice during request dispatch. First search for `_FASTAPI_INCLUDED_ROUTER_KEY` inside `fastapi/routing.py` (return up to 5 matches)."
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "search_code",
+            "description": "Search repository source files for a symbol or regex pattern.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "query": {
+                  "type": "string",
+                  "description": "Symbol or pattern to search for"
+                },
+                "path": {
+                  "type": "string",
+                  "description": "Directory or file path prefix"
+                },
+                "max_results": {
+                  "type": "integer",
+                  "description": "Maximum number of matches to return"
+                }
+              },
+              "required": [
+                "query",
+                "path",
+                "max_results"
+              ]
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "read_file",
+            "description": "Read a slice of lines from a repository file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "Repository-relative file path"
+                },
+                "start_line": {
+                  "type": "integer",
+                  "description": "1-indexed start line"
+                },
+                "end_line": {
+                  "type": "integer",
+                  "description": "1-indexed end line (inclusive)"
+                }
+              },
+              "required": [
+                "path",
+                "start_line",
+                "end_line"
+              ]
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "run_pytest",
+            "description": "Run targeted pytest checks inside the repository.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "test_path": {
+                  "type": "string",
+                  "description": "Path to test file or directory"
+                },
+                "keyword": {
+                  "type": "string",
+                  "description": "Pytest -k filter expression"
+                },
+                "max_failures": {
+                  "type": "integer",
+                  "description": "Stop after N failures"
+                },
+                "verbose": {
+                  "type": "boolean",
+                  "description": "Enable verbose pytest output"
+                }
+              },
+              "required": [
+                "test_path",
+                "max_failures",
+                "verbose"
+              ]
+            }
+          }
+        }
+      ],
+      "temperature": 0.0,
+      "extra_params": {
+        "max_tokens": 256
+      },
+      "primary": {
+        "label": "GPT-4o (Primary)",
+        "url": "https://openrouter.ai/api/v1",
+        "model": "openai/gpt-4o",
+        "content": "",
+        "tool_calls": [
+          {
+            "type": "function",
+            "index": 0,
+            "id": "call_O9fQ1NzQiSCqyZjCsk667Sqe",
+            "function": {
+              "name": "search_code",
+              "arguments": "{\"query\":\"_FASTAPI_INCLUDED_ROUTER_KEY\",\"path\":\"fastapi/routing.py\",\"max_results\":5}"
+            }
+          }
+        ],
+        "ttft_ms": 353.7,
+        "e2e_ms": 1010.5,
+        "prompt_tokens": 269,
+        "completion_tokens": 33,
+        "cost_usd": 0.001002
+      },
+      "candidates": [
+        {
+          "label": "DeepSeek-V3",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "deepseek/deepseek-chat-v3-0324",
+          "content": "",
+          "tool_calls": [
+            {
+              "type": "function",
+              "index": 0,
+              "id": "01a2aaf875d9c1689c1f51de7e8e29ed",
+              "function": {
+                "name": "search_code",
+                "arguments": "{\"query\":\"_FASTAPI_INCLUDED_ROUTER_KEY\",\"path\":\"fastapi/routing.py\",\"max_results\":5}"
+              }
+            }
+          ],
+          "ttft_ms": 1092.7,
+          "e2e_ms": 3122.0,
+          "prompt_tokens": 502,
+          "completion_tokens": 41,
+          "cost_usd": 0.000167
+        },
+        {
+          "label": "GPT-4.1-mini",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "openai/gpt-4.1-mini",
+          "content": "",
+          "tool_calls": [
+            {
+              "type": "function",
+              "index": 0,
+              "id": "call_gPvCVIZdUMTffp1GiPsLyJa1",
+              "function": {
+                "name": "search_code",
+                "arguments": "{\"query\":\"_FASTAPI_INCLUDED_ROUTER_KEY\",\"path\":\"fastapi/routing.py\",\"max_results\":5}"
+              }
+            }
+          ],
+          "ttft_ms": 480.9,
+          "e2e_ms": 1374.1,
+          "prompt_tokens": 267,
+          "completion_tokens": 34,
+          "cost_usd": 0.000161
+        },
+        {
+          "label": "Llama-3.3-70B",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "meta-llama/llama-3.3-70b-instruct",
+          "content": "",
+          "tool_calls": [
+            {
+              "type": "function",
+              "index": 0,
+              "id": "fdyjh0wp9",
+              "function": {
+                "name": "search_code",
+                "arguments": "{\"max_results\":5,\"path\":\"fastapi/routing.py\",\"query\":\"_FASTAPI_INCLUDED_ROUTER_KEY\"}"
+              }
+            }
+          ],
+          "ttft_ms": 175.4,
+          "e2e_ms": 501.3,
+          "prompt_tokens": 566,
+          "completion_tokens": 35,
+          "cost_usd": 0.000362
+        }
+      ]
+    },
+    {
+      "id": "fastapi-agent-turn-2",
+      "repo": "fastapi/fastapi",
+      "task": "agent_turn",
+      "source_url": "https://github.com/fastapi/fastapi/commit/426e303d7e6998ebdf99cb457a6cf2e26107f86c",
+      "session_id": "sess_fastapi_routing_17009",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a coding agent investigating a routing performance issue in fastapi/fastapi. Use the provided tools carefully with exact parameter types."
+        },
+        {
+          "role": "user",
+          "content": "In fastapi/fastapi, included routers currently re-match routes twice during request dispatch. First search for `_FASTAPI_INCLUDED_ROUTER_KEY` inside `fastapi/routing.py` (return up to 5 matches)."
+        },
+        {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [
+            {
+              "id": "call_fs_1",
+              "type": "function",
+              "function": {
+                "name": "search_code",
+                "arguments": "{\"query\": \"_FASTAPI_INCLUDED_ROUTER_KEY\", \"path\": \"fastapi/routing.py\", \"max_results\": 5}"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_fs_1",
+          "content": "fastapi/routing.py:922: _FASTAPI_INCLUDED_ROUTER_KEY = \"included_router\"\nfastapi/routing.py:1735: # _IncludedMatch dispatch hook"
+        },
+        {
+          "role": "user",
+          "content": "Great. Now read lines 1725 to 1760 of `fastapi/routing.py` so we can inspect how included router matches are reused."
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "search_code",
+            "description": "Search repository source files for a symbol or regex pattern.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "query": {
+                  "type": "string",
+                  "description": "Symbol or pattern to search for"
+                },
+                "path": {
+                  "type": "string",
+                  "description": "Directory or file path prefix"
+                },
+                "max_results": {
+                  "type": "integer",
+                  "description": "Maximum number of matches to return"
+                }
+              },
+              "required": [
+                "query",
+                "path",
+                "max_results"
+              ]
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "read_file",
+            "description": "Read a slice of lines from a repository file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "Repository-relative file path"
+                },
+                "start_line": {
+                  "type": "integer",
+                  "description": "1-indexed start line"
+                },
+                "end_line": {
+                  "type": "integer",
+                  "description": "1-indexed end line (inclusive)"
+                }
+              },
+              "required": [
+                "path",
+                "start_line",
+                "end_line"
+              ]
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "run_pytest",
+            "description": "Run targeted pytest checks inside the repository.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "test_path": {
+                  "type": "string",
+                  "description": "Path to test file or directory"
+                },
+                "keyword": {
+                  "type": "string",
+                  "description": "Pytest -k filter expression"
+                },
+                "max_failures": {
+                  "type": "integer",
+                  "description": "Stop after N failures"
+                },
+                "verbose": {
+                  "type": "boolean",
+                  "description": "Enable verbose pytest output"
+                }
+              },
+              "required": [
+                "test_path",
+                "max_failures",
+                "verbose"
+              ]
+            }
+          }
+        }
+      ],
+      "temperature": 0.0,
+      "extra_params": {
+        "max_tokens": 256
+      },
+      "primary": {
+        "label": "GPT-4o (Primary)",
+        "url": "https://openrouter.ai/api/v1",
+        "model": "openai/gpt-4o",
+        "content": "",
+        "tool_calls": [
+          {
+            "type": "function",
+            "index": 0,
+            "id": "call_NLBAh9t5FyswD7tOUWq4Syb0",
+            "function": {
+              "name": "read_file",
+              "arguments": "{\"path\":\"fastapi/routing.py\",\"start_line\":1725,\"end_line\":1760}"
+            }
+          }
+        ],
+        "ttft_ms": 308.0,
+        "e2e_ms": 880.1,
+        "prompt_tokens": 380,
+        "completion_tokens": 30,
+        "cost_usd": 0.00125
+      },
+      "candidates": [
+        {
+          "label": "DeepSeek-V3",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "deepseek/deepseek-chat-v3-0324",
+          "content": "",
+          "tool_calls": [
+            {
+              "type": "function",
+              "index": 0,
+              "id": "01a2aaf872dc561d63d09ae63771c639",
+              "function": {
+                "name": "read_file",
+                "arguments": "{\"path\":\"fastapi/routing.py\",\"start_line\":1725,\"end_line\":1760}"
+              }
+            }
+          ],
+          "ttft_ms": 1163.5,
+          "e2e_ms": 3324.3,
+          "prompt_tokens": 630,
+          "completion_tokens": 34,
+          "cost_usd": 0.000191
+        },
+        {
+          "label": "GPT-4.1-mini",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "openai/gpt-4.1-mini",
+          "content": "",
+          "tool_calls": [
+            {
+              "type": "function",
+              "index": 0,
+              "id": "call_38XQdZyaLhSR9dOxBDPAxmSz",
+              "function": {
+                "name": "read_file",
+                "arguments": "{\"path\":\"fastapi/routing.py\",\"start_line\":1725,\"end_line\":1760}"
+              }
+            }
+          ],
+          "ttft_ms": 439.8,
+          "e2e_ms": 1256.4,
+          "prompt_tokens": 379,
+          "completion_tokens": 31,
+          "cost_usd": 0.000201
+        },
+        {
+          "label": "Llama-3.3-70B",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "meta-llama/llama-3.3-70b-instruct",
+          "content": "",
+          "tool_calls": [
+            {
+              "type": "function",
+              "index": 0,
+              "id": "q9j664r4k",
+              "function": {
+                "name": "read_file",
+                "arguments": "{\"end_line\":1760,\"path\":\"fastapi/routing.py\",\"start_line\":1725}"
+              }
+            }
+          ],
+          "ttft_ms": 176.4,
+          "e2e_ms": 504.0,
+          "prompt_tokens": 682,
+          "completion_tokens": 33,
+          "cost_usd": 0.000428
+        }
+      ]
+    },
+    {
+      "id": "fastapi-agent-turn-3",
+      "repo": "fastapi/fastapi",
+      "task": "agent_turn",
+      "source_url": "https://github.com/fastapi/fastapi/commit/426e303d7e6998ebdf99cb457a6cf2e26107f86c",
+      "session_id": "sess_fastapi_routing_17009",
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a coding agent investigating a routing performance issue in fastapi/fastapi. Only call a tool if more file inspection or tests are needed; otherwise summarize your finding concisely."
+        },
+        {
+          "role": "user",
+          "content": "Read lines 1725 to 1760 of `fastapi/routing.py` and explain in 2 sentences how PR #17009 avoids duplicate route matching. Do not call any more tools."
+        },
+        {
+          "role": "assistant",
+          "content": null,
+          "tool_calls": [
+            {
+              "id": "call_fs_2",
+              "type": "function",
+              "function": {
+                "name": "read_file",
+                "arguments": "{\"path\": \"fastapi/routing.py\", \"start_line\": 1725, \"end_line\": 1760}"
+              }
+            }
+          ]
+        },
+        {
+          "role": "tool",
+          "tool_call_id": "call_fs_2",
+          "content": "--- a/fastapi/routing.py\n+++ b/fastapi/routing.py\n@@ -920,6 +920,7 @@ def matches(self, scope: Scope) -> tuple[Match, Scope]:\n _FASTAPI_FRONTEND_PATH_KEY = \"frontend_path\"\n _FASTAPI_FRONTEND_SPECIFICITY_KEY = \"frontend_specificity\"\n _FASTAPI_INCLUDED_ROUTER_KEY = \"included_router\"\n+_FASTAPI_INCLUDED_MATCH_KEY = \"included_match\"\n _effective_route_context_var: ContextVar[Any | None] = ContextVar(\n     \"fastapi_effective_route_context\", default=None\n )\n@@ -1725,6 +1726,16 @@ def __getattr__(self, name: str) -> Any:\n         return getattr(self._effective_route, name)\n \n \n+_IncludedMatch = tuple[Match, Scope, BaseRoute | None, _EffectiveRouteContext | None]\n+\n+\n+def _pop_included_match(scope: Scope) -> _IncludedMatch | None:\n+    result: _IncludedMatch | None = scope.get(_FASTAPI_SCOPE_KEY, {}).pop(\n+        _FASTAPI_INCLUDED_MATCH_KEY, None\n+    )\n+    return result\n+\n+\n @dataclass\n class _IncludedRouter(BaseRoute):\n     original_router: \"APIRouter\"\n@@ -1901,9 +1912,7 @@ def _matches_prefix(self, path: str) -> bool:\n             self._prefix_cache = version, count, matcher\n         return matcher.match(path) is not None\n \n-    def _match(\n-        self, scope: Scope\n-    ) -> tuple[Match, Scope, BaseRoute | None, _EffectiveRouteContext | None]:\n+    def _match(self, scope: Scope) -> _IncludedMatch:\n         path = get_route_path(scope)\n         # Reject unrelated include prefixes before inspecting the router's routes.\n         pr\n\n--- a/tests/test_router_include_context.py\n+++ b"
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "search_code",
+            "description": "Search repository source files for a symbol or regex pattern.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "query": {
+                  "type": "string",
+                  "description": "Symbol or pattern to search for"
+                },
+                "path": {
+                  "type": "string",
+                  "description": "Directory or file path prefix"
+                },
+                "max_results": {
+                  "type": "integer",
+                  "description": "Maximum number of matches to return"
+                }
+              },
+              "required": [
+                "query",
+                "path",
+                "max_results"
+              ]
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "read_file",
+            "description": "Read a slice of lines from a repository file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "Repository-relative file path"
+                },
+                "start_line": {
+                  "type": "integer",
+                  "description": "1-indexed start line"
+                },
+                "end_line": {
+                  "type": "integer",
+                  "description": "1-indexed end line (inclusive)"
+                }
+              },
+              "required": [
+                "path",
+                "start_line",
+                "end_line"
+              ]
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "run_pytest",
+            "description": "Run targeted pytest checks inside the repository.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "test_path": {
+                  "type": "string",
+                  "description": "Path to test file or directory"
+                },
+                "keyword": {
+                  "type": "string",
+                  "description": "Pytest -k filter expression"
+                },
+                "max_failures": {
+                  "type": "integer",
+                  "description": "Stop after N failures"
+                },
+                "verbose": {
+                  "type": "boolean",
+                  "description": "Enable verbose pytest output"
+                }
+              },
+              "required": [
+                "test_path",
+                "max_failures",
+                "verbose"
+              ]
+            }
+          }
+        }
+      ],
+      "temperature": 0.0,
+      "extra_params": {
+        "max_tokens": 256
+      },
+      "primary": {
+        "label": "GPT-4o (Primary)",
+        "url": "https://openrouter.ai/api/v1",
+        "model": "openai/gpt-4o",
+        "content": "PR #17009 introduces a mechanism to avoid duplicate route matching by adding a new key, `_FASTAPI_INCLUDED_MATCH_KEY`, to the scope, which is used to store and later retrieve a tuple `_IncludedMatch` that contains match information. This change allows the system to efficiently pop and check for existing matches in the scope, preventing redundant route evaluations.",
+        "tool_calls": [],
+        "ttft_ms": 558.9,
+        "e2e_ms": 1596.8,
+        "prompt_tokens": 712,
+        "completion_tokens": 71,
+        "cost_usd": 0.00249
+      },
+      "candidates": [
+        {
+          "label": "DeepSeek-V3",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "deepseek/deepseek-chat-v3-0324",
+          "content": "PR #17009 avoids duplicate route matching by introducing a new key `_FASTAPI_INCLUDED_MATCH_KEY` in the scope to store and retrieve the match result of an included route. This ensures that once a route is matched within an included router, the result is reused instead of reprocessing the same route again.",
+          "tool_calls": [],
+          "ttft_ms": 1547.0,
+          "e2e_ms": 4420.1,
+          "prompt_tokens": 1041,
+          "completion_tokens": 66,
+          "cost_usd": 0.000326
+        },
+        {
+          "label": "GPT-4.1-mini",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "openai/gpt-4.1-mini",
+          "content": "PR #17009 avoids duplicate route matching by storing and then popping a special key (_FASTAPI_INCLUDED_MATCH_KEY) from the scope's internal dictionary to track if a route has already been matched within an included router. This mechanism ensures that once a route match is found and recorded, subsequent matching attempts can detect and skip duplicates by checking and removing this key from the scope.",
+          "tool_calls": [],
+          "ttft_ms": 655.1,
+          "e2e_ms": 1871.6,
+          "prompt_tokens": 711,
+          "completion_tokens": 76,
+          "cost_usd": 0.000406
+        },
+        {
+          "label": "Llama-3.3-70B",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "meta-llama/llama-3.3-70b-instruct",
+          "content": "PR #17009 avoids duplicate route matching by introducing a new `_IncludedMatch` data structure to store the match result of an included router, and a `_pop_included_match` function to retrieve this result from the scope. This allows the router to keep track of the match result of an included router and avoid duplicate matching, thus improving routing performance.",
+          "tool_calls": [],
+          "ttft_ms": 270.6,
+          "e2e_ms": 773.1,
+          "prompt_tokens": 1010,
+          "completion_tokens": 71,
+          "cost_usd": 0.000652
+        }
+      ]
+    },
+    {
+      "id": "litellm-tool-pricing",
+      "repo": "BerriAI/litellm",
+      "task": "tool_call",
+      "source_url": "https://github.com/BerriAI/litellm/commit/4498dacee59ae8db96a41e639faecbcf1a544af0",
+      "session_id": null,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Use update_model_cost to record verified provider pricing changes. Use exact numeric and boolean types."
+        },
+        {
+          "role": "user",
+          "content": "For BerriAI/litellm cost map: update provider `anthropic`, model `claude-sonnet-4-5`, set input_cost_per_1m to 3.0, cached_input_cost_per_1m to 0.30, and supports_prompt_caching to true."
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "update_model_cost",
+            "description": "Update provider token cost table entry in LiteLLM model_prices_and_context_window.json.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "provider": {
+                  "type": "string"
+                },
+                "model": {
+                  "type": "string"
+                },
+                "input_cost_per_1m": {
+                  "type": "number"
+                },
+                "cached_input_cost_per_1m": {
+                  "type": "number"
+                },
+                "supports_prompt_caching": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "provider",
+                "model",
+                "cached_input_cost_per_1m",
+                "supports_prompt_caching"
+              ]
+            }
+          }
+        }
+      ],
+      "temperature": 0.0,
+      "extra_params": {
+        "max_tokens": 200
+      },
+      "primary": {
+        "label": "GPT-4o (Primary)",
+        "url": "https://openrouter.ai/api/v1",
+        "model": "openai/gpt-4o",
+        "content": "",
+        "tool_calls": [
+          {
+            "type": "function",
+            "index": 0,
+            "id": "call_bftNoDVIMzIfG4JixUPRclwv",
+            "function": {
+              "name": "update_model_cost",
+              "arguments": "{\"provider\":\"anthropic\",\"model\":\"claude-sonnet-4-5\",\"input_cost_per_1m\":3.0,\"cached_input_cost_per_1m\":0.3,\"supports_prompt_caching\":true}"
+            }
+          }
+        ],
+        "ttft_ms": 329.4,
+        "e2e_ms": 941.2,
+        "prompt_tokens": 165,
+        "completion_tokens": 57,
+        "cost_usd": 0.000983
+      },
+      "candidates": [
+        {
+          "label": "DeepSeek-V3",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "deepseek/deepseek-chat-v3-0324",
+          "content": "",
+          "tool_calls": [
+            {
+              "type": "function",
+              "index": 0,
+              "id": "01a2aaf8683dd6c25db1ea6557aca6a4",
+              "function": {
+                "name": "update_model_cost",
+                "arguments": "{\"provider\":\"anthropic\",\"model\":\"claude-sonnet-4-5\",\"input_cost_per_1m\":3.0,\"cached_input_cost_per_1m\":0.30,\"supports_prompt_caching\":true}"
+              }
+            }
+          ],
+          "ttft_ms": 1003.9,
+          "e2e_ms": 2868.3,
+          "prompt_tokens": 257,
+          "completion_tokens": 65,
+          "cost_usd": 0.000129
+        },
+        {
+          "label": "GPT-4.1-mini",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "openai/gpt-4.1-mini",
+          "content": "",
+          "tool_calls": [
+            {
+              "type": "function",
+              "index": 0,
+              "id": "call_Et9MB5akWTgBQqWfXqWkmNTE",
+              "function": {
+                "name": "update_model_cost",
+                "arguments": "{\"provider\":\"anthropic\",\"model\":\"claude-sonnet-4-5\",\"input_cost_per_1m\":3.0,\"cached_input_cost_per_1m\":0.30,\"supports_prompt_caching\":true}"
+              }
+            }
+          ],
+          "ttft_ms": 435.6,
+          "e2e_ms": 1244.6,
+          "prompt_tokens": 163,
+          "completion_tokens": 58,
+          "cost_usd": 0.000158
+        },
+        {
+          "label": "Llama-3.3-70B",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "meta-llama/llama-3.3-70b-instruct",
+          "content": "",
+          "tool_calls": [
+            {
+              "type": "function",
+              "index": 0,
+              "id": "call-a6d77db1-84c1-48d2-99f8-3845a711f0d5",
+              "function": {
+                "name": "update_model_cost",
+                "arguments": "{\"provider\": \"anthropic\", \"model\": \"claude-sonnet-4-5\", \"input_cost_per_1m\": \"3.0\", \"cached_input_cost_per_1m\": \"0.30\", \"supports_prompt_caching\": \"true\"}"
+              }
+            }
+          ],
+          "ttft_ms": 372.1,
+          "e2e_ms": 1063.2,
+          "prompt_tokens": 353,
+          "completion_tokens": 75,
+          "cost_usd": 0.000268
+        }
+      ]
+    },
+    {
+      "id": "litellm-issue-triage",
+      "repo": "BerriAI/litellm",
+      "task": "issue_triage_json",
+      "source_url": "https://github.com/BerriAI/litellm/issues/61566",
+      "session_id": null,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Triage this GitHub issue into a single raw JSON object ONLY. Start directly with `{` and end with `}` — NEVER wrap in markdown ```json fences or add prose. Required keys: repo (string), issue_number (integer), severity ('critical'|'high'|'medium'|'low'), subsystem (string), needs_maintainer (boolean), breaking_change (boolean), summary (string). Severity rubric: 'critical' ONLY for data corruption/security/segfault crash; 'high' for broken core runtime/API feature or unhandled exception in normal usage; 'medium' for wrong CLI flag/metadata/edge-case bug where a workaround exists; 'low' for docs-only or cosmetic issues. Set needs_maintainer=true for critical/high/medium code bugs, false only for docs-only/low issues. Set breaking_change=false unless the fix requires breaking public API compatibility."
+        },
+        {
+          "role": "user",
+          "content": "Repo: BerriAI/litellm\nIssue #61566: [Bug]: Preserve reasoning summaries alongside custom tool calls\n\n## Description\nThe non-streaming bridge returns a reasoning item without a summary when a custom tool call follows reasoning. Clients that read the summary lose the reasoning text.\n\n## Config\nDirect Python bridge call below.\n\n## LiteLLM Version\nPython source at 1b0d5912a5b43772469b1f7c753ce615f5139d35, with dependencies and the native extension from v1.115.0.\n\n## Steps to Repro\nRun the following with Python 3.13. No provider account or network call is needed.\n\n```python\nfrom litellm.types.utils import ModelResponse\nfrom litellm.responses.litellm_completion_transformation.transformation import LiteLLMCompletionResponsesConfig\n\ncall = {\"id\": \"call_example\", \"type\": \"function\", \"function\": {\"name\": \"record_text\", \"arguments\": '{\"content\":\"hello\"}'}}\nmessage = {\"role\": \"assistant\", \"content\": None, \"reasoning_content\": \"plan\", \"tool_calls\": [call]}\nsource = ModelResponse(model=\"example\", choices=[{\"index\": 0, \"finish_reason\": \"tool_calls\", \"message\": message}])\nrequest = {\"tools\": [{\"type\": \"custom\", \"name\": \"record_text\", \"description\": \"Record text\", \"format\": {\"type\": \"text\"}}]}\nresponse = LiteLLMCompletionResponsesConfig.transform_chat_completion_response_to_responses_api_response(request_input=\"example\", chat_completion_response=source, responses_api_request=request)\nprint([(item[\"type\"], item.get(\"summary\")) for item in response.model_dump()[\"output\"]])\n```\n\nObserved\n```text\n"
+        }
+      ],
+      "tools": null,
+      "temperature": 0.0,
+      "extra_params": {
+        "max_tokens": 300
+      },
+      "primary": {
+        "label": "GPT-4o (Primary)",
+        "url": "https://openrouter.ai/api/v1",
+        "model": "openai/gpt-4o",
+        "content": "{ \"repo\": \"BerriAI/litellm\", \"issue_number\": 61566, \"severity\": \"medium\", \"subsystem\": \"non-streaming bridge\", \"needs_maintainer\": true, \"breaking_change\": false, \"summary\": \"Reasoning summaries are not preserved when a custom tool call follows reasoning in non-streaming bridge.\" }",
+        "tool_calls": [],
+        "ttft_ms": 444.6,
+        "e2e_ms": 1270.2,
+        "prompt_tokens": 555,
+        "completion_tokens": 75,
+        "cost_usd": 0.002138
+      },
+      "candidates": [
+        {
+          "label": "DeepSeek-V3",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "deepseek/deepseek-chat-v3-0324",
+          "content": "```json\n{\n  \"repo\": \"BerriAI/litellm\",\n  \"issue_number\": 61566,\n  \"severity\": \"medium\",\n  \"subsystem\": \"response_transformation\",\n  \"needs_maintainer\": true,\n  \"breaking_change\": false,\n  \"summary\": \"Non-streaming bridge drops reasoning summary when custom tool call is present\"\n}\n```",
+          "tool_calls": [],
+          "ttft_ms": 1203.4,
+          "e2e_ms": 3438.2,
+          "prompt_tokens": 579,
+          "completion_tokens": 83,
+          "cost_usd": 0.000228
+        },
+        {
+          "label": "GPT-4.1-mini",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "openai/gpt-4.1-mini",
+          "content": "{\n  \"repo\": \"BerriAI/litellm\",\n  \"issue_number\": 61566,\n  \"severity\": \"medium\",\n  \"subsystem\": \"non-streaming bridge / response transformation\",\n  \"needs_maintainer\": true,\n  \"breaking_change\": false,\n  \"summary\": \"The non-streaming bridge drops reasoning summaries when a custom tool call follows reasoning, causing clients that read the summary to lose the reasoning text.\"\n}",
+          "tool_calls": [],
+          "ttft_ms": 519.2,
+          "e2e_ms": 1483.5,
+          "prompt_tokens": 555,
+          "completion_tokens": 95,
+          "cost_usd": 0.000374
+        },
+        {
+          "label": "Llama-3.3-70B",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "meta-llama/llama-3.3-70b-instruct",
+          "content": "{ \"repo\": \"BerriAI/litellm\", \"issue_number\": 61566, \"severity\": \"medium\", \"subsystem\": \"LiteLLMCompletionResponsesConfig\", \"needs_maintainer\": true, \"breaking_change\": false, \"summary\": \"Reasoning summaries are lost when custom tool calls follow reasoning in non-streaming bridge\" }",
+          "tool_calls": [],
+          "ttft_ms": 397.1,
+          "e2e_ms": 1134.4,
+          "prompt_tokens": 558,
+          "completion_tokens": 76,
+          "cost_usd": 0.000389
+        }
+      ]
+    },
+    {
+      "id": "litellm-commit-msg",
+      "repo": "BerriAI/litellm",
+      "task": "commit_message",
+      "source_url": "https://github.com/BerriAI/litellm/commit/4498dacee59ae8db96a41e639faecbcf1a544af0",
+      "session_id": null,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Write a single-line conventional commit message (`fix(scope): ...`) for this git diff. Output ONLY the raw commit message text — no markdown code fences, no quotes, no explanation."
+        },
+        {
+          "role": "user",
+          "content": "Repo: BerriAI/litellm\nDiff:\n--- a/litellm/llms/ollama/chat/transformation.py\n+++ b/litellm/llms/ollama/chat/transformation.py\n@@ -64,7 +64,7 @@\n )\n from litellm.types.utils import ModelResponse, ModelResponseStream\n \n-from ..common_utils import OllamaError, ollama_think, reject_input_audio\n+from ..common_utils import OllamaError, cached_prompt_tokens_details, done_chunk_usage, ollama_think, reject_input_audio\n \n if TYPE_CHECKING:\n     from litellm.litellm_core_utils.litellm_logging import Logging as _LiteLLMLoggingObj\n@@ -540,6 +540,9 @@ def transform_response(\n                     prompt_tokens=prompt_tokens,\n                     completion_tokens=completion_tokens,\n                     total_tokens=sum_of(prompt_tokens, completion_tokens),\n+                    prompt_tokens_details=cached_prompt_tokens_details(\n+                        response_fields.get(\"prompt_eval_cached_count\"), prompt_eval_count\n+                    ),\n                 )\n             ),\n         )\n@@ -580,11 +583,7 @@ def _done_chunk_usage(chunk: Mapping[str, object]) -> ChatCompletionUsageBlock |\n     eval_count: Final = chunk.get(\"eval_count\")\n     if chunk.get(\"done\") is not True or not isinstance(prompt_eval_count, int) or not isinstance(eval_count, int):\n         return None\n-    return ChatCompletionUsageBlock(\n-        prompt_tokens=prompt_eval_count,\n-        completion_tokens=eval_count,\n-        total_tokens=prompt_eval_count + eval_count,\n-    )\n+    return done_chunk_usage(chunk, prompt_eval_count, eval_count)\n \n \n\n\n--- a/litellm/llms/ollama/common_utils.py\n+++ b/litellm/llms/ollama/common_utils.py\n@@ -28,7 +28,8 @@\n from litellm.litellm_core_utils.reasoning_effort_utils import warn_dropped_reasoning\n from litell"
+        }
+      ],
+      "tools": null,
+      "temperature": 0.0,
+      "extra_params": {
+        "max_tokens": 120
+      },
+      "primary": {
+        "label": "GPT-4o (Primary)",
+        "url": "https://openrouter.ai/api/v1",
+        "model": "openai/gpt-4o",
+        "content": "fix(ollama): add prompt token details and refactor chunk usage calculation",
+        "tool_calls": [],
+        "ttft_ms": 373.6,
+        "e2e_ms": 1067.3,
+        "prompt_tokens": 467,
+        "completion_tokens": 15,
+        "cost_usd": 0.001318
+      },
+      "candidates": [
+        {
+          "label": "DeepSeek-V3",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "deepseek/deepseek-chat-v3-0324",
+          "content": "fix(ollama): add prompt tokens details and refactor usage chunk logic",
+          "tool_calls": [],
+          "ttft_ms": 507.9,
+          "e2e_ms": 1451.0,
+          "prompt_tokens": 526,
+          "completion_tokens": 15,
+          "cost_usd": 0.000147
+        },
+        {
+          "label": "GPT-4.1-mini",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "openai/gpt-4.1-mini",
+          "content": "fix(ollama): use cached_prompt_tokens_details and done_chunk_usage for token usage calculation",
+          "tool_calls": [],
+          "ttft_ms": 225.7,
+          "e2e_ms": 644.7,
+          "prompt_tokens": 467,
+          "completion_tokens": 19,
+          "cost_usd": 0.000217
+        },
+        {
+          "label": "Llama-3.3-70B",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "meta-llama/llama-3.3-70b-instruct",
+          "content": "fix(ollama): add cached prompt tokens details and refactor done chunk usage calculation",
+          "tool_calls": [],
+          "ttft_ms": 153.9,
+          "e2e_ms": 439.9,
+          "prompt_tokens": 494,
+          "completion_tokens": 17,
+          "cost_usd": 0.000305
+        }
+      ]
+    },
+    {
+      "id": "langchain-manifest-json",
+      "repo": "langchain-ai/langchain",
+      "task": "manifest_json",
+      "source_url": "https://github.com/langchain-ai/langchain/blob/master/libs/core/pyproject.toml",
+      "session_id": null,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Extract repository package metadata into a single raw JSON object ONLY. Start directly with `{` and end with `}` — NEVER wrap in markdown ```json fences or add prose. Match the exact requested key names and JSON value types (boolean, integer, string). Required keys: package (string), build_backend (string), license (string), is_production_stable (boolean), min_python (string)."
+        },
+        {
+          "role": "user",
+          "content": "Repository: langchain-ai/langchain\nFile: libs/core/pyproject.toml\n\n[build-system]\nrequires = [\"hatchling\"]\nbuild-backend = \"hatchling.build\"\n\n[project]\nname = \"langchain-core\"\ndescription = \"Building applications with LLMs through composability\"\nlicense = {text = \"MIT\"}\nreadme = \"README.md\"\nclassifiers = [\n    \"Development Status :: 5 - Production/Stable\",\n    \"Intended Audience :: Developers\",\n    \"License :: OSI Approved :: MIT License\",\n    \"Programming Language :: Python :: 3\",\n    \"Programming Language :: Python :: 3.11\",\n    \"Programming Language :: Python :: 3.12\",\n    \"Programming Language :: Python :: 3.13\",\n    \"Programming Language :: Python :: 3.14\",\n    \"Programming Language :: Python :: 3.15\",\n    \"Topic :: Scientific/Engineering :: Artificial Intelligence\",\n    \"Topic :: Software Development :: Libraries :: Python Modules\",\n]\n\nversion = \"1.9.6\"\nrequires-python = \">=3.11.0,<4.0.0\"\ndependencies = [\n    \"langsmith>=0.16.12,<1.0.0\",\n    \"httpx>=0.23.0\",\n    # Remove once our minimum httpx version requires certifi>=2026.10.19.\n    \"certifi>=2026.10.19\",\n    \"tenacity!=8.4.0,>=8.1.0\",\n    \"jsonpatch>=1.33.0\",\n    \"jsonpointer>=1.9\",\n    \"PyYAML>=5.3.0\",\n    \"typing-extensions>=4.7.0\",\n    \"packaging>=23.2.0\",\n    \"pydantic>=2.7.4,<3.0.0\",\n    \"uuid-utils>=0.12.0\",\n    \"langchain-protocol>=0.0.22\",\n]\n\n[project.urls]\nHomepage = \"https://docs.langchain.com/\"\nDocumentation = \"https://reference.langchain.com/python/langchain_core/\"\nRepository = \"https://github.com/langchain-ai/langchain\"\nIssues = \"https://github.com/langchain-ai/langchai"
+        }
+      ],
+      "tools": null,
+      "temperature": 0.0,
+      "extra_params": {
+        "max_tokens": 220
+      },
+      "primary": {
+        "label": "GPT-4o (Primary)",
+        "url": "https://openrouter.ai/api/v1",
+        "model": "openai/gpt-4o",
+        "content": "{  \n  \"package\": \"langchain-core\",  \n  \"build_backend\": \"hatchling.build\",  \n  \"license\": \"MIT\",  \n  \"is_production_stable\": true,  \n  \"min_python\": \"3.11.0\"  \n}",
+        "tool_calls": [],
+        "ttft_ms": 308.5,
+        "e2e_ms": 881.3,
+        "prompt_tokens": 555,
+        "completion_tokens": 57,
+        "cost_usd": 0.001958
+      },
+      "candidates": [
+        {
+          "label": "DeepSeek-V3",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "deepseek/deepseek-chat-v3-0324",
+          "content": "```json\n{\n  \"package\": \"langchain-core\",\n  \"build_backend\": \"hatchling.build\",\n  \"license\": \"MIT\",\n  \"is_production_stable\": true,\n  \"min_python\": \"3.11.0\"\n}\n```",
+          "tool_calls": [],
+          "ttft_ms": 1075.0,
+          "e2e_ms": 3071.5,
+          "prompt_tokens": 569,
+          "completion_tokens": 57,
+          "cost_usd": 0.000199
+        },
+        {
+          "label": "GPT-4.1-mini",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "openai/gpt-4.1-mini",
+          "content": "{\n  \"package\": \"langchain-core\",\n  \"build_backend\": \"hatchling.build\",\n  \"license\": \"MIT\",\n  \"is_production_stable\": true,\n  \"min_python\": \"3.11.0\"\n}",
+          "tool_calls": [],
+          "ttft_ms": 457.1,
+          "e2e_ms": 1306.0,
+          "prompt_tokens": 555,
+          "completion_tokens": 52,
+          "cost_usd": 0.000305
+        },
+        {
+          "label": "Llama-3.3-70B",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "meta-llama/llama-3.3-70b-instruct",
+          "content": "{\n\"package\": \"langchain-core\",\n\"build_backend\": \"hatchling.build\",\n\"license\": \"MIT\",\n\"is_production_stable\": true,\n\"min_python\": \"3.11.0\"\n}",
+          "tool_calls": [],
+          "ttft_ms": 148.4,
+          "e2e_ms": 424.1,
+          "prompt_tokens": 579,
+          "completion_tokens": 45,
+          "cost_usd": 0.000377
+        }
+      ]
+    },
+    {
+      "id": "langchain-issue-triage",
+      "repo": "langchain-ai/langchain",
+      "task": "issue_triage_json",
+      "source_url": "https://github.com/langchain-ai/langchain/issues/42626",
+      "session_id": null,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Triage this GitHub issue into a single raw JSON object ONLY. Start directly with `{` and end with `}` — NEVER wrap in markdown ```json fences or add prose. Required keys: repo (string), issue_number (integer), severity ('critical'|'high'|'medium'|'low'), subsystem (string), needs_maintainer (boolean), breaking_change (boolean), summary (string). Severity rubric: 'critical' ONLY for data corruption/security/segfault crash; 'high' for broken core runtime/API feature or unhandled exception in normal usage; 'medium' for wrong CLI flag/metadata/edge-case bug where a workaround exists; 'low' for docs-only or cosmetic issues. Set needs_maintainer=true for critical/high/medium code bugs, false only for docs-only/low issues. Set breaking_change=false unless the fix requires breaking public API compatibility."
+        },
+        {
+          "role": "user",
+          "content": "Repo: langchain-ai/langchain\nIssue #42626: BM25ToolRetriever: KeyError 'properties' when one tool has no parameters\n\n### Submission checklist\n\n- [x] The bug is not resolved by updating to the latest stable version of LangChain (or the specific integration package).\n- [x] This is not related to the langchain-community package.\n\n### How did you discover this issue?\n\nOther — please explain\n\n### Package (Required)\n\n- [x] langchain\n- [ ] langchain-openai\n- [ ] langchain-anthropic\n- [ ] langchain-classic\n- [x] langchain-core\n- [ ] langchain-model-profiles\n- [ ] langchain-tests\n- [ ] langchain-text-splitters\n- [ ] langchain-chroma\n- [ ] langchain-deepseek\n- [ ] langchain-exa\n- [ ] langchain-fireworks\n- [ ] langchain-groq\n- [ ] langchain-huggingface\n- [ ] langchain-mistralai\n- [ ] langchain-nomic\n- [ ] langchain-ollama\n- [ ] langchain-openrouter\n- [ ] langchain-perplexity\n- [ ] langchain-qdrant\n- [ ] langchain-typesafe\n- [ ] langchain-xai\n- [ ] Other / not sure / general\n\n### Related Issues / PRs\n\n#39916\n\n### Reproduction Steps / Example Code (Python)\n\n```python\nfrom langchain.agents.middleware import BM25ToolRetriever\nfrom langchain_core.tools import StructuredTool\n\nweather = StructuredTool(\n    name=\"get_weather\",\n    description=\"Get the weather for a city.\",\n    args_schema={\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}}},\n    func=lambda city: city,\n)\nping = StructuredTool(\n    name=\"ping\",\n    description=\"Check that the server is up.\",\n    args_schema={\"type\": \"object\", \"addition"
+        }
+      ],
+      "tools": null,
+      "temperature": 0.0,
+      "extra_params": {
+        "max_tokens": 300
+      },
+      "primary": {
+        "label": "GPT-4o (Primary)",
+        "url": "https://openrouter.ai/api/v1",
+        "model": "openai/gpt-4o",
+        "content": "{ \"repo\": \"langchain-ai/langchain\", \"issue_number\": 42626, \"severity\": \"high\", \"subsystem\": \"BM25ToolRetriever\", \"needs_maintainer\": true, \"breaking_change\": false, \"summary\": \"BM25ToolRetriever raises KeyError 'properties' when a tool has no parameters.\" }",
+        "tool_calls": [],
+        "ttft_ms": 403.4,
+        "e2e_ms": 1152.6,
+        "prompt_tokens": 604,
+        "completion_tokens": 71,
+        "cost_usd": 0.00222
+      },
+      "candidates": [
+        {
+          "label": "DeepSeek-V3",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "deepseek/deepseek-chat-v3-0324",
+          "content": "```json\n{\n  \"repo\": \"langchain-ai/langchain\",\n  \"issue_number\": 42626,\n  \"severity\": \"high\",\n  \"subsystem\": \"agents/middleware\",\n  \"needs_maintainer\": true,\n  \"breaking_change\": false,\n  \"summary\": \"BM25ToolRetriever throws KeyError 'properties' when a tool has no parameters due to missing schema validation\"\n}\n```",
+          "tool_calls": [],
+          "ttft_ms": 1265.2,
+          "e2e_ms": 3614.9,
+          "prompt_tokens": 623,
+          "completion_tokens": 93,
+          "cost_usd": 0.000249
+        },
+        {
+          "label": "GPT-4.1-mini",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "openai/gpt-4.1-mini",
+          "content": "{\n  \"repo\": \"langchain-ai/langchain\",\n  \"issue_number\": 42626,\n  \"severity\": \"high\",\n  \"subsystem\": \"BM25ToolRetriever\",\n  \"needs_maintainer\": true,\n  \"breaking_change\": false,\n  \"summary\": \"BM25ToolRetriever raises a KeyError 'properties' when one tool has no parameters in its args_schema\"\n}",
+          "tool_calls": [],
+          "ttft_ms": 505.3,
+          "e2e_ms": 1443.7,
+          "prompt_tokens": 604,
+          "completion_tokens": 84,
+          "cost_usd": 0.000376
+        },
+        {
+          "label": "Llama-3.3-70B",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "meta-llama/llama-3.3-70b-instruct",
+          "content": "{ \"repo\": \"langchain-ai/langchain\", \"issue_number\": 42626, \"severity\": \"medium\", \"subsystem\": \"BM25ToolRetriever\", \"needs_maintainer\": true, \"breaking_change\": false, \"summary\": \"BM25ToolRetriever raises KeyError 'properties' when a tool has no parameters\" }",
+          "tool_calls": [],
+          "ttft_ms": 145.7,
+          "e2e_ms": 416.3,
+          "prompt_tokens": 637,
+          "completion_tokens": 76,
+          "cost_usd": 0.000436
+        }
+      ]
+    },
+    {
+      "id": "langchain-tool-pytest",
+      "repo": "langchain-ai/langchain",
+      "task": "tool_call",
+      "source_url": "https://github.com/langchain-ai/langchain/issues/42626",
+      "session_id": null,
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a coding agent working on langchain-ai/langchain. Call run_pytest with exact integer and boolean arguments."
+        },
+        {
+          "role": "user",
+          "content": "Before patching langchain#42626 (BM25ToolRetriever KeyError 'properties'), run pytest on `libs/langchain/tests/unit_tests/tools/test_bm25_retriever.py` filtering by keyword `no_parameters`, stopping after 2 failures, with verbose output enabled."
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "search_code",
+            "description": "Search repository source files for a symbol or regex pattern.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "query": {
+                  "type": "string",
+                  "description": "Symbol or pattern to search for"
+                },
+                "path": {
+                  "type": "string",
+                  "description": "Directory or file path prefix"
+                },
+                "max_results": {
+                  "type": "integer",
+                  "description": "Maximum number of matches to return"
+                }
+              },
+              "required": [
+                "query",
+                "path",
+                "max_results"
+              ]
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "read_file",
+            "description": "Read a slice of lines from a repository file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "Repository-relative file path"
+                },
+                "start_line": {
+                  "type": "integer",
+                  "description": "1-indexed start line"
+                },
+                "end_line": {
+                  "type": "integer",
+                  "description": "1-indexed end line (inclusive)"
+                }
+              },
+              "required": [
+                "path",
+                "start_line",
+                "end_line"
+              ]
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "run_pytest",
+            "description": "Run targeted pytest checks inside the repository.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "test_path": {
+                  "type": "string",
+                  "description": "Path to test file or directory"
+                },
+                "keyword": {
+                  "type": "string",
+                  "description": "Pytest -k filter expression"
+                },
+                "max_failures": {
+                  "type": "integer",
+                  "description": "Stop after N failures"
+                },
+                "verbose": {
+                  "type": "boolean",
+                  "description": "Enable verbose pytest output"
+                }
+              },
+              "required": [
+                "test_path",
+                "max_failures",
+                "verbose"
+              ]
+            }
+          }
+        }
+      ],
+      "temperature": 0.0,
+      "extra_params": {
+        "max_tokens": 200
+      },
+      "primary": {
+        "label": "GPT-4o (Primary)",
+        "url": "https://openrouter.ai/api/v1",
+        "model": "openai/gpt-4o",
+        "content": "",
+        "tool_calls": [
+          {
+            "type": "function",
+            "index": 0,
+            "id": "call_fzDObOdFfyVYOzAZIPHdHJFM",
+            "function": {
+              "name": "run_pytest",
+              "arguments": "{\"test_path\":\"libs/langchain/tests/unit_tests/tools/test_bm25_retriever.py\",\"keyword\":\"no_parameters\",\"max_failures\":2,\"verbose\":true}"
+            }
+          }
+        ],
+        "ttft_ms": 334.2,
+        "e2e_ms": 954.9,
+        "prompt_tokens": 277,
+        "completion_tokens": 45,
+        "cost_usd": 0.001143
+      },
+      "candidates": [
+        {
+          "label": "DeepSeek-V3",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "deepseek/deepseek-chat-v3-0324",
+          "content": "",
+          "tool_calls": [
+            {
+              "type": "function",
+              "index": 0,
+              "id": "01a2aaf85fe976f63f405c09003ab818",
+              "function": {
+                "name": "run_pytest",
+                "arguments": "{\"test_path\":\"libs/langchain/tests/unit_tests/tools/test_bm25_retriever.py\",\"keyword\":\"no_parameters\",\"max_failures\":2,\"verbose\":true}"
+              }
+            }
+          ],
+          "ttft_ms": 903.6,
+          "e2e_ms": 2581.9,
+          "prompt_tokens": 515,
+          "completion_tokens": 57,
+          "cost_usd": 0.000186
+        },
+        {
+          "label": "GPT-4.1-mini",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "openai/gpt-4.1-mini",
+          "content": "",
+          "tool_calls": [
+            {
+              "type": "function",
+              "index": 0,
+              "id": "call_if1N6qxloTqJe2aBY2c1Eobm",
+              "function": {
+                "name": "run_pytest",
+                "arguments": "{\"test_path\":\"libs/langchain/tests/unit_tests/tools/test_bm25_retriever.py\",\"keyword\":\"no_parameters\",\"max_failures\":2,\"verbose\":true}"
+              }
+            }
+          ],
+          "ttft_ms": 488.7,
+          "e2e_ms": 1396.2,
+          "prompt_tokens": 275,
+          "completion_tokens": 46,
+          "cost_usd": 0.000184
+        },
+        {
+          "label": "Llama-3.3-70B",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "meta-llama/llama-3.3-70b-instruct",
+          "content": "",
+          "tool_calls": [
+            {
+              "type": "function",
+              "index": 0,
+              "id": "5rnhxqp8h",
+              "function": {
+                "name": "run_pytest",
+                "arguments": "{\"keyword\":\"no_parameters\",\"max_failures\":2,\"test_path\":\"libs/langchain/tests/unit_tests/tools/test_bm25_retriever.py\",\"verbose\":true}"
+              }
+            }
+          ],
+          "ttft_ms": 155.9,
+          "e2e_ms": 445.3,
+          "prompt_tokens": 577,
+          "completion_tokens": 50,
+          "cost_usd": 0.00038
+        }
+      ]
+    },
+    {
+      "id": "pydantic-manifest-json",
+      "repo": "pydantic/pydantic",
+      "task": "manifest_json",
+      "source_url": "https://github.com/pydantic/pydantic/blob/main/pyproject.toml",
+      "session_id": null,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Extract repository package metadata into a single raw JSON object ONLY. Start directly with `{` and end with `}` — NEVER wrap in markdown ```json fences or add prose. Match the exact requested key names and JSON value types (boolean, integer, string). Required keys: package (string), build_backend (string), license (string), min_python (string)."
+        },
+        {
+          "role": "user",
+          "content": "Repository: pydantic/pydantic\nFile: pyproject.toml\n\n[build-system]\nrequires = ['hatchling', 'hatch-fancy-pypi-readme>=22.5.0']\nbuild-backend = 'hatchling.build'\n\n[project]\nname = 'pydantic'\ndescription = 'Data validation using Python type hints'\nauthors = [\n    {name = 'Samuel Colvin', email = 'maintainer@example.org'},\n    {name = 'Eric Jolibois', email = 'maintainer@example.org'},\n    {name = 'Hasan Ramezani', email = 'maintainer@example.org'},\n    {name = 'Adrian Garcia Badaracco', email = 'maintainer@example.org'},\n    {name = 'Terrence Dorsey', email = 'maintainer@example.org'},\n    {name = 'David Montague', email = 'maintainer@example.org'},\n    {name = 'Serge Matveenko', email = 'maintainer@example.org'},\n    {name = 'Marcelo Trylesinski', email = 'maintainer@example.org'},\n    {name = 'Sydney Runkle', email = 'maintainer@example.org'},\n    {name = 'David Hewitt', email = 'maintainer@example.org'},\n    {name = 'Alex Hall', email = 'maintainer@example.org'},\n    {name = 'Victorien Plot', email = 'maintainer@example.org'},\n]\nlicense = 'MIT'\nlicense-files = ['LICENSE']\nclassifiers = [\n    'Development Status :: 5 - Production/Stable',\n    'Programming Language :: Python',\n    'Programming Language :: Python :: Implementation :: CPython',\n    'Programming Language :: Python :: Implementation :: PyPy',\n    'Programming Language :: Python :: Implementation :: GraalPy',\n    'Programming Language :: Python :: 3',\n    'Programming Language :: Python :: 3 :: Only',\n    'Programming Language :: Python :: 3.11',\n    'Programming La"
+        }
+      ],
+      "tools": null,
+      "temperature": 0.0,
+      "extra_params": {
+        "max_tokens": 220
+      },
+      "primary": {
+        "label": "GPT-4o (Primary)",
+        "url": "https://openrouter.ai/api/v1",
+        "model": "openai/gpt-4o",
+        "content": "{  \n  \"package\": \"pydantic\",  \n  \"build_backend\": \"hatchling.build\",  \n  \"license\": \"MIT\",  \n  \"min_python\": \"3.7\"  \n}",
+        "tool_calls": [],
+        "ttft_ms": 373.4,
+        "e2e_ms": 1066.7,
+        "prompt_tokens": 487,
+        "completion_tokens": 44,
+        "cost_usd": 0.001657
+      },
+      "candidates": [
+        {
+          "label": "DeepSeek-V3",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "deepseek/deepseek-chat-v3-0324",
+          "content": "```json\n{\n    \"package\": \"pydantic\",\n    \"build_backend\": \"hatchling.build\",\n    \"license\": \"MIT\",\n    \"min_python\": \"3.11\"\n}\n```",
+          "tool_calls": [],
+          "ttft_ms": 1012.4,
+          "e2e_ms": 2892.6,
+          "prompt_tokens": 511,
+          "completion_tokens": 46,
+          "cost_usd": 0.000174
+        },
+        {
+          "label": "GPT-4.1-mini",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "openai/gpt-4.1-mini",
+          "content": "{\n  \"package\": \"pydantic\",\n  \"build_backend\": \"hatchling.build\",\n  \"license\": \"MIT\",\n  \"min_python\": \"3.11\"\n}",
+          "tool_calls": [],
+          "ttft_ms": 464.1,
+          "e2e_ms": 1326.0,
+          "prompt_tokens": 487,
+          "completion_tokens": 40,
+          "cost_usd": 0.000259
+        },
+        {
+          "label": "Llama-3.3-70B",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "meta-llama/llama-3.3-70b-instruct",
+          "content": "{\n\"package\": \"pydantic\",\n\"build_backend\": \"hatchling.build\",\n\"license\": \"MIT\",\n\"min_python\": \"3.7\"\n}",
+          "tool_calls": [],
+          "ttft_ms": 342.2,
+          "e2e_ms": 977.9,
+          "prompt_tokens": 514,
+          "completion_tokens": 36,
+          "cost_usd": 0.000332
+        }
+      ]
+    },
+    {
+      "id": "pydantic-issue-triage",
+      "repo": "pydantic/pydantic",
+      "task": "issue_triage_json",
+      "source_url": "https://github.com/pydantic/pydantic/issues/14644",
+      "session_id": null,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Triage this GitHub issue into a single raw JSON object ONLY. Start directly with `{` and end with `}` — NEVER wrap in markdown ```json fences or add prose. Required keys: repo (string), issue_number (integer), severity ('critical'|'high'|'medium'|'low'), subsystem (string), needs_maintainer (boolean), breaking_change (boolean), summary (string). Severity rubric: 'critical' ONLY for data corruption/security/segfault crash; 'high' for broken core runtime/API feature or unhandled exception in normal usage; 'medium' for wrong CLI flag/metadata/edge-case bug where a workaround exists; 'low' for docs-only or cosmetic issues. Set needs_maintainer=true for critical/high/medium code bugs, false only for docs-only/low issues. Set breaking_change=false unless the fix requires breaking public API compatibility."
+        },
+        {
+          "role": "user",
+          "content": "Repo: pydantic/pydantic\nIssue #14644: Recursion guard can cause false recursion_loop errors after depth-limit failure\n\n### Initial Checks\n\n\n### Description\n\nWhile testing recursive model validation, I noticed that the result can depend on the order of fields in a model.\n\nThe issue seems to happen when a recursive union has an `Any` fallback and the input contains a deeply nested dictionary with a subtree that is also referenced by another field.\n\nI was able to reproduce this with the latest Pydantic release (2.14.4).\n\nIn my reproduction:\n\n- Validating the subtree on its own works.\n- Validating the subtree before the deeply nested field works.\n- Validating the deeply nested field first causes the later subtree validation to raise `recursion_loop`.\n\nI looked into `pydantic-core/src/recursion_guard.rs` and noticed that `RecursionGuard::new()` inserts the `(obj_id, node_id)` pair before checking the recursion depth.\n\nIf `incr_depth()` reports that the limit has been reached, the function returns `RecursionError::Depth` immediately. Since the guard hasn't been constructed yet, its `Drop` implementation doesn't run, so the inserted identity appears to remain in the recursion state.\n\nThe union validator can continue with another choice after the first one fails, using the same validation state. This seems to be why the stale identity can affect validation of a later field.\n\nI would expect both field orders to produce the same result here. The selected subtree is not cyclic and can be validated indepen"
+        }
+      ],
+      "tools": null,
+      "temperature": 0.0,
+      "extra_params": {
+        "max_tokens": 300
+      },
+      "primary": {
+        "label": "GPT-4o (Primary)",
+        "url": "https://openrouter.ai/api/v1",
+        "model": "openai/gpt-4o",
+        "content": "{  \n  \"repo\": \"pydantic/pydantic\",  \n  \"issue_number\": 14644,  \n  \"severity\": \"high\",  \n  \"subsystem\": \"validation\",  \n  \"needs_maintainer\": true,  \n  \"breaking_change\": false,  \n  \"summary\": \"Recursion guard causes false recursion_loop errors after depth-limit failure due to stale identity in validation state.\"  \n}",
+        "tool_calls": [],
+        "ttft_ms": 363.7,
+        "e2e_ms": 1039.3,
+        "prompt_tokens": 502,
+        "completion_tokens": 87,
+        "cost_usd": 0.002125
+      },
+      "candidates": [
+        {
+          "label": "DeepSeek-V3",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "deepseek/deepseek-chat-v3-0324",
+          "content": "```json\n{\n  \"repo\": \"pydantic/pydantic\",\n  \"issue_number\": 14644,\n  \"severity\": \"high\",\n  \"subsystem\": \"core/validation\",\n  \"needs_maintainer\": true,\n  \"breaking_change\": false,\n  \"summary\": \"Recursion guard can cause false recursion_loop errors after depth-limit failure due to stale state retention\"\n}\n```",
+          "tool_calls": [],
+          "ttft_ms": 1246.7,
+          "e2e_ms": 3561.9,
+          "prompt_tokens": 512,
+          "completion_tokens": 89,
+          "cost_usd": 0.000217
+        },
+        {
+          "label": "GPT-4.1-mini",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "openai/gpt-4.1-mini",
+          "content": "{\n  \"repo\": \"pydantic/pydantic\",\n  \"issue_number\": 14644,\n  \"severity\": \"medium\",\n  \"subsystem\": \"validation/recursion_guard\",\n  \"needs_maintainer\": true,\n  \"breaking_change\": false,\n  \"summary\": \"Recursion guard can cause false recursion_loop errors after depth-limit failure due to stale recursion state when validating recursive unions with Any fallback and deeply nested dictionaries, causing validation results to depend on field order.\"\n}",
+          "tool_calls": [],
+          "ttft_ms": 549.8,
+          "e2e_ms": 1570.8,
+          "prompt_tokens": 502,
+          "completion_tokens": 103,
+          "cost_usd": 0.000366
+        },
+        {
+          "label": "Llama-3.3-70B",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "meta-llama/llama-3.3-70b-instruct",
+          "content": "{ \"repo\": \"pydantic/pydantic\", \"issue_number\": 14644, \"severity\": \"medium\", \"subsystem\": \"validation\", \"needs_maintainer\": true, \"breaking_change\": false, \"summary\": \"Recursion guard can cause false recursion_loop errors after depth-limit failure in recursive model validation with deeply nested dictionaries\" }",
+          "tool_calls": [],
+          "ttft_ms": 241.5,
+          "e2e_ms": 690.0,
+          "prompt_tokens": 527,
+          "completion_tokens": 75,
+          "cost_usd": 0.00037
+        }
+      ]
+    },
+    {
+      "id": "pydantic-commit-msg",
+      "repo": "pydantic/pydantic",
+      "task": "commit_message",
+      "source_url": "https://github.com/pydantic/pydantic/commit/fb76d3a1accd9ecd7ba8782362b4844cec228d8c",
+      "session_id": null,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Write a single-line conventional commit message (`fix(scope): ...`) for this git diff. Output ONLY the raw commit message text — no markdown code fences, no quotes, no explanation."
+        },
+        {
+          "role": "user",
+          "content": "Repo: pydantic/pydantic\nDiff:\n--- a/pydantic-core/src/validators/float.rs\n+++ b/pydantic-core/src/validators/float.rs\n@@ -114,7 +114,7 @@ impl Validator for ConstrainedFloatValidator {\n             let tolerance = 1e-9;\n             let rounded_div = (float / multiple_of).round();\n             let diff = (float - (rounded_div * multiple_of)).abs();\n-            if diff > tolerance {\n+            if !matches!(diff.partial_cmp(&tolerance), Some(Ordering::Less | Ordering::Equal)) {\n                 return Err(ValError::new(\n                     ErrorType::MultipleOf {\n                         multiple_of: multiple_of.into(),\n\n--- a/tests/types/test_float.py\n+++ b/tests/types/test_float.py\n@@ -242,6 +242,15 @@ def test_number_multiple_of_float_invalid(value):\n     ]\n \n \n+@pytest.mark.parametrize('value', [math.inf, -math.inf, math.nan])\n+def test_number_multiple_of_float_non_finite(value: float) -> None:\n+    \"\"\"https://github.com/pydantic/pydantic/issues/14591\"\"\"\n+    ta = TypeAdapter(Annotated[float, annotated_types.MultipleOf(2.0)])\n+\n+    with pytest.raises(ValidationError, check=lambda e: e.errors()[0]['type'] == 'multiple_of'):\n+        ta.validate_python(value)\n+\n+\n @pytest.mark.parametrize('multiple_of', [0.0, -0.0, -0.1, math.nan, math.inf, -math.inf])\n def test_number_multiple_of_float_invalid_constraint(multiple_of: float) -> None:\n     \"\"\"https://github.com/pydantic/pydantic/issues/13860\"\"\""
+        }
+      ],
+      "tools": null,
+      "temperature": 0.0,
+      "extra_params": {
+        "max_tokens": 120
+      },
+      "primary": {
+        "label": "GPT-4o (Primary)",
+        "url": "https://openrouter.ai/api/v1",
+        "model": "openai/gpt-4o",
+        "content": "fix(validators): handle non-finite floats in multiple_of validation",
+        "tool_calls": [],
+        "ttft_ms": 294.7,
+        "e2e_ms": 842.0,
+        "prompt_tokens": 412,
+        "completion_tokens": 13,
+        "cost_usd": 0.00116
+      },
+      "candidates": [
+        {
+          "label": "DeepSeek-V3",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "deepseek/deepseek-chat-v3-0324",
+          "content": "fix(validation): handle non-finite floats in multiple_of validation",
+          "tool_calls": [],
+          "ttft_ms": 496.4,
+          "e2e_ms": 1418.2,
+          "prompt_tokens": 446,
+          "completion_tokens": 13,
+          "cost_usd": 0.000124
+        },
+        {
+          "label": "GPT-4.1-mini",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "openai/gpt-4.1-mini",
+          "content": "fix(float): correctly compare diff with tolerance using partial_cmp in multiple_of validator and add tests for non-finite floats",
+          "tool_calls": [],
+          "ttft_ms": 294.3,
+          "e2e_ms": 840.8,
+          "prompt_tokens": 412,
+          "completion_tokens": 24,
+          "cost_usd": 0.000203
+        },
+        {
+          "label": "Llama-3.3-70B",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "meta-llama/llama-3.3-70b-instruct",
+          "content": "fix(float_validator): handle non-finite floats and improve multiple_of validation tolerance comparison",
+          "tool_calls": [],
+          "ttft_ms": 130.5,
+          "e2e_ms": 373.0,
+          "prompt_tokens": 416,
+          "completion_tokens": 17,
+          "cost_usd": 0.000259
+        }
+      ]
+    },
+    {
+      "id": "llamacpp-issue-triage",
+      "repo": "ggml-org/llama.cpp",
+      "task": "issue_triage_json",
+      "source_url": "https://github.com/ggml-org/llama.cpp/issues/35835",
+      "session_id": null,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Triage this GitHub issue into a single raw JSON object ONLY. Start directly with `{` and end with `}` — NEVER wrap in markdown ```json fences or add prose. Required keys: repo (string), issue_number (integer), severity ('critical'|'high'|'medium'|'low'), subsystem (string), needs_maintainer (boolean), breaking_change (boolean), summary (string). Severity rubric: 'critical' ONLY for data corruption/security/segfault crash; 'high' for broken core runtime/API feature or unhandled exception in normal usage; 'medium' for wrong CLI flag/metadata/edge-case bug where a workaround exists; 'low' for docs-only or cosmetic issues. Set needs_maintainer=true for critical/high/medium code bugs, false only for docs-only/low issues. Set breaking_change=false unless the fix requires breaking public API compatibility."
+        },
+        {
+          "role": "user",
+          "content": "Repo: ggml-org/llama.cpp\nIssue #35835: Misc. bug: llama-quantize --target-size writes general.file_type = F16 when an output file is given\n\n### Name and Version\n\n```console\n$ llama-server --version\nversion: 1.2.0 (build 13368, commit 7b923e60a)\nbuilt with AppleClang 21.0.0.21000401 for Darwin arm64\n\n$ ./llama-server --version\nversion: 1.2.0-dev (build 13707, commit 6db905fd7)\nbuilt with AppleClang 21.0.0.21000101 for Darwin arm64\n```\n\n### Operating systems\n\nMac\n\n### Which llama.cpp modules do you know to be affected?\n\nllama-quantize\n\n### Command line\n\n```shell\nllama-quantize --imatrix imatrix.gguf --target-size 20m stories15M.gguf out.gguf\n```\n\n### Problem description & steps to reproduce\n\nWhen an output file name is given, a model quantized with `--target-size` is labelled `F16`, whatever types were actually chosen. The label is then wrong wherever `general.file_type` is shown, for example `print_info: file type   = F16` when the model is loaded.\n\nTo reproduce with a small F32 model:\n\n```shell\ncurl -LO https://huggingface.co/ggml-org/models-moved/resolve/499bc8821c6b12b4e53c5bffcb21ec206f212d81/tinyllamas/stories15M.gguf\nfor i in $(seq 200); do echo \"Once upon a time there was a little girl who liked to play in the park with her dog and her friends.\"; done > calibration.txt\nllama-imatrix -m stories15M.gguf -f calibration.txt -o imatrix.gguf\nllama-quantize --imatrix imatrix.gguf --target-size 20m stories15M.gguf out.gguf\nllama-server -m out.gguf --offline -v 2>&1 | grep \"print_info: file\"  # Ctrl-C to stop\n```\n\nThe"
+        }
+      ],
+      "tools": null,
+      "temperature": 0.0,
+      "extra_params": {
+        "max_tokens": 300
+      },
+      "primary": {
+        "label": "GPT-4o (Primary)",
+        "url": "https://openrouter.ai/api/v1",
+        "model": "openai/gpt-4o",
+        "content": "{  \n  \"repo\": \"ggml-org/llama.cpp\",  \n  \"issue_number\": 35835,  \n  \"severity\": \"medium\",  \n  \"subsystem\": \"llama-quantize\",  \n  \"needs_maintainer\": true,  \n  \"breaking_change\": false,  \n  \"summary\": \"llama-quantize --target-size incorrectly labels output file as F16 regardless of actual type\"\n}",
+        "tool_calls": [],
+        "ttft_ms": 361.1,
+        "e2e_ms": 1031.6,
+        "prompt_tokens": 658,
+        "completion_tokens": 91,
+        "cost_usd": 0.002555
+      },
+      "candidates": [
+        {
+          "label": "DeepSeek-V3",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "deepseek/deepseek-chat-v3-0324",
+          "content": "```json\n{\n  \"repo\": \"ggml-org/llama.cpp\",\n  \"issue_number\": 35835,\n  \"severity\": \"medium\",\n  \"subsystem\": \"quantization\",\n  \"needs_maintainer\": true,\n  \"breaking_change\": false,\n  \"summary\": \"llama-quantize --target-size incorrectly sets file_type=F16 in output GGUF header\"\n}\n```",
+          "tool_calls": [],
+          "ttft_ms": 1529.5,
+          "e2e_ms": 4370.0,
+          "prompt_tokens": 672,
+          "completion_tokens": 89,
+          "cost_usd": 0.000257
+        },
+        {
+          "label": "GPT-4.1-mini",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "openai/gpt-4.1-mini",
+          "content": "{\n  \"repo\": \"ggml-org/llama.cpp\",\n  \"issue_number\": 35835,\n  \"severity\": \"medium\",\n  \"subsystem\": \"llama-quantize\",\n  \"needs_maintainer\": true,\n  \"breaking_change\": false,\n  \"summary\": \"When using llama-quantize with --target-size and specifying an output file, the resulting model's general.file_type is incorrectly set to F16 regardless of the actual quantization types used, causing misleading file type information when loading the model.\"\n}",
+          "tool_calls": [],
+          "ttft_ms": 587.5,
+          "e2e_ms": 1678.5,
+          "prompt_tokens": 658,
+          "completion_tokens": 113,
+          "cost_usd": 0.000444
+        },
+        {
+          "label": "Llama-3.3-70B",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "meta-llama/llama-3.3-70b-instruct",
+          "content": "{ \"repo\": \"ggml-org/llama.cpp\", \"issue_number\": 35835, \"severity\": \"medium\", \"subsystem\": \"llama-quantize\", \"needs_maintainer\": true, \"breaking_change\": false, \"summary\": \"llama-quantize --target-size writes incorrect general.file_type = F16 when output file is given\" }",
+          "tool_calls": [],
+          "ttft_ms": 257.4,
+          "e2e_ms": 735.3,
+          "prompt_tokens": 681,
+          "completion_tokens": 80,
+          "cost_usd": 0.000465
+        }
+      ]
+    },
+    {
+      "id": "llamacpp-preset-explain",
+      "repo": "ggml-org/llama.cpp",
+      "task": "technical_explain",
+      "source_url": "https://github.com/ggml-org/llama.cpp/issues/35834",
+      "session_id": null,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Give a concise 2-sentence root-cause diagnosis and fix suggestion for this llama.cpp issue. Plain text only."
+        },
+        {
+          "role": "user",
+          "content": "Repo: ggml-org/llama.cpp\nIssue #35834: Misc. bug: preset.ini examples in docs/preset.md fail with \"option 'mmap' not recognized\"\n\n### Name and Version\n\n```console\n$ llama-server --version\nversion: 1.2.0 (build 13368, commit 7b923e60a)\nbuilt with AppleClang 21.0.0.21000401 for Darwin arm64\n\n$ ./llama-server --version\nversion: 1.2.0-dev (build 13707, commit 6db905fd7)\nbuilt with AppleClang 21.0.0.21000101 for Darwin arm64\n```\n\n### Operating systems\n\nMac\n\n### Which llama.cpp modules do you know to be affected?\n\nDocumentation/Github, llama-server\n\n### Command line\n\n```shell\nllama-server --models-preset preset.ini\n```\n\n### Problem description & steps to reproduce\n\nBoth `preset.ini` examples in `docs/preset.md` stop `llama-server` from starting. They set `mmap = 1` under `[*]`, but the `--mmap` option was removed in #28334 and unknown preset keys are an error.\n\nhttps://github.com/ggml-org/llama.cpp/blob/6db905fd7330a1684474c418282effaf8f418a6a/docs/preset.md?plain=1#L23-L28\n\nhttps://github.com/ggml-org/llama.cpp/blob/6db905fd7330a1684474c418282effaf8f418a6a/docs/preset.md?plain=1#L64-L66\n\nTo reproduce, save either example as `preset.ini` and run the command above. The server exits with status 1 on both builds. Replacing the line with `load-mode = mmap` lets it start.\n\nThe page describes presets loaded with `-hf`, so I also served the examples from a local stand-in for Hugging Face (set with `MODEL_ENDPOINT`). `llama-server -hf user/preset` failed with the same error, and started once the line was replaced. I di"
+        }
+      ],
+      "tools": null,
+      "temperature": 0.0,
+      "extra_params": {
+        "max_tokens": 220
+      },
+      "primary": {
+        "label": "GPT-4o (Primary)",
+        "url": "https://openrouter.ai/api/v1",
+        "model": "openai/gpt-4o",
+        "content": "The root cause of the issue is that the `mmap` option in the `preset.ini` examples is outdated and no longer recognized due to its removal in a previous update (#28334). To fix this, update the documentation to replace `mmap = 1` with `load-mode = mmap` in the `preset.ini` examples to align with the current configuration options.",
+        "tool_calls": [],
+        "ttft_ms": 403.2,
+        "e2e_ms": 1151.9,
+        "prompt_tokens": 492,
+        "completion_tokens": 77,
+        "cost_usd": 0.002
+      },
+      "candidates": [
+        {
+          "label": "DeepSeek-V3",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "deepseek/deepseek-chat-v3-0324",
+          "content": "Root cause: The documentation contains outdated preset.ini examples that still reference the removed 'mmap' option instead of the current 'load-mode = mmap' syntax.\n\nFix: Update the preset.md documentation to replace 'mmap = 1' with 'load-mode = mmap' in both example configurations to match the current implementation.",
+          "tool_calls": [],
+          "ttft_ms": 1155.8,
+          "e2e_ms": 3302.3,
+          "prompt_tokens": 498,
+          "completion_tokens": 68,
+          "cost_usd": 0.000192
+        },
+        {
+          "label": "GPT-4.1-mini",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "openai/gpt-4.1-mini",
+          "content": "The root cause is that the `mmap` option was removed from llama-server in commit #28334, but the `docs/preset.md` examples still include `mmap = 1`, causing an unrecognized option error. To fix this, update the preset examples in `docs/preset.md` by replacing `mmap = 1` with the supported `load-mode = mmap` option to match the current llama-server configuration syntax.",
+          "tool_calls": [],
+          "ttft_ms": 514.9,
+          "e2e_ms": 1471.0,
+          "prompt_tokens": 492,
+          "completion_tokens": 91,
+          "cost_usd": 0.000342
+        },
+        {
+          "label": "Llama-3.3-70B",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "meta-llama/llama-3.3-70b-instruct",
+          "content": "The root cause of the issue is that the `preset.ini` examples in `docs/preset.md` contain the deprecated `mmap` option, which was removed in commit #28334, causing `llama-server` to fail with an \"option 'mmap' not recognized\" error. To fix this, the `mmap` option should be replaced with the correct `load-mode = mmap` syntax in the `preset.ini` examples.",
+          "tool_calls": [],
+          "ttft_ms": 430.8,
+          "e2e_ms": 1230.9,
+          "prompt_tokens": 495,
+          "completion_tokens": 92,
+          "cost_usd": 0.000365
+        }
+      ]
+    },
+    {
+      "id": "opencode-manifest-json",
+      "repo": "anomalyco/opencode",
+      "task": "manifest_json",
+      "source_url": "https://github.com/anomalyco/opencode/blob/dev/package.json",
+      "session_id": null,
+      "messages": [
+        {
+          "role": "system",
+          "content": "Extract repository package metadata into a single raw JSON object ONLY. Start directly with `{` and end with `}` — NEVER wrap in markdown ```json fences or add prose. Match the exact requested key names and JSON value types (boolean, integer, string). Required keys: name (string), version (string), package_manager (string), is_private (boolean), module_type (string)."
+        },
+        {
+          "role": "user",
+          "content": "Repository: anomalyco/opencode\nFile: package.json\n\n{\n  \"$schema\": \"https://json.schemastore.org/package.json\",\n  \"name\": \"opencode\",\n  \"description\": \"AI-powered development tool\",\n  \"version\": \"2.6.7\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"packageManager\": \"bun@1.4.4\",\n  \"scripts\": {\n    \"dev\": \"bun run --cwd packages/cli src/index.ts\",\n    \"dev:live\": \"sh -c 'OPENCODE_TUI_CHANNEL=dev OPENCODE_PASSWORD=\\\"$(opencode service get password)\\\" exec bun run dev \\\"$@\\\" --server \\\"$(opencode service status)\\\"' --\",\n    \"dev:vite\": \"bun run --cwd packages/cli --conditions=browser dev/vite.ts\",\n    \"dev:vite:live\": \"sh -c 'OPENCODE_TUI_CHANNEL=dev OPENCODE_PASSWORD=\\\"$(opencode service get password)\\\" exec bun run dev:vite \\\"$@\\\" --server \\\"$(opencode service status)\\\"' --\",\n    \"dev:desktop\": \"cd packages/desktop && cargo run -p opencode-desktop\",\n    \"dev:site\": \"bun run --cwd services/site dev\",\n    \"lint\": \"oxlint && ast-grep scan --rule script/ast-grep/dialog-size.yml packages && bun script/check-greys.ts && bun run --cwd packages/ai script/providers.ts --check && bun run --cwd packages/core script/provider-packages.ts --check\",\n    \"lint:changed\": \"bun script/lint-changed.ts\",\n    \"lint:effect-patterns\": \"ast-grep scan -c script/ast-grep/sgconfig.yml packages/util/src packages/core/src packages/server/src packages/protocol/src packages/cli/src\",\n    \"lint:effect-simplifications\": \"ast-grep scan -c script/ast-grep/effect-simplifications/sgconfig.yml --off=unused-suppression packages\",\n    \"test:lint-rules\": \"ast-grep test -c "
+        }
+      ],
+      "tools": null,
+      "temperature": 0.0,
+      "extra_params": {
+        "max_tokens": 220
+      },
+      "primary": {
+        "label": "GPT-4o (Primary)",
+        "url": "https://openrouter.ai/api/v1",
+        "model": "openai/gpt-4o",
+        "content": "{ \n  \"name\": \"opencode\", \n  \"version\": \"2.6.7\", \n  \"package_manager\": \"bun@1.4.4\", \n  \"is_private\": true, \n  \"module_type\": \"module\" \n}",
+        "tool_calls": [],
+        "ttft_ms": 357.8,
+        "e2e_ms": 1022.3,
+        "prompt_tokens": 531,
+        "completion_tokens": 56,
+        "cost_usd": 0.001888
+      },
+      "candidates": [
+        {
+          "label": "DeepSeek-V3",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "deepseek/deepseek-chat-v3-0324",
+          "content": "```json\n{\n  \"name\": \"opencode\",\n  \"version\": \"2.6.7\",\n  \"package_manager\": \"bun@1.4.4\",\n  \"is_private\": true,\n  \"module_type\": \"module\"\n}\n```",
+          "tool_calls": [],
+          "ttft_ms": 1387.2,
+          "e2e_ms": 3963.5,
+          "prompt_tokens": 550,
+          "completion_tokens": 56,
+          "cost_usd": 0.000193
+        },
+        {
+          "label": "GPT-4.1-mini",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "openai/gpt-4.1-mini",
+          "content": "{\n  \"name\": \"opencode\",\n  \"version\": \"2.6.7\",\n  \"package_manager\": \"bun@1.4.4\",\n  \"is_private\": true,\n  \"module_type\": \"module\"\n}",
+          "tool_calls": [],
+          "ttft_ms": 388.0,
+          "e2e_ms": 1108.7,
+          "prompt_tokens": 531,
+          "completion_tokens": 51,
+          "cost_usd": 0.000294
+        },
+        {
+          "label": "Llama-3.3-70B",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "meta-llama/llama-3.3-70b-instruct",
+          "content": "{\n\"name\": \"opencode\",\n\"version\": \"2.6.7\",\n\"package_manager\": \"bun@1.4.4\",\n\"is_private\": true,\n\"module_type\": \"module\"\n}",
+          "tool_calls": [],
+          "ttft_ms": 179.0,
+          "e2e_ms": 511.4,
+          "prompt_tokens": 550,
+          "completion_tokens": 45,
+          "cost_usd": 0.00036
+        }
+      ]
+    },
+    {
+      "id": "opencode-tool-cargo",
+      "repo": "anomalyco/opencode",
+      "task": "tool_call",
+      "source_url": "https://github.com/anomalyco/opencode/commit/dfbc89e81678293657fb6b4915642262eec32c27",
+      "session_id": null,
+      "messages": [
+        {
+          "role": "system",
+          "content": "You are a coding agent working on anomalyco/opencode. Call run_cargo_test with exact boolean and integer arguments."
+        },
+        {
+          "role": "user",
+          "content": "After applying OpenCode PR #76050 (fix(ai-rs): align include_raw, tool dedupe, and edge-case parity with TS (#76050)), run cargo tests for package `opencode-ai-rs` filtered by `tool_dedupe`, with `nocapture` enabled and `threads` set to 4."
+        }
+      ],
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "run_cargo_test",
+            "description": "Run targeted Rust unit tests for an OpenCode crate.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "package": {
+                  "type": "string",
+                  "description": "Cargo crate name"
+                },
+                "filter": {
+                  "type": "string",
+                  "description": "Test name filter"
+                },
+                "nocapture": {
+                  "type": "boolean",
+                  "description": "Pass --nocapture to show stdout"
+                },
+                "threads": {
+                  "type": "integer",
+                  "description": "Number of test threads"
+                }
+              },
+              "required": [
+                "package",
+                "filter",
+                "nocapture",
+                "threads"
+              ]
+            }
+          }
+        }
+      ],
+      "temperature": 0.0,
+      "extra_params": {
+        "max_tokens": 200
+      },
+      "primary": {
+        "label": "GPT-4o (Primary)",
+        "url": "https://openrouter.ai/api/v1",
+        "model": "openai/gpt-4o",
+        "content": "",
+        "tool_calls": [
+          {
+            "type": "function",
+            "index": 0,
+            "id": "call_wF1ZN6rvIGliBRL9XCIuPwJW",
+            "function": {
+              "name": "run_cargo_test",
+              "arguments": "{\"package\":\"opencode-ai-rs\",\"filter\":\"tool_dedupe\",\"nocapture\":true,\"threads\":4}"
+            }
+          }
+        ],
+        "ttft_ms": 426.3,
+        "e2e_ms": 1218.1,
+        "prompt_tokens": 176,
+        "completion_tokens": 36,
+        "cost_usd": 0.0008
+      },
+      "candidates": [
+        {
+          "label": "DeepSeek-V3",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "deepseek/deepseek-chat-v3-0324",
+          "content": "",
+          "tool_calls": [
+            {
+              "type": "function",
+              "index": 0,
+              "id": "01a2aaf851d1f11196336ae5d9e6d4d3",
+              "function": {
+                "name": "run_cargo_test",
+                "arguments": "{\"package\":\"opencode-ai-rs\",\"filter\":\"tool_dedupe\",\"nocapture\":true,\"threads\":4}"
+              }
+            }
+          ],
+          "ttft_ms": 917.0,
+          "e2e_ms": 2620.0,
+          "prompt_tokens": 269,
+          "completion_tokens": 42,
+          "cost_usd": 0.000109
+        },
+        {
+          "label": "GPT-4.1-mini",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "openai/gpt-4.1-mini",
+          "content": "",
+          "tool_calls": [
+            {
+              "type": "function",
+              "index": 0,
+              "id": "call_BimAeYZzqwhdZAliCIDVbB23",
+              "function": {
+                "name": "run_cargo_test",
+                "arguments": "{\"package\":\"opencode-ai-rs\",\"filter\":\"tool_dedupe\",\"nocapture\":true,\"threads\":4}"
+              }
+            }
+          ],
+          "ttft_ms": 409.6,
+          "e2e_ms": 1170.4,
+          "prompt_tokens": 174,
+          "completion_tokens": 37,
+          "cost_usd": 0.000129
+        },
+        {
+          "label": "Llama-3.3-70B",
+          "url": "https://openrouter.ai/api/v1",
+          "model": "meta-llama/llama-3.3-70b-instruct",
+          "content": "",
+          "tool_calls": [
+            {
+              "type": "function",
+              "index": 0,
+              "id": "vq4crcjrc",
+              "function": {
+                "name": "run_cargo_test",
+                "arguments": "{\"filter\":\"tool_dedupe\",\"nocapture\":true,\"package\":\"opencode-ai-rs\",\"threads\":4}"
+              }
+            }
+          ],
+          "ttft_ms": 152.2,
+          "e2e_ms": 434.9,
+          "prompt_tokens": 376,
+          "completion_tokens": 42,
+          "cost_usd": 0.000255
+        }
+      ]
+    }
+  ]
+}

@@ -803,8 +803,9 @@ async def prove_bridge_profile(
     """
     from quantserve.shadow.replay import call_candidate_once
 
-    synth = synthesize_bridge_profile(store, candidate_label=candidate_label)
-    active_label = candidate_label or synth["candidate"]
+    resolved_label = candidate_label or (candidate.label if candidate is not None else None)
+    synth = synthesize_bridge_profile(store, candidate_label=resolved_label)
+    active_label = resolved_label or synth["candidate"]
     bridge = profile if profile is not None else synth["profile"]
     test_bridge = bridge.model_copy(update={"enabled": True})
 

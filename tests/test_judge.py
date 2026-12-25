@@ -30,10 +30,10 @@ def _start_judge_server() -> Tuple[ThreadingHTTPServer, str, Dict[str, int]]:
             length = int(self.headers.get("Content-Length", "0"))
             body = json.loads(self.rfile.read(length).decode("utf-8"))
             prompt = str(body["messages"][-1]["content"])
-            if "refund window" in prompt.lower():
-                verdict = {"verdict": "acceptable", "score": 0.95, "reason": "Both state the 14-day annual refund policy."}
+            if "mooncake" in prompt.lower():
+                verdict = {"verdict": "acceptable", "score": 0.95, "reason": "Both summarize the Mooncake receive-slot fix accurately."}
             else:
-                verdict = {"verdict": "regression", "score": 0.35, "reason": "Candidate omitted index-only range scan detail."}
+                verdict = {"verdict": "regression", "score": 0.35, "reason": "Candidate omitted a key root-cause detail."}
             raw = json.dumps(
                 {
                     "id": "judge-1",
@@ -70,12 +70,12 @@ async def test_judge_skips_json_and_tools_judges_text_and_caches(tmp_path: Path)
     try:
         load_demo_dataset(store)
         # Only plain-text non-JSON non-tool rows with similarity <= 0.85 should be selected
-        ambiguous = store.list_ambiguous_text_pairs(candidate_label="Qwen2.5-32B FP8", max_similarity=0.85, limit=20)
+        ambiguous = store.list_ambiguous_text_pairs(candidate_label="GPT-4.1-mini", max_similarity=0.85, limit=20)
         assert len(ambiguous) > 0
-        # Ensure strict JSON & tool rows (demo_001, demo_002) were skipped automatically!
+        # Ensure strict JSON & tool rows were skipped automatically!
         selected_ids = {r["capture_id"] for r in ambiguous}
-        assert "demo_001" not in selected_ids
-        assert "demo_002" not in selected_ids
+        assert "vllm-manifest-json" not in selected_ids
+        assert "litellm-tool-pricing" not in selected_ids
 
         cfg = ShadowConfig(
             primary=EndpointTarget(label="Judge Primary", base_url=url, model="judge-model"),
@@ -85,7 +85,7 @@ async def test_judge_skips_json_and_tools_judges_text_and_caches(tmp_path: Path)
         res = await run_judge_on_ambiguous(
             store=store,
             config=cfg,
-            candidate_label="Qwen2.5-32B FP8",
+            candidate_label="GPT-4.1-mini",
             max_similarity=0.85,
             limit=10,
         )
@@ -98,7 +98,7 @@ async def test_judge_skips_json_and_tools_judges_text_and_caches(tmp_path: Path)
         res2 = await run_judge_on_ambiguous(
             store=store,
             config=cfg,
-            candidate_label="Qwen2.5-32B FP8",
+            candidate_label="GPT-4.1-mini",
             max_similarity=0.85,
             limit=10,
         )
@@ -109,7 +109,7 @@ async def test_judge_skips_json_and_tools_judges_text_and_caches(tmp_path: Path)
         app = create_shadow_app(config=cfg, store=store)
         async with TestClient(TestServer(app)) as client:
             api_res = await (
-                await client.post("/api/judge", json={"candidate": "Qwen2.5-32B AWQ (4-bit)", "limit": 5})
+                await client.post("/api/judge", json={"candidate": "Llama-3.3-70B", "limit": 5})
             ).json()
             assert api_res["ok"] is True and api_res["judged"] >= 1
     finally:
@@ -131,7 +131,7 @@ def test_judge_cli_agent_command(tmp_path: Path, capsys):
                 "--db",
                 str(db_path),
                 "--candidate",
-                "Qwen2.5-32B FP8",
+                "GPT-4.1-mini",
                 "--judge-url",
                 url,
                 "--judge-model",

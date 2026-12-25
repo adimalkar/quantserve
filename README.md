@@ -32,9 +32,9 @@ for migrating and stretching quotas across **multi-model coding harnesses** (Ope
 
 <br />
 
-<img src="docs/assets/studio-ui.png" alt="QuantServe Local 3-Pane Web Studio UI showing GPT-4o vs Qwen2.5-32B AWQ shadow parity, $117.19/mo projected savings, 2.7x P95 speedup, grouped JSON/tool failure filters, and the 1-Click Auto-Bridge button" width="100%" />
+<img src="docs/assets/studio-ui.png" alt="QuantServe Local 3-Pane Web Studio UI showing GPT-4o vs Llama-3.3-70B real shadow captures across LangChain, LiteLLM, and FastAPI, catching a real tool_arg_mismatch on BerriAI/litellm with $135.77/mo savings and 1.4x faster P95" width="100%" />
 
-<sub><em>Live local Web Studio UI (<code>uvx quantserve --demo</code>): catches exact JSON &amp; tool-call diffs at $0, projects monthly $ savings, and synthesizes a proven Auto-Bridge fix in one click.</em></sub>
+<sub><em>Live local Web Studio UI (<code>uvx quantserve --demo</code>): real shadow captures across <strong>vLLM, FastAPI, LiteLLM, LangChain, Pydantic, llama.cpp &amp; OpenCode</strong> — catches exact JSON &amp; tool-call bugs at $0 and proves 1-click Auto-Bridge fixes.</em></sub>
 
 </div>
 
@@ -42,7 +42,7 @@ for migrating and stretching quotas across **multi-model coding harnesses** (Ope
 
 ## Try It in 30 Seconds (No API Keys)
 
-Explore the full 3-pane Web Studio UI right now with preloaded real-world **GPT-4o vs. Qwen2.5-32B** captures — zero Postgres, zero Redis, zero PyTorch:
+Explore the full 3-pane Web Studio UI right now with **20 real recorded shadow captures** run through QuantServe against 7 popular open-source repositories (**[vLLM](https://github.com/vllm-project/vllm)**, **[FastAPI](https://github.com/fastapi/fastapi)**, **[LiteLLM](https://github.com/BerriAI/litellm)**, **[LangChain](https://github.com/langchain-ai/langchain)**, **[Pydantic](https://github.com/pydantic/pydantic)**, **[llama.cpp](https://github.com/ggml-org/llama.cpp)**, and **[OpenCode](https://github.com/anomalyco/opencode)**) — zero Postgres, zero Redis, zero PyTorch, zero fake placeholder numbers:
 
 ```bash
 # 1-command zero-install demo (with uv):
@@ -63,22 +63,30 @@ docker run -p 8080:8080 quantserve --demo
 
 </details>
 
+**Real measured results bundled in `--demo` (`GPT-4o` Primary vs. 3 candidates at 100k req/mo):**
+
+| Candidate (vs. `openai/gpt-4o`) | Raw Parity | With ✨ Auto-Bridge | Projected Savings | P95 Latency | What QuantServe Caught |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **`GPT-4.1-mini`** | **95.0%** (`READY TO SWITCH`) | — | **$144.51/mo** (`83.4%`) | `1.1× slower` | 1 subtle `json_decision_flip` on `pydantic#14644` |
+| **`DeepSeek-V3`** | 50.0% (`DO NOT SWITCH`) | **100.0%** (`READY TO SWITCH`) | **$153.78/mo** (`88.7%`) | `2.7× slower` | 10 `broken_json` (```` ```json ```` fences) — **10/10 auto-healed at `$0`** |
+| **`Llama-3.3-70B`** | 85.0% (`REVIEW NEEDED`) | **90.0%** (`REVIEW NEEDED`) | **$135.77/mo** (`78.3%`) | **`1.4× faster`** | Real `tool_arg_mismatch` on `BerriAI/litellm` (`"3.0"`/`"true"` stringified) + 2 triage flips |
+
 **What opens immediately at `http://127.0.0.1:8080`:**
-- **Safe-to-Switch Verdict** (`SAFE TO SWITCH`, `REVIEW NEEDED`, or `DO NOT SWITCH`) with exact structural parity %
-- **Interactive Monthly Savings Slider** (`1k → 10M req/mo`) & **P95 Latency Delta** (`2.7× faster` or slowdown warning)
-- **Grouped `$0` Failure Filters** (`broken_json`, `missing_json_key`, `json_type_mismatch`, `tool_arg_mismatch`, `tool_markup_leak`, `refusal_mismatch`, `latency_spike`)
-- **✨ 1-Click Auto-Bridge & Prove** to synthesize a candidate-only compatibility adapter and prove the parity lift before going live
-- **Side-by-Side Diff Inspector, Playground & Log Importer** (drag-and-drop JSONL/CSV production logs without wiring a proxy)
+- **Safe-to-Switch Verdict** (`READY TO SWITCH`, `REVIEW DIVERGENCES`, or `DO NOT SWITCH`) with exact structural parity %
+- **Interactive Monthly Savings Slider** (`10k → 1M req/mo`) & **P95 Latency Delta** (`1.4× faster` or slowdown warning)
+- **Grouped `$0` Failure Filters** (`broken_json`, `missing_json_key`, `json_decision_flip`, `tool_arg_mismatch`, `tool_markup_leak`, `markdown_fence_leak`, `refusal_mismatch`)
+- **✨ 1-Click Auto-Bridge & Prove** — click it on `DeepSeek-V3` to watch real parity jump from **`50.0% DO NOT SWITCH` → `100.0% READY TO SWITCH`** at `$0`
+- **Multi-Turn Sessions Tab, Diff Inspector, Playground & Universal Log Importer** (includes a real 3-turn `fastapi/fastapi` PR `#17009` coding-agent session)
 
 ---
 
 ## Why Builders Switch to QuantServe
 
-You are paying for **GPT-4o** or **Claude Sonnet** in production. Cheaper models — **GPT-4o-mini, Claude Haiku, DeepSeek-V3, Gemini Flash, Groq Llama 3.3, or local Ollama/vLLM/Qwen** — cost **5× to 25× less**.
+You are paying for **GPT-4o** or **Claude Sonnet** in production. Cheaper models — **GPT-4.1-mini, DeepSeek-V3, Claude Haiku, Llama 3.3, Gemini Flash, or local Ollama/vLLM/Qwen** — cost **5× to 25× less**.
 
 So why haven't you switched?
-1. **Silent structural regressions:** Synthetic benchmarks never tell you when a cheaper or 4-bit quantized model will drop a nested JSON key, stringify an integer tool argument (`"12"` vs `12`), wrap JSON in markdown fences, or leak raw `<tool_call>` XML tags on *your* actual prompts.
-2. **Every other tool stops at a red X:** Eval suites tell you *"68.8% parity — failed"*, then leave you to give up or spend days writing fragile prompt hacks.
+1. **Silent structural regressions:** Synthetic benchmarks never tell you when `Llama-3.3-70B` stringifies numeric/boolean tool args (`"3.0"` instead of `3.0`, `"true"` instead of `true`) on your `LiteLLM` pricing tool, or when `DeepSeek-V3` wraps raw JSON in ```` ```json ```` fences across half your `vLLM`/`FastAPI`/`OpenCode` pipelines.
+2. **Every other tool stops at a red X:** Eval suites tell you *"50.0% parity — DO NOT SWITCH"*, then leave you to give up or spend days writing fragile prompt hacks.
 3. **Coding harnesses burn through rate limits:** Multi-model agents (OpenCode, Hermes Agent, Cline, Claude Code) get stuck in retry loops, bust prompt caches, or die mid-session on HTTP `429`/`529`.
 
 **QuantServe fixes all three in one lightweight local Python + SQLite tool.**
@@ -87,10 +95,10 @@ So why haven't you switched?
 
 ## 1-Click Auto-Bridge: Don't Just Spot Failures, Fix Them
 
-Every proxy and eval tool can tell you a cheaper model broke on 12% of your traffic. **QuantServe is the only tool that inspects those exact shadow failures, synthesizes a candidate-only compatibility adapter, and proves the parity lift via `$0` Primary replay before you route a single user.**
+Every proxy and eval tool can tell you a cheaper model broke on half your JSON traffic. **QuantServe is the only tool that inspects those exact shadow failures, synthesizes a candidate-only compatibility adapter, and proves the parity lift via `$0` Primary replay before you route a single user.**
 
 <div align="center">
-<img src="docs/assets/auto-bridge-proof.png" alt="QuantServe 1-Click Auto-Bridge modal showing Before Bridge 68.8% to With Auto-Bridge 81.2% proven parity lift with synthesized wire healers and Enable Bridge Live button" width="100%" />
+<img src="docs/assets/auto-bridge-proof.png" alt="QuantServe 1-Click Auto-Bridge modal showing DeepSeek-V3 jumping from Before Bridge 50.0% DO NOT SWITCH to With Auto-Bridge 100.0% READY TO SWITCH across real OpenCode, llama.cpp, Pydantic, and vLLM captures" width="100%" />
 </div>
 
 ### How Auto-Bridge Works
@@ -107,18 +115,17 @@ quantserve bridge --apply
 ```
 
 <details>
-<summary>Real verified CLI output from <code>quantserve bridge --candidate "Qwen2.5-32B AWQ (4-bit)" --offline --agent</code></summary>
+<summary>Real verified CLI output from <code>quantserve bridge --candidate "DeepSeek-V3" --offline --agent</code></summary>
 
 ```json
 {
-  "candidate": "Qwen2.5-32B AWQ (4-bit)",
+  "candidate": "DeepSeek-V3",
   "mode": "wire_preview",
-  "before": {"matched": 11, "compared": 16, "diverged": 5, "parity_pct": 68.8, "verdict": "DO_NOT_SWITCH"},
-  "after":  {"matched": 13, "compared": 16, "diverged": 3, "parity_pct": 81.2, "verdict": "DO_NOT_SWITCH"},
-  "fixed_count": 2,
-  "fixed_by_type": {"broken_json": 1, "tool_arg_mismatch": 1},
+  "before": {"matched": 10, "compared": 20, "diverged": 10, "parity_pct": 50.0, "verdict": "DO_NOT_SWITCH"},
+  "after":  {"matched": 20, "compared": 20, "diverged": 0,  "parity_pct": 100.0, "verdict": "READY_TO_SWITCH"},
+  "fixed_count": 10,
+  "fixed_by_type": {"broken_json": 10},
   "rationale": [
-    "Transpile leaked <tool_call>/XML markup into native tool_calls (1 leak(s)).",
     "Strip markdown ```json fences & conversational preambles around JSON outputs.",
     "Coerce stringified numeric/boolean scalars to match expected JSON & tool parameter schemas.",
     "Attach candidate-only formatting overlay (Primary prompt & cache untouched)."
@@ -299,27 +306,24 @@ Browse discovered tools, check quality scores, or test live in [MCP Inspector](h
 
 ### Token-Budgeted Agent Output (~150 Tokens, Not Megabytes of Logs)
 
-Agents call `quantserve status --agent` (or MCP tool `quantserve_summary`), inspect only failing IDs (`quantserve inspect demo_001 --agent`, ~200 tokens), and synthesize/verify fixes via `quantserve bridge --offline --agent`:
+Agents call `quantserve status --agent` (or MCP tool `quantserve_summary`), inspect only failing IDs (`quantserve inspect litellm-tool-pricing --agent`, ~200 tokens), and synthesize/verify fixes via `quantserve bridge --offline --agent`:
 
 ```json
 {
-  "candidate": "Qwen2.5-32B AWQ (4-bit)",
-  "all_candidates": ["Qwen2.5-32B AWQ (4-bit)", "Qwen2.5-32B FP8"],
-  "verdict": "DO_NOT_SWITCH",
-  "verdict_summary": "Correct 11/16 (68.8%) · 2.7x faster P95 · saves $117.19/mo",
-  "compared": 16,
-  "parity_pct": 68.8,
-  "est_monthly_savings_usd": 117.19,
-  "savings_pct": 95.6,
-  "speedup_x": 2.74,
+  "candidate": "Llama-3.3-70B",
+  "all_candidates": ["DeepSeek-V3", "GPT-4.1-mini", "Llama-3.3-70B"],
+  "verdict": "REVIEW_DIVERGENCES",
+  "verdict_summary": "Correct 17/20 (85.0%) · 1.4x faster P95 · saves $135.77/mo",
+  "compared": 20,
+  "parity_pct": 85.0,
+  "est_monthly_savings_usd": 135.77,
+  "savings_pct": 78.3,
+  "speedup_x": 1.4,
   "today_spend_usd": 0.0,
   "quota_saved": {"tokens": 0, "cost_usd": 0.0, "loops": 0, "cache_hits": 0, "prefix_bust": false},
   "failure_clusters": [
-    {"type": "json_type_mismatch", "count": 1, "sample_ids": ["demo_009"]},
-    {"type": "broken_json", "count": 1, "sample_ids": ["demo_004"]},
-    {"type": "tool_arg_mismatch", "count": 1, "sample_ids": ["demo_003"]},
-    {"type": "tool_markup_leak", "count": 1, "sample_ids": ["demo_002"]},
-    {"type": "missing_json_key", "count": 1, "sample_ids": ["demo_001"]}
+    {"type": "json_decision_flip", "count": 2, "sample_ids": ["pydantic-issue-triage", "langchain-issue-triage"]},
+    {"type": "tool_arg_mismatch", "count": 1, "sample_ids": ["litellm-tool-pricing"]}
   ]
 }
 ```

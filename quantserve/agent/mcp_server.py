@@ -169,7 +169,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "capture_id": {
                     "type": "string",
                     "minLength": 1,
-                    "description": "Capture ID to inspect (from quantserve_summary failure_clusters[].sample_ids, e.g. 'demo_001' or 'req_abcd1234').",
+                    "description": "Capture ID to inspect (from quantserve_summary failure_clusters[].sample_ids, e.g. 'vllm-manifest-json' or 'req_abcd1234').",
                 },
                 "id": {
                     "type": "string",

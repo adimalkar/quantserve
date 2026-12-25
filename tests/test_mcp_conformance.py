@@ -152,7 +152,7 @@ def test_mcp_stdio_subprocess_end_to_end_and_parse_error(tmp_path: Path):
     assert frames[1]["id"] == 2 and frames[1]["result"] == {}
     assert frames[2]["error"]["code"] == -32700
     assert frames[3]["id"] == 3 and frames[3]["result"]["isError"] is False
-    assert frames[3]["result"]["structuredContent"]["compared"] == 16
+    assert frames[3]["result"]["structuredContent"]["compared"] == 20
 
     # Audit log written cleanly to stderr (never stdout)
     assert "mcp_tool_call" in proc.stderr

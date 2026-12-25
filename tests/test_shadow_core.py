@@ -297,22 +297,34 @@ def test_sqlite_store_demo_verdicts_cache_and_export(tmp_path: Path):
     store = CaptureStore(tmp_path / "test.db")
     try:
         info = load_demo_dataset(store)
-        assert info["loaded_captures"] == 16
-        assert len(info["candidates"]) == 2
+        assert info["loaded_captures"] == 20
+        assert info["candidates"] == ["DeepSeek-V3", "GPT-4.1-mini", "Llama-3.3-70B"]
+        assert len(info["repos"]) == 7
 
-        fp8 = store.get_summary("Qwen2.5-32B FP8", monthly_volume=100_000)
-        awq = store.get_summary("Qwen2.5-32B AWQ (4-bit)", monthly_volume=100_000)
-        assert fp8["compared"] == 16
-        assert fp8["parity_pct"] > awq["parity_pct"]
-        assert fp8["est_monthly_savings_usd"] > 0
-        assert any(c["type"] == "missing_json_key" for c in awq["failure_clusters"])
-        assert any(c["type"] == "tool_markup_leak" for c in awq["failure_clusters"])
+        mini = store.get_summary("GPT-4.1-mini", monthly_volume=100_000)
+        ds = store.get_summary("DeepSeek-V3", monthly_volume=100_000)
+        llama = store.get_summary("Llama-3.3-70B", monthly_volume=100_000)
+        assert mini["compared"] == 20
+        assert mini["verdict"] == "READY_TO_SWITCH"
+        assert mini["parity_pct"] == 95.0
+        assert mini["parity_pct"] > ds["parity_pct"]
+        assert mini["est_monthly_savings_usd"] > 0
+        assert llama["speedup_x"] > 1.0
+        assert any(c["type"] == "broken_json" for c in ds["failure_clusters"])
+        assert any(c["type"] == "tool_arg_mismatch" for c in llama["failure_clusters"])
+
+        # Multi-turn famous-repo agent session is populated and reload-idempotent
+        sessions = store.list_sessions()
+        assert any(s["session_id"] == "sess_fastapi_routing_17009" and s["turns"] == 3 for s in sessions)
+        load_demo_dataset(store)
+        sessions_after_reload = store.list_sessions()
+        assert any(s["session_id"] == "sess_fastapi_routing_17009" and s["turns"] == 3 for s in sessions_after_reload)
 
         # Human verdict flips diverged -> acceptable and updates parity immediately!
-        before = awq["matched"]
-        assert store.set_human_verdict("demo_001", "Qwen2.5-32B AWQ (4-bit)", "acceptable", "Discount optional")
-        awq_after = store.get_summary("Qwen2.5-32B AWQ (4-bit)")
-        assert awq_after["matched"] == before + 1
+        before = ds["matched"]
+        assert store.set_human_verdict("vllm-manifest-json", "DeepSeek-V3", "acceptable", "Fences stripped downstream")
+        ds_after = store.get_summary("DeepSeek-V3")
+        assert ds_after["matched"] == before + 1
 
         # Content-addressed cache & spend ledger
         k = make_cache_key("http://127.0.0.1:8000/v1", "qwen", [{"role": "user", "content": "hi"}])
@@ -323,32 +335,34 @@ def test_sqlite_store_demo_verdicts_cache_and_export(tmp_path: Path):
         assert store.record_spend_usd(0.42) == pytest.approx(0.42)
         assert store.get_today_spend_usd() == pytest.approx(0.42)
 
-        # Golden JSONL export
+        # Golden JSONL export (real famous-repo captures, zero synthetic placeholders)
         jsonl_all = store.export_jsonl(only_diverged=False)
-        assert len(jsonl_all.strip().splitlines()) == 16
+        assert "Acme Corp" not in jsonl_all
+        assert "vllm-project/vllm" in jsonl_all
+        assert len(jsonl_all.strip().splitlines()) == 20
         jsonl_div = store.export_jsonl(only_diverged=True)
-        assert 0 < len(jsonl_div.strip().splitlines()) < 16
+        assert 0 < len(jsonl_div.strip().splitlines()) < 20
     finally:
         store.close()
 
 
 @pytest.mark.parametrize(
-    "capture_id, failure_type, counter",
+    "capture_id, label, failure_type, counter",
     [
-        ("demo_001", "missing_json_key", "json_failures"),
-        ("demo_002", "tool_markup_leak", "tool_failures"),
+        ("vllm-manifest-json", "DeepSeek-V3", "broken_json", "json_failures"),
+        ("litellm-tool-pricing", "Llama-3.3-70B", "tool_arg_mismatch", "tool_failures"),
     ],
 )
-def test_accepted_failures_leave_summary_and_cluster(tmp_path, capture_id, failure_type, counter):
+def test_accepted_failures_leave_summary_and_cluster(tmp_path, capture_id, label, failure_type, counter):
     store = CaptureStore(tmp_path / "test.db")
-    label = "Qwen2.5-32B AWQ (4-bit)"
     try:
         load_demo_dataset(store)
         before = store.get_summary(label)["structural_issues"]
+        before_type_total = store.list_captures(label, failure_type=failure_type)["total"]
         assert store.set_human_verdict(capture_id, label, "acceptable")
         after = store.get_summary(label)["structural_issues"]
         assert after == {**before, counter: before[counter] - 1}
-        assert store.list_captures(label, failure_type=failure_type)["total"] == 0
+        assert store.list_captures(label, failure_type=failure_type)["total"] == before_type_total - 1
         assert store.set_human_verdict(capture_id, label, None)
         assert store.get_summary(label)["structural_issues"] == before
     finally:
@@ -357,15 +371,15 @@ def test_accepted_failures_leave_summary_and_cluster(tmp_path, capture_id, failu
 
 def test_human_regression_on_match_has_its_own_cluster(tmp_path):
     store = CaptureStore(tmp_path / "test.db")
-    label = "Qwen2.5-32B AWQ (4-bit)"
+    label = "DeepSeek-V3"
     try:
         load_demo_dataset(store)
-        assert store.set_human_verdict("demo_005", label, "regression")
+        assert store.set_human_verdict("vllm-pr-changelog", label, "regression")
         clusters = {c["type"]: c for c in store.get_summary(label)["failure_clusters"]}
         assert "match" not in clusters
-        assert clusters["human_regression"]["sample_ids"] == ["demo_005"]
+        assert clusters["human_regression"]["sample_ids"] == ["vllm-pr-changelog"]
         rows = store.list_captures(label, failure_type="human_regression")["items"]
-        assert [row["id"] for row in rows] == ["demo_005"]
+        assert [row["id"] for row in rows] == ["vllm-pr-changelog"]
         assert rows[0]["raw_diff_status"] == "match"
     finally:
         store.close()
@@ -375,11 +389,11 @@ def test_summary_for_unknown_candidate_has_no_data(tmp_path):
     store = CaptureStore(tmp_path / "test.db")
     try:
         load_demo_dataset(store)
-        summary = store.get_summary("Qwen2.5-32B FP8 (typo)")
-        assert summary["active_candidate"] == "Qwen2.5-32B FP8 (typo)"
+        summary = store.get_summary("GPT-4.1-mini (typo)")
+        assert summary["active_candidate"] == "GPT-4.1-mini (typo)"
         assert summary["compared"] == 0
         assert summary["verdict"] == "NO_DATA"
         # Without a label the summary still falls back to the first candidate.
-        assert store.get_summary()["compared"] == 16
+        assert store.get_summary()["compared"] == 20
     finally:
         store.close()

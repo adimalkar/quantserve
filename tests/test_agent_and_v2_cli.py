@@ -44,15 +44,15 @@ async def test_mcp_server_is_ultra_thin_and_functional(tmp_path: Path):
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "tools/call",
-                "params": {"name": "quantserve_summary", "arguments": {"candidate": "Qwen2.5-32B AWQ (4-bit)"}},
+                "params": {"name": "quantserve_summary", "arguments": {"candidate": "Llama-3.3-70B"}},
             }
         )
         assert sum_resp["result"]["isError"] is False
         sum_text = sum_resp["result"]["content"][0]["text"]
-        # Token-efficiency assertion: summary digest stays tiny (~150 tokens / < 800 chars)
+        # Token-efficiency assertion: summary digest stays tiny (~150 tokens / < 900 chars)
         assert len(sum_text) < 900
         sum_data = json.loads(sum_text)
-        assert sum_data["compared"] == 16
+        assert sum_data["compared"] == 20
         assert len(sum_data["failure_clusters"]) >= 2
         assert sum_data["quota_saved"] == {
             "tokens": 0,
@@ -70,7 +70,7 @@ async def test_mcp_server_is_ultra_thin_and_functional(tmp_path: Path):
                 "jsonrpc": "2.0",
                 "id": 30,
                 "method": "tools/call",
-                "params": {"name": "quantserve_summary", "arguments": {"candidate": "Qwen2.5-32B AWQ (4-bit)"}},
+                "params": {"name": "quantserve_summary", "arguments": {"candidate": "Llama-3.3-70B"}},
             }
         )
         sum_text2 = sum_resp2["result"]["content"][0]["text"]
@@ -85,12 +85,12 @@ async def test_mcp_server_is_ultra_thin_and_functional(tmp_path: Path):
                 "jsonrpc": "2.0",
                 "id": 4,
                 "method": "tools/call",
-                "params": {"name": "quantserve_inspect", "arguments": {"capture_id": "demo_001", "candidate": "Qwen2.5-32B AWQ (4-bit)"}},
+                "params": {"name": "quantserve_inspect", "arguments": {"capture_id": "litellm-tool-pricing", "candidate": "Llama-3.3-70B"}},
             }
         )
         insp_data = json.loads(insp_resp["result"]["content"][0]["text"])
-        assert insp_data["failure_type"] == "missing_json_key"
-        assert "discount" in insp_data["json_diff"]["missing_keys"]
+        assert insp_data["failure_type"] == "tool_arg_mismatch"
+        assert insp_data["tool_diff"]["issues"]
 
         # Friendly alias `id` works alongside `capture_id` (#52)
         insp_alias = await server.handle_request(
@@ -98,11 +98,11 @@ async def test_mcp_server_is_ultra_thin_and_functional(tmp_path: Path):
                 "jsonrpc": "2.0",
                 "id": 41,
                 "method": "tools/call",
-                "params": {"name": "quantserve_inspect", "arguments": {"id": "demo_001", "candidate": "Qwen2.5-32B AWQ (4-bit)"}},
+                "params": {"name": "quantserve_inspect", "arguments": {"id": "litellm-tool-pricing", "candidate": "Llama-3.3-70B"}},
             }
         )
         assert insp_alias["result"]["isError"] is False
-        assert json.loads(insp_alias["result"]["content"][0]["text"])["id"] == "demo_001"
+        assert json.loads(insp_alias["result"]["content"][0]["text"])["id"] == "litellm-tool-pricing"
     finally:
         store.close()
 
@@ -144,11 +144,11 @@ def test_v2_cli_init_status_inspect_and_parity_gate(tmp_path: Path, capsys):
     assert Path(init_out["saved"]).is_file()
 
     # 2. status --demo --agent (compact ~150-token digest)
-    assert cli_main(["status", "--db", str(db_path), "--demo", "--candidate", "Qwen2.5-32B AWQ (4-bit)", "--agent"]) == 0
+    assert cli_main(["status", "--db", str(db_path), "--demo", "--candidate", "DeepSeek-V3", "--agent"]) == 0
     agent_raw = capsys.readouterr().out.strip()
     assert len(agent_raw) < 900
     agent_data = json.loads(agent_raw)
-    assert agent_data["compared"] == 16
+    assert agent_data["compared"] == 20
     assert "quota_saved" in agent_data
     assert agent_data["quota_saved"]["loops"] == 0
 
@@ -159,25 +159,25 @@ def test_v2_cli_init_status_inspect_and_parity_gate(tmp_path: Path, capsys):
         s_tmp.record_savings_event("prefix_bust_warning", model="gpt-4o", detail="Timestamp changed in system prompt")
     finally:
         s_tmp.close()
-    assert cli_main(["status", "--db", str(db_path), "--candidate", "Qwen2.5-32B AWQ (4-bit)"]) == 0
+    assert cli_main(["status", "--db", str(db_path), "--candidate", "DeepSeek-V3"]) == 0
     human_out = capsys.readouterr().out
     assert "Quota & Token Savers" in human_out
     assert "1,800 tok" in human_out
     assert "Prefix Cache Warning" in human_out
 
     # 3. status --min-parity 99 exits 1 (CI gate)
-    assert cli_main(["status", "--db", str(db_path), "--candidate", "Qwen2.5-32B AWQ (4-bit)", "--min-parity", "99", "--agent"]) == 1
+    assert cli_main(["status", "--db", str(db_path), "--candidate", "DeepSeek-V3", "--min-parity", "99", "--agent"]) == 1
     capsys.readouterr()
 
     # A mistyped --candidate must fail the gate, not pass on another candidate's results.
-    assert cli_main(["status", "--db", str(db_path), "--candidate", "Qwen2.5-32B FP8", "--min-parity", "50", "--agent"]) == 0
-    assert cli_main(["status", "--db", str(db_path), "--candidate", "Qwen2.5-32B FP9", "--min-parity", "50", "--agent"]) == 1
+    assert cli_main(["status", "--db", str(db_path), "--candidate", "GPT-4.1-mini", "--min-parity", "95", "--agent"]) == 0
+    assert cli_main(["status", "--db", str(db_path), "--candidate", "GPT-4.1-typo", "--min-parity", "50", "--agent"]) == 1
     capsys.readouterr()
 
-    # 4. inspect demo_002 --agent catches tool_markup_leak
-    assert cli_main(["inspect", "demo_002", "--db", str(db_path), "--candidate", "Qwen2.5-32B AWQ (4-bit)", "--agent"]) == 0
+    # 4. inspect litellm-tool-pricing --agent catches real tool_arg_mismatch on Llama-3.3-70B
+    assert cli_main(["inspect", "litellm-tool-pricing", "--db", str(db_path), "--candidate", "Llama-3.3-70B", "--agent"]) == 0
     insp_data = json.loads(capsys.readouterr().out)
-    assert insp_data["failure_type"] == "tool_markup_leak"
+    assert insp_data["failure_type"] == "tool_arg_mismatch"
 
 
 def test_mcp_registry_server_json_and_readme_marker():

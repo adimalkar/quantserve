@@ -248,6 +248,14 @@ def _normalize_single_record(
             p_tok = r_ptok
         if r_ctok > 0:
             c_tok = r_ctok
+    elif isinstance(obj.get("primary"), dict):
+        p_obj = obj["primary"]
+        r_content, r_tools, r_model, r_ptok, r_ctok = _extract_baseline_from_response(p_obj)
+        expected_content = r_content
+        expected_tool_calls = r_tools
+        resp_model = r_model
+        p_tok = r_ptok or _to_int_nonneg(p_obj.get("prompt_tokens"))
+        c_tok = r_ctok or _to_int_nonneg(p_obj.get("completion_tokens"))
     else:
         raw_exp = obj.get("expected_content")
         if raw_exp is None:
@@ -266,7 +274,7 @@ def _normalize_single_record(
                 c_tok = r_ctok
 
     if not expected_tool_calls:
-        raw_tc = obj.get("expected_tool_calls") or obj.get("tool_calls")
+        raw_tc = obj.get("expected_tool_calls") or obj.get("primary_tool_calls") or obj.get("tool_calls")
         if isinstance(raw_tc, list):
             expected_tool_calls = raw_tc
 
@@ -299,8 +307,10 @@ def _normalize_single_record(
             )
         return None
 
+    p_dict = obj.get("primary") if isinstance(obj.get("primary"), dict) else {}
     primary_model = str(
         resp_model
+        or p_dict.get("model")
         or req_obj.get("model")
         or obj.get("model")
         or obj.get("primary_model")
@@ -309,10 +319,16 @@ def _normalize_single_record(
     latency_ms = _to_float_or_none(
         obj.get("primary_e2e_ms")
         if obj.get("primary_e2e_ms") is not None
-        else (obj.get("latency_ms") if obj.get("latency_ms") is not None else obj.get("e2e_ms"))
+        else (
+            p_dict.get("e2e_ms")
+            if p_dict.get("e2e_ms") is not None
+            else (obj.get("latency_ms") if obj.get("latency_ms") is not None else obj.get("e2e_ms"))
+        )
     )
     cost_usd = _to_float_or_none(
-        obj.get("primary_cost_usd") if obj.get("primary_cost_usd") is not None else obj.get("cost_usd")
+        obj.get("primary_cost_usd")
+        if obj.get("primary_cost_usd") is not None
+        else (p_dict.get("cost_usd") if p_dict.get("cost_usd") is not None else obj.get("cost_usd"))
     )
 
     return {
@@ -1145,9 +1161,9 @@ def parse_uploaded_logs_universal(
                     else:
                         warnings.append(f"Record {i}: expected JSON object")
             elif isinstance(whole, dict):
-                # Support wrapper objects like {"records": [...]} or {"data": [...]}
+                # Support wrapper objects like {"records": [...]}, {"data": [...]}, or QuantServe {"captures": [...]}
                 unwrapped = None
-                for wrap_key in ("records", "items", "entries", "data"):
+                for wrap_key in ("records", "items", "entries", "data", "captures"):
                     if isinstance(whole.get(wrap_key), list) and whole[wrap_key] and all(
                         isinstance(x, dict) for x in whole[wrap_key]
                     ):

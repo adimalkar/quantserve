@@ -489,6 +489,7 @@ def cmd_replay(args: Any) -> int:
                 store.insert_capture(
                     capture_id=row.get("id"),
                     session_tag="replay-import",
+                    session_id=row.get("session_id"),
                     primary_label=row["primary_model"],
                     primary_url="uploaded://logs",
                     primary_model=row["primary_model"],

@@ -2547,6 +2547,7 @@ def create_shadow_app(
             cid = state.store.insert_capture(
                 capture_id=row.get("id"),
                 session_tag="upload",
+                session_id=row.get("session_id"),
                 primary_label=row["primary_model"],
                 primary_url="uploaded://logs",
                 primary_model=row["primary_model"],

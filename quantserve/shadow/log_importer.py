@@ -130,9 +130,10 @@ def _extract_baseline_from_response(
         isinstance(raw_resp.get("content"), list)
         and any(isinstance(b, dict) and b.get("type") in {"text", "tool_use", "thinking"} for b in raw_resp["content"])
     ):
-        text, tools, in_tok, out_tok = extract_anthropic_response(raw_resp)
+        text, tools, _in_tok, _out_tok = extract_anthropic_response(raw_resp)
+        total_in, out_tok, _cr, _cc = _extract_anthropic_usage_totals(raw_resp.get("usage"))
         model = str(raw_resp["model"]) if raw_resp.get("model") else None
-        return text, tools, model, _to_int_nonneg(in_tok), _to_int_nonneg(out_tok)
+        return text, tools, model, total_in, out_tok
 
     # Single OpenAI assistant message dict: {"role": "assistant", "content": ..., "tool_calls": ...}
     if "content" in raw_resp or "tool_calls" in raw_resp:
@@ -330,6 +331,307 @@ def _normalize_single_record(
     }
 
 
+_CLAUDE_CODE_BUILTIN_TOOLS: Dict[str, Dict[str, Any]] = {
+    "Bash": {
+        "description": "Execute a shell command.",
+        "properties": {
+            "command": {"type": "string"},
+            "description": {"type": "string"},
+            "timeout": {"type": "integer"},
+            "run_in_background": {"type": "boolean"},
+        },
+        "required": ["command"],
+    },
+    "Read": {
+        "description": "Read a file from the local filesystem.",
+        "properties": {
+            "file_path": {"type": "string"},
+            "offset": {"type": "integer"},
+            "limit": {"type": "integer"},
+            "pages": {"type": "string"},
+        },
+        "required": ["file_path"],
+    },
+    "Edit": {
+        "description": "Perform an exact string replacement in a file.",
+        "properties": {
+            "file_path": {"type": "string"},
+            "old_string": {"type": "string"},
+            "new_string": {"type": "string"},
+            "replace_all": {"type": "boolean"},
+        },
+        "required": ["file_path", "old_string", "new_string"],
+    },
+    "Write": {
+        "description": "Write content to a file on the local filesystem.",
+        "properties": {
+            "file_path": {"type": "string"},
+            "content": {"type": "string"},
+        },
+        "required": ["file_path", "content"],
+    },
+    "MultiEdit": {
+        "description": "Apply multiple string replacements to a single file.",
+        "properties": {
+            "file_path": {"type": "string"},
+            "edits": {"type": "array"},
+        },
+        "required": ["file_path", "edits"],
+    },
+    "Glob": {
+        "description": "Find files matching a glob pattern.",
+        "properties": {
+            "pattern": {"type": "string"},
+            "path": {"type": "string"},
+        },
+        "required": ["pattern"],
+    },
+    "Grep": {
+        "description": "Search file contents with a regular expression.",
+        "properties": {
+            "pattern": {"type": "string"},
+            "path": {"type": "string"},
+            "glob": {"type": "string"},
+            "output_mode": {"type": "string"},
+            "head_limit": {"type": "integer"},
+        },
+        "required": ["pattern"],
+    },
+    "LS": {
+        "description": "List files and directories at a path.",
+        "properties": {"path": {"type": "string"}},
+        "required": ["path"],
+    },
+    "WebFetch": {
+        "description": "Fetch and process content from a URL.",
+        "properties": {"url": {"type": "string"}, "prompt": {"type": "string"}},
+        "required": ["url"],
+    },
+    "WebSearch": {
+        "description": "Search the web.",
+        "properties": {"query": {"type": "string"}},
+        "required": ["query"],
+    },
+    "Task": {
+        "description": "Launch a subagent task.",
+        "properties": {"description": {"type": "string"}, "prompt": {"type": "string"}, "subagent_type": {"type": "string"}},
+        "required": ["prompt"],
+    },
+    "Agent": {
+        "description": "Launch a subagent task.",
+        "properties": {"description": {"type": "string"}, "prompt": {"type": "string"}, "subagent_type": {"type": "string"}},
+        "required": ["prompt"],
+    },
+    "TodoWrite": {
+        "description": "Update the task checklist.",
+        "properties": {"todos": {"type": "array"}},
+        "required": ["todos"],
+    },
+    "NotebookEdit": {
+        "description": "Edit a Jupyter notebook cell.",
+        "properties": {"notebook_path": {"type": "string"}, "new_source": {"type": "string"}},
+        "required": ["notebook_path"],
+    },
+    "Skill": {
+        "description": "Invoke a skill.",
+        "properties": {"skill": {"type": "string"}, "args": {"type": "string"}},
+        "required": ["skill"],
+    },
+}
+
+_CODEX_BUILTIN_TOOLS: Dict[str, Dict[str, Any]] = {
+    "shell": {
+        "description": "Execute a shell command.",
+        "properties": {"command": {"type": ["array", "string"]}, "workdir": {"type": "string"}, "timeout_ms": {"type": "integer"}},
+    },
+    "shell_command": {
+        "description": "Execute a shell command.",
+        "properties": {"command": {"type": "string"}, "workdir": {"type": "string"}, "timeout_ms": {"type": "integer"}},
+        "required": ["command"],
+    },
+    "exec": {
+        "description": "Execute a command.",
+        "properties": {"input": {"type": "string"}, "command": {"type": "string"}},
+    },
+    "exec_command": {
+        "description": "Execute a command in a session.",
+        "properties": {"cmd": {"type": "string"}, "workdir": {"type": "string"}, "yield_time_ms": {"type": "integer"}},
+        "required": ["cmd"],
+    },
+    "write_stdin": {
+        "description": "Send input to a running command session.",
+        "properties": {"session_id": {"type": "integer"}, "chars": {"type": "string"}},
+    },
+    "apply_patch": {
+        "description": "Apply a file patch.",
+        "properties": {"input": {"type": "string"}, "patch": {"type": "string"}},
+    },
+    "update_plan": {
+        "description": "Update the execution plan.",
+        "properties": {"explanation": {"type": "string"}, "plan": {"type": "array"}},
+    },
+    "read_file": {
+        "description": "Read a file.",
+        "properties": {"path": {"type": "string"}, "offset": {"type": "integer"}, "limit": {"type": "integer"}},
+    },
+    "list_dir": {
+        "description": "List directory contents.",
+        "properties": {"path": {"type": "string"}},
+    },
+    "grep_files": {
+        "description": "Search files for a pattern.",
+        "properties": {"pattern": {"type": "string"}, "path": {"type": "string"}},
+    },
+    "view_image": {
+        "description": "Inspect a local image file.",
+        "properties": {"path": {"type": "string"}},
+    },
+}
+
+
+def _infer_json_type(val: Any) -> str:
+    if val is None:
+        return "null"
+    if isinstance(val, bool):
+        return "boolean"
+    if isinstance(val, int):
+        return "integer"
+    if isinstance(val, float):
+        return "number"
+    if isinstance(val, str):
+        return "string"
+    if isinstance(val, list):
+        return "array"
+    if isinstance(val, dict):
+        return "object"
+    return "string"
+
+
+def _build_session_tools(
+    observed_tool_calls: List[Dict[str, Any]],
+    *,
+    harness: str = "generic",
+) -> Optional[List[Dict[str, Any]]]:
+    """Reconstruct OpenAI-format tool definitions from observed session tool calls & built-in harness schemas (QA-48)."""
+    if not observed_tool_calls:
+        return None
+
+    builtins = (
+        _CLAUDE_CODE_BUILTIN_TOOLS
+        if harness == "claude_code"
+        else (_CODEX_BUILTIN_TOOLS if harness == "codex" else {})
+    )
+
+    per_tool_prop_types: Dict[str, Dict[str, set[str]]] = {}
+    per_tool_call_count: Dict[str, int] = {}
+    per_tool_key_freq: Dict[str, Dict[str, int]] = {}
+
+    for tc in observed_tool_calls:
+        fn = tc.get("function") if isinstance(tc, dict) else None
+        if not isinstance(fn, dict) or not fn.get("name"):
+            continue
+        name = str(fn["name"])
+        per_tool_call_count[name] = per_tool_call_count.get(name, 0) + 1
+        prop_map = per_tool_prop_types.setdefault(name, {})
+        key_freq = per_tool_key_freq.setdefault(name, {})
+        raw_args = fn.get("arguments")
+        parsed: Any = None
+        if isinstance(raw_args, dict):
+            parsed = raw_args
+        elif isinstance(raw_args, str) and raw_args.strip():
+            try:
+                parsed = json.loads(raw_args)
+            except json.JSONDecodeError:
+                parsed = None
+        if isinstance(parsed, dict):
+            for k, v in parsed.items():
+                ks = str(k)
+                prop_map.setdefault(ks, set()).add(_infer_json_type(v))
+                key_freq[ks] = key_freq.get(ks, 0) + 1
+
+    if not per_tool_call_count:
+        return None
+
+    tools_out: List[Dict[str, Any]] = []
+    for name in sorted(per_tool_call_count.keys()):
+        call_count = per_tool_call_count[name]
+        key_freq = per_tool_key_freq.get(name) or {}
+        b_def = builtins.get(name) or {}
+        props: Dict[str, Any] = {k: dict(v) for k, v in (b_def.get("properties") or {}).items()}
+        for k, types_set in sorted((per_tool_prop_types.get(name) or {}).items()):
+            cleaned = set(types_set) - {"null"}
+            if k in props:
+                existing = props[k].get("type")
+                existing_set = set(existing) if isinstance(existing, list) else ({str(existing)} if existing else set())
+                merged = existing_set | cleaned
+                if "integer" in merged and "number" in merged:
+                    merged.discard("integer")
+                if merged and merged != existing_set:
+                    props[k]["type"] = next(iter(merged)) if len(merged) == 1 else sorted(merged)
+                continue
+            if not cleaned:
+                props[k] = {"type": "string"}
+            elif cleaned == {"integer", "number"}:
+                props[k] = {"type": "number"}
+            elif len(cleaned) == 1:
+                props[k] = {"type": next(iter(cleaned))}
+            else:
+                props[k] = {"type": sorted(cleaned)}
+
+        params: Dict[str, Any] = {
+            "type": "object",
+            "properties": props,
+            "additionalProperties": True,
+        }
+        req = list(b_def.get("required") or [])
+        if req:
+            # Keep only required keys present in properties AND observed on every call in this session
+            req_filtered = [r for r in req if r in props and key_freq.get(r, 0) == call_count]
+            if req_filtered:
+                params["required"] = req_filtered
+
+        tools_out.append(
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": str(b_def.get("description") or f"Reconstructed tool '{name}' from imported session."),
+                    "parameters": params,
+                },
+            }
+        )
+    return tools_out or None
+
+
+def _extract_anthropic_usage_totals(usage: Any) -> Tuple[int, int, int, int]:
+    """Return `(total_input_tokens, output_tokens, cache_read_tokens, cache_create_tokens)` from Anthropic usage."""
+    if not isinstance(usage, dict):
+        return 0, 0, 0, 0
+    uncached = _to_int_nonneg(usage.get("input_tokens"))
+    cache_read = _to_int_nonneg(usage.get("cache_read_input_tokens"))
+    cache_create = _to_int_nonneg(usage.get("cache_creation_input_tokens"))
+    out_tok = _to_int_nonneg(usage.get("output_tokens"))
+    return uncached + cache_read + cache_create, out_tok, cache_read, cache_create
+
+
+def _estimate_anthropic_session_cost(
+    model: str,
+    uncached_in: int,
+    cache_read: int,
+    cache_create: int,
+    out_tok: int,
+) -> Optional[float]:
+    """Estimate Anthropic turn cost accounting for cache read (0.1x) & cache write (1.25x) when model price is known."""
+    from quantserve.shadow.config import lookup_model_pricing
+
+    rates, _src = lookup_model_pricing(model, "https://api.anthropic.com")
+    if rates is None:
+        return None
+    in_rate, out_rate = rates
+    eff_in = uncached_in + (cache_create * 1.25) + (cache_read * 0.10)
+    return round((eff_in * in_rate + out_tok * out_rate) / 1_000_000.0, 6)
+
+
 def _is_claude_code_session(items: List[Tuple[int, Dict[str, Any]]]) -> bool:
     """Detect native Claude Code session JSONL event streams."""
     cc_markers = {"file-history-snapshot", "last-prompt", "permission-mode", "session-owner", "cost-state", "api-request-route"}
@@ -348,53 +650,161 @@ def _parse_claude_code_session(
     items: List[Tuple[int, Dict[str, Any]]],
     warnings: List[str],
 ) -> List[Dict[str, Any]]:
-    """Extract replayable user->assistant turns from a native Claude Code session JSONL."""
+    """Extract replayable user->assistant turns from a native Claude Code session JSONL (QA-48).
+
+    - Skips `isMeta` and `isSidechain` events.
+    - Merges split assistant lines sharing the same `message.id` into ONE API turn (combining text + all tool_use blocks).
+    - Reads `input_tokens + cache_read_input_tokens + cache_creation_input_tokens` so cached sessions keep real usage & cost.
+    - Reconstructs OpenAI tool definitions from observed tool calls + built-in Claude Code schemas and attaches them to every turn.
+    """
     rows: List[Dict[str, Any]] = []
     history: List[Dict[str, Any]] = []
+    all_tool_calls: List[Dict[str, Any]] = []
+    session_id: Optional[str] = None
     turn_idx = 0
 
-    for _lineno, ev in items:
+    # Precompute the last line index of each assistant message.id so interleaved streaming
+    # tool_result lines never split a single API turn across multiple rows.
+    last_idx_for_msg_id: Dict[str, int] = {}
+    for idx, (_lineno, ev) in enumerate(items):
+        if ev.get("isMeta") or ev.get("isSidechain") or ev.get("isApiErrorMessage"):
+            continue
+        if ev.get("type") != "assistant":
+            continue
+        msg = ev.get("message")
+        if not isinstance(msg, dict) or str(msg.get("model") or "") == "<synthetic>":
+            continue
+        mid = str(msg.get("id") or "").strip()
+        if mid:
+            last_idx_for_msg_id[mid] = idx
+
+    pending: Optional[Dict[str, Any]] = None
+    deferred_users: List[Any] = []
+
+    def _flush_pending() -> None:
+        nonlocal pending, turn_idx
+        if pending is None:
+            return
+        turn = pending
+        pending = None
+        merged_text = "\n".join(p for p in turn["texts"] if p).strip()
+        merged_tools = list(turn["tool_calls"])
+        if merged_text or merged_tools:
+            total_in = turn["uncached_in"] + turn["cache_read"] + turn["cache_create"]
+            out_tok = turn["out_tok"]
+            model_name = turn["model"]
+            cost_usd = _estimate_anthropic_session_cost(
+                model_name, turn["uncached_in"], turn["cache_read"], turn["cache_create"], out_tok
+            )
+            if history:
+                turn_idx += 1
+                raw_ev_id = str(turn["msg_id"] or turn["uuid"] or "").strip()
+                row_id = f"cc_{turn_idx}_{raw_ev_id[-16:]}" if raw_ev_id else f"cc_{turn_idx}"
+                rows.append(
+                    {
+                        "id": row_id,
+                        "session_id": session_id,
+                        "messages": [dict(m) for m in history],
+                        "tools": None,  # Populated below once all session tools are collected
+                        "temperature": None,
+                        "extra_params": None,
+                        "expected_content": merged_text,
+                        "expected_tool_calls": merged_tools,
+                        "primary_model": model_name,
+                        "primary_e2e_ms": None,
+                        "primary_prompt_tokens": total_in,
+                        "primary_completion_tokens": out_tok,
+                        "primary_cost_usd": cost_usd,
+                    }
+                )
+                all_tool_calls.extend(merged_tools)
+
+            asst_msg: Dict[str, Any] = {"role": "assistant", "content": merged_text}
+            if merged_tools:
+                asst_msg["tool_calls"] = merged_tools
+            history.append(asst_msg)
+
+        if deferred_users:
+            to_apply = list(deferred_users)
+            deferred_users.clear()
+            for raw_u in to_apply:
+                norm_u = anthropic_request_to_openai({"messages": [{"role": "user", "content": raw_u}]})
+                history.extend(norm_u["messages"])
+
+    for idx, (_lineno, ev) in enumerate(items):
+        if not session_id and ev.get("sessionId"):
+            session_id = str(ev["sessionId"])
+        if ev.get("isMeta") or ev.get("isSidechain") or ev.get("isApiErrorMessage"):
+            continue
         ev_type = ev.get("type")
         if ev_type not in {"user", "assistant"}:
             continue
         msg = ev.get("message")
         if not isinstance(msg, dict):
             continue
-        if ev.get("isMeta"):
-            continue
         role = str(msg.get("role") or ev_type)
         raw_content = msg.get("content")
 
         if role == "user":
+            if pending is not None and pending["msg_id"] and idx < last_idx_for_msg_id.get(pending["msg_id"], -1):
+                deferred_users.append(raw_content)
+                continue
+            _flush_pending()
             norm = anthropic_request_to_openai({"messages": [{"role": "user", "content": raw_content}]})
             history.extend(norm["messages"])
         elif role == "assistant":
-            text, tcalls, in_tok, out_tok = extract_anthropic_response(msg)
-            if not text.strip() and not tcalls:
+            if str(msg.get("model") or "") == "<synthetic>":
                 continue
-            if history:
-                turn_idx += 1
-                ev_id = str(ev.get("uuid") or "")[:12] or f"cc_turn_{turn_idx}"
-                rows.append(
-                    {
-                        "id": f"cc_{ev_id}",
-                        "messages": [dict(m) for m in history],
-                        "tools": None,
-                        "temperature": None,
-                        "extra_params": None,
-                        "expected_content": text,
-                        "expected_tool_calls": tcalls,
-                        "primary_model": str(msg.get("model") or "claude-code"),
-                        "primary_e2e_ms": None,
-                        "primary_prompt_tokens": _to_int_nonneg(in_tok),
-                        "primary_completion_tokens": _to_int_nonneg(out_tok),
-                        "primary_cost_usd": None,
-                    }
-                )
-            asst_msg: Dict[str, Any] = {"role": "assistant", "content": text}
-            if tcalls:
-                asst_msg["tool_calls"] = tcalls
-            history.append(asst_msg)
+            text, tcalls, _in, _out = extract_anthropic_response(msg)
+            usage = msg.get("usage") if isinstance(msg.get("usage"), dict) else {}
+            uncached_in = _to_int_nonneg(usage.get("input_tokens"))
+            cache_read = _to_int_nonneg(usage.get("cache_read_input_tokens"))
+            cache_create = _to_int_nonneg(usage.get("cache_creation_input_tokens"))
+            out_tok = _to_int_nonneg(usage.get("output_tokens"))
+            msg_id = str(msg.get("id") or "").strip()
+            model_name = str(msg.get("model") or "claude-code")
+
+            if pending is not None and msg_id and pending["msg_id"] == msg_id:
+                txt_clean = text.strip()
+                if txt_clean and (not pending["texts"] or pending["texts"][-1] != txt_clean):
+                    pending["texts"].append(txt_clean)
+                seen_tc_ids = {tc.get("id") for tc in pending["tool_calls"] if tc.get("id")}
+                for tc in tcalls:
+                    tid = tc.get("id")
+                    if tid and tid in seen_tc_ids:
+                        continue
+                    pending["tool_calls"].append(tc)
+                    if tid:
+                        seen_tc_ids.add(tid)
+                pending["uncached_in"] = max(pending["uncached_in"], uncached_in)
+                pending["cache_read"] = max(pending["cache_read"], cache_read)
+                pending["cache_create"] = max(pending["cache_create"], cache_create)
+                pending["out_tok"] = max(pending["out_tok"], out_tok)
+                if model_name != "claude-code":
+                    pending["model"] = model_name
+            else:
+                _flush_pending()
+                pending = {
+                    "msg_id": msg_id,
+                    "uuid": str(ev.get("uuid") or ""),
+                    "model": model_name,
+                    "texts": [text.strip()] if text.strip() else [],
+                    "tool_calls": list(tcalls),
+                    "uncached_in": uncached_in,
+                    "cache_read": cache_read,
+                    "cache_create": cache_create,
+                    "out_tok": out_tok,
+                }
+            if pending is not None and msg_id and idx == last_idx_for_msg_id.get(msg_id, -1) and deferred_users:
+                _flush_pending()
+
+    _flush_pending()
+
+    # Reconstruct and attach session tool definitions so replayed candidates can invoke every session tool
+    session_tools = _build_session_tools(all_tool_calls, harness="claude_code")
+    if session_tools:
+        for row in rows:
+            row["tools"] = session_tools
 
     if not rows:
         warnings.append(
@@ -425,23 +835,128 @@ def _extract_codex_text(content: Any) -> str:
     return "\n".join(parts)
 
 
+def _extract_codex_usage_delta(
+    payload: Dict[str, Any],
+    prev_total: Tuple[int, int],
+) -> Tuple[Optional[Tuple[int, int]], Tuple[int, int]]:
+    """Extract `(turn_input_tokens, turn_output_tokens)` from Codex `token_count` / `token_usage_record` events."""
+    raw_info = payload.get("info")
+    if isinstance(raw_info, dict):
+        info = raw_info
+    elif raw_info is None and "info" in payload and not any(
+        k in payload for k in ("last_token_usage", "total_token_usage", "usage")
+    ):
+        return None, prev_total
+    else:
+        info = payload
+
+    last_u = info.get("last_token_usage") if isinstance(info.get("last_token_usage"), dict) else None
+    if last_u is None and isinstance(info.get("usage"), dict):
+        last_u = info["usage"]
+    total_u = info.get("total_token_usage") if isinstance(info.get("total_token_usage"), dict) else None
+
+    def _toks(u: Dict[str, Any]) -> Tuple[int, int]:
+        raw_in = _to_int_nonneg(u.get("input_tokens") or u.get("prompt_tokens"))
+        cached_in = _to_int_nonneg(
+            u.get("cached_input_tokens") or (u.get("input_tokens_details") or {}).get("cached_tokens")
+        )
+        # OpenAI Responses `input_tokens` normally includes cached tokens; if smaller than cached, sum them.
+        tot_in = raw_in if raw_in >= cached_in else (raw_in + cached_in)
+        raw_out = _to_int_nonneg(u.get("output_tokens") or u.get("completion_tokens"))
+        reas_out = _to_int_nonneg(u.get("reasoning_output_tokens"))
+        tot_out = max(raw_out, reas_out)
+        return tot_in, tot_out
+
+    new_total = _toks(total_u) if total_u else prev_total
+    if total_u and new_total == prev_total:
+        # Duplicate snapshot with identical cumulative totals — do not re-assign previous turn usage
+        return None, prev_total
+    if last_u:
+        ti, to = _toks(last_u)
+        if ti > 0 or to > 0:
+            return (ti, to), new_total
+    if total_u:
+        di = max(0, new_total[0] - prev_total[0])
+        do = max(0, new_total[1] - prev_total[1])
+        if di > 0 or do > 0:
+            return (di, do), new_total
+    return None, new_total
+
+
 def _parse_codex_rollout(
     items: List[Tuple[int, Dict[str, Any]]],
     warnings: List[str],
 ) -> List[Dict[str, Any]]:
-    """Extract replayable conversation & tool-calling turns from a native Codex rollout JSONL."""
+    """Extract replayable conversation & tool-calling turns from a native Codex rollout JSONL (QA-48).
+
+    - Coalesces commentary text + parallel tool calls within the same assistant turn into ONE row.
+    - Reads token usage from `event_msg` (`token_count`) and `token_usage_record` events.
+    - Reconstructs OpenAI tool definitions from observed calls + built-in Codex schemas and attaches them to every turn.
+    """
     rows: List[Dict[str, Any]] = []
     history: List[Dict[str, Any]] = []
+    all_tool_calls: List[Dict[str, Any]] = []
     model_name = "codex"
+    session_id: Optional[str] = None
     turn_idx = 0
+    prev_total_usage: Tuple[int, int] = (0, 0)
+
+    pending: Optional[Dict[str, Any]] = None
+
+    def _flush_pending() -> None:
+        nonlocal pending, turn_idx
+        if pending is None:
+            return
+        turn = pending
+        pending = None
+        merged_text = "\n".join(p for p in turn["texts"] if p).strip()
+        merged_tools = list(turn["tool_calls"])
+        if not merged_text and not merged_tools:
+            return
+        if history:
+            turn_idx += 1
+            rid = str(turn["rid"] or f"turn_{turn_idx}")[:24]
+            rows.append(
+                {
+                    "id": f"codex_{rid}_{turn_idx}",
+                    "session_id": session_id,
+                    "messages": [dict(m) for m in history],
+                    "tools": None,  # Populated below once all session tools are collected
+                    "temperature": None,
+                    "extra_params": None,
+                    "expected_content": merged_text,
+                    "expected_tool_calls": merged_tools,
+                    "primary_model": turn["model"],
+                    "primary_e2e_ms": None,
+                    "primary_prompt_tokens": turn["in_tok"],
+                    "primary_completion_tokens": turn["out_tok"],
+                    "primary_cost_usd": None,
+                }
+            )
+            all_tool_calls.extend(merged_tools)
+        asst_msg: Dict[str, Any] = {"role": "assistant", "content": merged_text}
+        if merged_tools:
+            asst_msg["tool_calls"] = merged_tools
+        history.append(asst_msg)
 
     for _lineno, ev in items:
         etype = ev.get("type")
         payload = ev.get("payload")
         if not isinstance(payload, dict):
             continue
+        if etype == "session_meta" and payload.get("id"):
+            session_id = str(payload["id"])
+            continue
         if etype == "turn_context" and payload.get("model"):
             model_name = str(payload["model"])
+            continue
+        if (etype == "event_msg" and payload.get("type") == "token_count") or etype == "token_usage_record":
+            delta, prev_total_usage = _extract_codex_usage_delta(payload, prev_total_usage)
+            if delta is not None:
+                if pending is not None and pending["in_tok"] == 0 and pending["out_tok"] == 0:
+                    pending["in_tok"], pending["out_tok"] = delta
+                elif rows and rows[-1]["primary_prompt_tokens"] == 0 and rows[-1]["primary_completion_tokens"] == 0:
+                    rows[-1]["primary_prompt_tokens"], rows[-1]["primary_completion_tokens"] = delta
             continue
         if etype != "response_item":
             continue
@@ -451,34 +966,19 @@ def _parse_codex_rollout(
             role = str(payload.get("role") or "user").lower()
             text = _extract_codex_text(payload.get("content"))
             if role in {"developer", "system"}:
+                _flush_pending()
                 if text.strip():
                     history.append({"role": "system", "content": text})
             elif role == "user":
+                _flush_pending()
                 if text.strip():
                     history.append({"role": "user", "content": text})
             elif role == "assistant":
                 if not text.strip():
                     continue
-                if history:
-                    turn_idx += 1
-                    rid = str(payload.get("id") or f"turn_{turn_idx}")[:24]
-                    rows.append(
-                        {
-                            "id": f"codex_{rid}_{turn_idx}",
-                            "messages": [dict(m) for m in history],
-                            "tools": None,
-                            "temperature": None,
-                            "extra_params": None,
-                            "expected_content": text,
-                            "expected_tool_calls": [],
-                            "primary_model": model_name,
-                            "primary_e2e_ms": None,
-                            "primary_prompt_tokens": 0,
-                            "primary_completion_tokens": 0,
-                            "primary_cost_usd": None,
-                        }
-                    )
-                history.append({"role": "assistant", "content": text})
+                if pending is None:
+                    pending = {"rid": str(payload.get("id") or ""), "model": model_name, "texts": [], "tool_calls": [], "in_tok": 0, "out_tok": 0}
+                pending["texts"].append(text.strip())
 
         elif ptype in {"function_call", "custom_tool_call"}:
             name = str(payload.get("name") or "")
@@ -497,31 +997,23 @@ def _parse_codex_rollout(
             else:
                 args_str = json.dumps({"input": str(raw_args or "")})
             tc = {"id": call_id, "type": "function", "function": {"name": name, "arguments": args_str}}
-            if history:
-                turn_idx += 1
-                rows.append(
-                    {
-                        "id": f"codex_tc_{turn_idx}",
-                        "messages": [dict(m) for m in history],
-                        "tools": None,
-                        "temperature": None,
-                        "extra_params": None,
-                        "expected_content": "",
-                        "expected_tool_calls": [tc],
-                        "primary_model": model_name,
-                        "primary_e2e_ms": None,
-                        "primary_prompt_tokens": 0,
-                        "primary_completion_tokens": 0,
-                        "primary_cost_usd": None,
-                    }
-                )
-            history.append({"role": "assistant", "content": "", "tool_calls": [tc]})
+            if pending is None:
+                pending = {"rid": f"tc_{turn_idx + 1}", "model": model_name, "texts": [], "tool_calls": [], "in_tok": 0, "out_tok": 0}
+            pending["tool_calls"].append(tc)
 
         elif ptype in {"function_call_output", "custom_tool_call_output"}:
+            _flush_pending()
             call_id = str(payload.get("call_id") or "call_0")
             out_val = payload.get("output")
             out_str = out_val if isinstance(out_val, str) else json.dumps(out_val)
             history.append({"role": "tool", "tool_call_id": call_id, "content": out_str})
+
+    _flush_pending()
+
+    session_tools = _build_session_tools(all_tool_calls, harness="codex")
+    if session_tools:
+        for row in rows:
+            row["tools"] = session_tools
 
     if not rows:
         warnings.append("Codex rollout JSONL contained no assistant/tool baseline turns to replay.")
@@ -699,5 +1191,15 @@ def parse_uploaded_logs_universal(
         rec = _normalize_single_record(lineno, obj, warnings)
         if rec is not None:
             rows.append(rec)
+
+    # QA-48 safeguard for generic uploads: if rows have baseline tool calls without declared `tools`,
+    # synthesize tool definitions from observed calls so candidates can actually call them during replay.
+    missing_tool_rows = [r for r in rows if r.get("expected_tool_calls") and not r.get("tools")]
+    if missing_tool_rows:
+        observed = [tc for r in missing_tool_rows for tc in (r.get("expected_tool_calls") or [])]
+        inferred = _build_session_tools(observed, harness="generic")
+        if inferred:
+            for r in missing_tool_rows:
+                r["tools"] = inferred
 
     return rows, warnings

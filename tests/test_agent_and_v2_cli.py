@@ -290,3 +290,88 @@ def test_reinit_preserves_previously_configured_candidate_model_as_default(tmp_p
     assert any("default 2" in p for p in prompts_seen)
     assert load_shadow_config(cfg_path).candidates[0].model == "qwen4-35b"
     assert cfg_path.with_name("quantserve.yaml.bak").is_file()
+
+
+@pytest.mark.parametrize("mode", ["human", "--json", "--agent"])
+@pytest.mark.parametrize("case", ["mixed", "invalid", "empty", "prior_db", "db_only", "many", "session"])
+def test_replay_reports_import_outcome(tmp_path, monkeypatch, capsys, mode, case):
+    import quantserve.shadow.replay as replay
+
+    monkeypatch.chdir(tmp_path)
+    db = tmp_path / "replay.db"
+    calls = []
+
+    async def mirrored(**kwargs):
+        calls.append(kwargs["capture_id"])
+        return [{"status": "simulated", "from_cache": False}]
+
+    # Real CLI, parser, SQLite and replay selection; never request a model.
+    monkeypatch.setattr(replay, "mirror_capture_to_candidates", mirrored)
+    valid = {"id": "fresh", "messages": [{"role": "user", "content": "2+2?"}], "response": "4"}
+    invalid = {"messages": [{"role": "user", "content": "3+3?"}]}
+    if case in {"prior_db", "db_only"}:
+        store = CaptureStore(db)
+        try:
+            store.insert_capture(
+                capture_id="old", session_tag="test", primary_label="stub",
+                primary_url="uploaded://test", primary_model="stub",
+                messages=valid["messages"], tools=None, temperature=None,
+                extra_params=None, primary_content="4", primary_tool_calls=[],
+                primary_e2e_ms=None, primary_prompt_tokens=0,
+                primary_completion_tokens=0, primary_cost_usd=0,
+            )
+        finally:
+            store.close()
+
+    args = ["replay", "--db", str(db), "--candidate-url", "http://127.0.0.1:9/v1", "--candidate-model", "stub"]
+    if case != "db_only":
+        rows = {
+            "mixed": [valid, invalid],
+            "invalid": [invalid],
+            "empty": [],
+            "prior_db": [invalid],
+            "many": [valid] + [invalid] * 12,
+            "session": [
+                {"type": "user", "message": {"role": "user", "content": "a"}},
+                {"type": "user", "message": {"role": "user", "content": "b"}},
+            ],
+        }[case]
+        upload = tmp_path / "logs.jsonl"
+        upload.write_text("\n".join(json.dumps(row) for row in rows), encoding="utf-8")
+        args += ["--file", str(upload)]
+    if mode != "human":
+        args.append(mode)
+
+    code = cli_main(args)
+    output = capsys.readouterr()
+    ok = case in {"mixed", "db_only", "many"}
+    assert code == (0 if ok else 1)
+    assert calls == (["fresh"] if case in {"mixed", "many"} else ["old"] if case == "db_only" else [])
+    if case in {"invalid", "empty", "session"}:
+        assert not db.exists()
+
+    if mode != "human":
+        result = json.loads(output.out)
+        if case == "db_only":
+            assert result["replayed"] == 1 and "imported" not in result and "skipped" not in result
+        else:
+            assert result["imported"] == int(case in {"mixed", "many"})
+            skipped = 0 if case == "empty" else 12 if case == "many" else 1
+            assert result["skipped"] == skipped
+            assert len(result["warnings"]) == min(skipped, 3 if mode == "--agent" else 10)
+            if case in {"mixed", "many"}:
+                assert "Line 2" in result["warnings"][0] and "missing baseline" in result["warnings"][0]
+            if not ok:
+                assert result["replayed"] == 0 and "no replay" in result["error"]
+    else:
+        if case == "db_only":
+            assert "Imported" not in output.out
+        else:
+            assert "Imported" in output.out
+            assert "skipped" in output.out
+            if case in {"mixed", "many"}:
+                assert "Line 2" in output.out and "missing baseline" in output.out
+            if case == "many":
+                assert "9 more warning(s)" in output.out
+            if not ok:
+                assert "no replay" in output.err

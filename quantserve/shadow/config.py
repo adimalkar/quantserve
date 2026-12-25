@@ -441,6 +441,28 @@ def load_shadow_config(path: Optional[str | Path] = None) -> ShadowConfig:
     return ShadowConfig.model_validate(raw)
 
 
+def resolve_db_path(
+    config: ShadowConfig,
+    *,
+    db_override: Optional[str | Path] = None,
+    config_path: Optional[str | Path] = None,
+) -> str:
+    """Resolve the capture database path, anchoring relative config paths to the config file's directory."""
+    if db_override:
+        return str(db_override)
+    raw = str(config.db_path or ".quantserve/captures.db")
+    if raw == ":memory:":
+        return raw
+    p = Path(raw)
+    if p.is_absolute():
+        return str(p)
+    if config_path:
+        cfg_file = Path(config_path)
+        if cfg_file.is_file():
+            return str(cfg_file.resolve().parent / p)
+    return raw
+
+
 def save_shadow_config(config: ShadowConfig, path: Optional[str | Path] = None) -> Path:
     """Persist ShadowConfig to YAML (API keys are automatically excluded by Pydantic)."""
     cfg_path = Path(path) if path else DEFAULT_CONFIG_PATH

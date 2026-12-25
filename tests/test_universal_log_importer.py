@@ -330,3 +330,378 @@ async def test_upload_real_metrics_max_tokens_forwarding_live_progress_and_break
         await proxy_runner.cleanup()
         await c_runner.cleanup()
         store.close()
+
+
+def _make_honest_echo_app(expected_rows: List[Dict[str, Any]], seen_requests: List[Dict[str, Any]]) -> web.Application:
+    """Honest candidate stub mirroring r3-live/evidence/echo_model.py.
+
+    Returns the exact original baseline for each turn, but ONLY emits tool calls whose
+    function names are offered in the incoming request's `tools` list.
+    """
+    def _msg_key(ms: List[Dict[str, Any]]) -> str:
+        norm = [
+            [m.get("role"), m.get("content") if isinstance(m.get("content"), str) else json.dumps(m.get("content"))]
+            for m in ms
+        ]
+        return json.dumps(norm)[-3000:] + f"#{len(ms)}"
+
+    lookup = {_msg_key(r["messages"]): r for r in expected_rows}
+
+    async def chat_handler(req: web.Request) -> web.Response:
+        q = await req.json()
+        seen_requests.append(q)
+        row = lookup.get(_msg_key(q.get("messages") or []))
+        offered = {
+            t["function"]["name"]
+            for t in (q.get("tools") or [])
+            if isinstance(t, dict) and isinstance(t.get("function"), dict) and t["function"].get("name")
+        }
+        want = (row or {}).get("expected_tool_calls") or []
+        allowed = [
+            tc for tc in want
+            if ((tc.get("function") or {}).get("name") or "") in offered
+        ]
+        msg: Dict[str, Any] = {"role": "assistant", "content": (row or {}).get("expected_content") or None}
+        fin = "stop"
+        if allowed:
+            msg["tool_calls"] = [
+                {
+                    "id": f"echo_{i}",
+                    "type": "function",
+                    "function": {
+                        "name": (tc.get("function") or {})["name"],
+                        "arguments": (
+                            (tc.get("function") or {}).get("arguments")
+                            if isinstance((tc.get("function") or {}).get("arguments"), str)
+                            else json.dumps((tc.get("function") or {}).get("arguments") or {})
+                        ),
+                    },
+                }
+                for i, tc in enumerate(allowed)
+            ]
+            fin = "tool_calls"
+        elif want:
+            msg["content"] = "I have no tools available in this request."
+        return web.json_response(
+            {
+                "id": "echo-resp",
+                "object": "chat.completion",
+                "model": "perfect-echo",
+                "choices": [{"index": 0, "finish_reason": fin, "message": msg}],
+                "usage": {"prompt_tokens": 25, "completion_tokens": 12, "total_tokens": 37},
+            }
+        )
+
+    app = web.Application()
+    app.router.add_post("/v1/chat/completions", chat_handler)
+    return app
+
+
+@pytest.mark.asyncio
+async def test_qa48_claude_code_merges_message_id_reads_cached_tokens_and_rebuilds_tools(tmp_path: Path) -> None:
+    """QA-48: Claude Code JSONL merges split message.id blocks, reads cached tokens, rebuilds tools, and passes 100% on honest echo."""
+    cc_events = [
+        {"type": "file-history-snapshot", "sessionId": "cc-sess-48", "snapshot": {}},
+        {"type": "user", "sessionId": "cc-sess-48", "isMeta": True, "uuid": "m0", "message": {"role": "user", "content": "<local-command-caveat/>"}},
+        {"type": "user", "sessionId": "cc-sess-48", "uuid": "u1", "message": {"role": "user", "content": "Inspect app.py and check open issues."}},
+        # Turn 1: single API turn split across thinking + text + 2 tool_use lines (with interleaved early tool_result!)
+        {
+            "type": "assistant", "sessionId": "cc-sess-48", "uuid": "a1a",
+            "message": {
+                "id": "msg_01QA48TURN000001", "role": "assistant", "model": "claude-sonnet-4-5",
+                "content": [{"type": "thinking", "thinking": "Let me inspect app.py and run git status."}],
+                "usage": {"input_tokens": 5, "cache_read_input_tokens": 50000, "cache_creation_input_tokens": 2000, "output_tokens": 10},
+            },
+        },
+        {
+            "type": "assistant", "sessionId": "cc-sess-48", "uuid": "a1b",
+            "message": {
+                "id": "msg_01QA48TURN000001", "role": "assistant", "model": "claude-sonnet-4-5",
+                "content": [{"type": "text", "text": "Checking app.py and git status now."}],
+                "usage": {"input_tokens": 5, "cache_read_input_tokens": 50000, "cache_creation_input_tokens": 2000, "output_tokens": 35},
+            },
+        },
+        {
+            "type": "assistant", "sessionId": "cc-sess-48", "uuid": "a1c",
+            "message": {
+                "id": "msg_01QA48TURN000001", "role": "assistant", "model": "claude-sonnet-4-5",
+                "content": [{"type": "tool_use", "id": "toolu_1", "name": "Read", "input": {"file_path": "app.py", "limit": 50}}],
+                "usage": {"input_tokens": 5, "cache_read_input_tokens": 50000, "cache_creation_input_tokens": 2000, "output_tokens": 70},
+            },
+        },
+        # Interleaved fast tool_result for toolu_1 before toolu_2 finishes streaming
+        {
+            "type": "user", "sessionId": "cc-sess-48", "uuid": "u1_tr1",
+            "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_1", "content": "def main(): pass"}]},
+        },
+        {
+            "type": "assistant", "sessionId": "cc-sess-48", "uuid": "a1d",
+            "message": {
+                "id": "msg_01QA48TURN000001", "role": "assistant", "model": "claude-sonnet-4-5",
+                "content": [{"type": "tool_use", "id": "toolu_2", "name": "Bash", "input": {"command": "git status --short"}}],
+                "usage": {"input_tokens": 5, "cache_read_input_tokens": 50000, "cache_creation_input_tokens": 2000, "output_tokens": 120},
+            },
+        },
+        # Sidechain subagent event + synthetic API error (both MUST be skipped)
+        {
+            "type": "assistant", "sessionId": "cc-sess-48", "isSidechain": True, "uuid": "sc1",
+            "message": {"id": "msg_sidechain", "role": "assistant", "model": "claude-sonnet-4-5", "content": [{"type": "text", "text": "Subagent output"}]},
+        },
+        {
+            "type": "assistant", "sessionId": "cc-sess-48", "isApiErrorMessage": True, "uuid": "err1",
+            "message": {"id": "msg_err", "role": "assistant", "model": "<synthetic>", "content": [{"type": "text", "text": "API Error: 529"}]},
+        },
+        {
+            "type": "user", "sessionId": "cc-sess-48", "uuid": "u1_tr2",
+            "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_2", "content": "M app.py"}]},
+        },
+        # Turn 2: custom MCP tool call (split text + tool_use sharing msg_id)
+        {
+            "type": "assistant", "sessionId": "cc-sess-48", "uuid": "a2a",
+            "message": {
+                "id": "msg_01QA48TURN000002", "role": "assistant", "model": "claude-sonnet-4-5",
+                "content": [{"type": "text", "text": "Listing open GitHub issues."}],
+                "usage": {"input_tokens": 8, "cache_read_input_tokens": 55000, "cache_creation_input_tokens": 500, "output_tokens": 20},
+            },
+        },
+        {
+            "type": "assistant", "sessionId": "cc-sess-48", "uuid": "a2b",
+            "message": {
+                "id": "msg_01QA48TURN000002", "role": "assistant", "model": "claude-sonnet-4-5",
+                "content": [{"type": "tool_use", "id": "toolu_3", "name": "mcp__github__list_issues", "input": {"owner": "acme", "limit": 5, "open_only": True}}],
+                "usage": {"input_tokens": 8, "cache_read_input_tokens": 55000, "cache_creation_input_tokens": 500, "output_tokens": 60},
+            },
+        },
+        {
+            "type": "user", "sessionId": "cc-sess-48", "uuid": "u2_tr",
+            "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_3", "content": "[{\"number\": 12, \"title\": \"Fix auth\"}]"}]},
+        },
+        # Turn 3: text-only response
+        {
+            "type": "assistant", "sessionId": "cc-sess-48", "uuid": "a3",
+            "message": {
+                "id": "msg_01QA48TURN000003", "role": "assistant", "model": "claude-sonnet-4-5",
+                "content": [{"type": "text", "text": "Found modified app.py and 1 open issue (#12: Fix auth)."}],
+                "usage": {"input_tokens": 12, "cache_read_input_tokens": 58000, "cache_creation_input_tokens": 0, "output_tokens": 45},
+            },
+        },
+        # Turn 4 & 5: second user turn with Grep + final summary (5 total turns -> eligible for READY_TO_SWITCH)
+        {"type": "user", "sessionId": "cc-sess-48", "uuid": "u4", "message": {"role": "user", "content": "Search for TODOs."}},
+        {
+            "type": "assistant", "sessionId": "cc-sess-48", "uuid": "a4",
+            "message": {
+                "id": "msg_01QA48TURN000004", "role": "assistant", "model": "claude-sonnet-4-5",
+                "content": [{"type": "tool_use", "id": "toolu_4", "name": "Grep", "input": {"pattern": "TODO", "path": "src"}}],
+                "usage": {"input_tokens": 10, "cache_read_input_tokens": 60000, "cache_creation_input_tokens": 0, "output_tokens": 30},
+            },
+        },
+        {
+            "type": "user", "sessionId": "cc-sess-48", "uuid": "u4_tr",
+            "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_4", "content": "No matches"}]},
+        },
+        {
+            "type": "assistant", "sessionId": "cc-sess-48", "uuid": "a5",
+            "message": {
+                "id": "msg_01QA48TURN000005", "role": "assistant", "model": "claude-sonnet-4-5",
+                "content": [{"type": "text", "text": "No TODOs remain in src/."}],
+                "usage": {"input_tokens": 10, "cache_read_input_tokens": 61000, "cache_creation_input_tokens": 0, "output_tokens": 18},
+            },
+        },
+    ]
+    raw_jsonl = "\n".join(json.dumps(e) for e in cc_events)
+    rows, warns = parse_uploaded_logs_with_errors(raw_jsonl, "claude_session.jsonl")
+    assert not warns
+    # 5 API turns total — NOT split into 8+ rows, sidechain/synthetic error skipped!
+    assert len(rows) == 5
+    # Turn 1 merged text + BOTH tool_use blocks (Read + Bash) into ONE turn!
+    assert rows[0]["expected_content"] == "Checking app.py and git status now."
+    assert [tc["function"]["name"] for tc in rows[0]["expected_tool_calls"]] == ["Read", "Bash"]
+    # Turn 1 prompt tokens include cache_read + cache_create!
+    assert rows[0]["primary_prompt_tokens"] == 5 + 50000 + 2000
+    assert rows[0]["primary_completion_tokens"] == 120
+    assert rows[0]["primary_cost_usd"] is not None and rows[0]["primary_cost_usd"] > 0.0
+    assert rows[0]["session_id"] == "cc-sess-48"
+    # Turn 2 merged text + custom MCP tool
+    assert [tc["function"]["name"] for tc in rows[1]["expected_tool_calls"]] == ["mcp__github__list_issues"]
+    # Every row carries reconstructed tool definitions covering ALL observed tools (built-in + MCP)
+    for r in rows:
+        assert r["tools"] is not None
+        names = {t["function"]["name"] for t in r["tools"]}
+        assert {"Read", "Bash", "Grep", "mcp__github__list_issues"}.issubset(names)
+    # Unique capture IDs even when msg_id shares a long prefix
+    assert len({r["id"] for r in rows}) == 5
+
+    # End-to-end replay via /api/upload against an honest echo candidate stub -> 100% READY_TO_SWITCH!
+    seen_reqs: List[Dict[str, Any]] = []
+    echo_runner, echo_url = await _start_app(_make_honest_echo_app(rows, seen_reqs))
+    store = CaptureStore(tmp_path / "qa48_cc.db")
+    cfg = ShadowConfig(
+        primary=EndpointTarget(label="Claude", base_url="https://api.anthropic.com", model="claude-sonnet-4-5"),
+        candidates=[EndpointTarget(label="HonestEcho", base_url=f"{echo_url}/v1", model="perfect-echo", max_concurrency=2)],
+        use_cache=False,
+    )
+    proxy_runner, proxy_url = await _start_app(create_shadow_app(cfg, store))
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(
+                f"{proxy_url}/api/upload",
+                json={"filename": "claude_session.jsonl", "content": raw_jsonl, "run_replay": True},
+            )
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["imported"] == 5
+            assert len(seen_reqs) == 5
+            assert all(req.get("tools") for req in seen_reqs)
+
+            summary = (await client.get(f"{proxy_url}/api/summary")).json()
+            assert summary["compared"] == 5
+            assert summary["matched"] == 5
+            assert summary["parity_pct"] == 100.0
+            assert summary["verdict"] == "READY_TO_SWITCH"
+            assert summary["est_primary_monthly_usd"] > 0.0
+
+            # Verify exported JSONL satisfies cmp2.py invariants: 0 tool-call rows missing `tools`, full cached tokens
+            exported = [json.loads(line) for line in store.export_jsonl().splitlines() if line.strip()]
+            assert len(exported) == 5
+            assert sum(1 for r in exported if r["expected_tool_calls"] and not r["tools"]) == 0
+            assert sum(r["primary_meta"]["prompt_tokens"] for r in exported) == (
+                52005 + 55508 + 58012 + 60010 + 61010
+            )
+            assert sum(r["primary_meta"]["cost_usd"] for r in exported) > 0.0
+    finally:
+        await proxy_runner.cleanup()
+        await echo_runner.cleanup()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_qa48_codex_coalesces_turns_reads_token_counts_and_rebuilds_tools(tmp_path: Path) -> None:
+    """QA-48: Codex rollout coalesces commentary+tool turns, reads token_count usage, rebuilds tools, and passes 100% on honest echo."""
+    codex_events = [
+        {"type": "session_meta", "payload": {"id": "codex-sess-48"}},
+        {"type": "turn_context", "payload": {"model": "gpt-5-codex"}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Fix bug in util.py"}]}},
+        # Turn 1: reasoning + commentary text + parallel function_call + custom_tool_call -> ONE turn
+        {"type": "response_item", "payload": {"type": "reasoning", "summary": []}},
+        {"type": "response_item", "payload": {"type": "message", "role": "assistant", "id": "m1", "content": [{"type": "output_text", "text": "Inspecting util.py first."}]}},
+        {"type": "response_item", "payload": {"type": "function_call", "call_id": "c1", "name": "exec_command", "arguments": '{"cmd":"cat util.py"}'}},
+        {"type": "response_item", "payload": {"type": "function_call", "call_id": "c2", "name": "exec_command", "arguments": '{"cmd":"git status --short"}'}},
+        {"type": "event_msg", "payload": {"type": "token_count", "info": None}},
+        {
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "last_token_usage": {"input_tokens": 12400, "cached_input_tokens": 10000, "output_tokens": 95},
+                    "total_token_usage": {"input_tokens": 12400, "cached_input_tokens": 10000, "output_tokens": 95},
+                },
+            },
+        },
+        # Duplicate token_count snapshot with identical total_token_usage (must be ignored!)
+        {
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "last_token_usage": {"input_tokens": 12400, "cached_input_tokens": 10000, "output_tokens": 95},
+                    "total_token_usage": {"input_tokens": 12400, "cached_input_tokens": 10000, "output_tokens": 95},
+                },
+            },
+        },
+        {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c1", "output": "def add(a,b): return a-b"}},
+        {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c2", "output": "M util.py"}},
+        # Turn 2: custom_tool_call apply_patch
+        {"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "c3", "name": "apply_patch", "input": "*** Update File: util.py\n-return a-b\n+return a+b"}},
+        {
+            "type": "event_msg",
+            "payload": {
+                "type": "token_count",
+                "info": {
+                    "total_token_usage": {"input_tokens": 26000, "cached_input_tokens": 22000, "output_tokens": 180},
+                },
+            },
+        },
+        {"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "c3", "output": "Success"}},
+        # Turn 3: run tests
+        {"type": "response_item", "payload": {"type": "function_call", "call_id": "c4", "name": "exec_command", "arguments": '{"cmd":"pytest -q"}'}},
+        {"type": "token_usage_record", "payload": {"usage": {"input_tokens": 14100, "output_tokens": 42}}},
+        {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c4", "output": "1 passed"}},
+        # Turn 4: update_plan
+        {"type": "response_item", "payload": {"type": "function_call", "call_id": "c5", "name": "update_plan", "arguments": '{"plan":[{"step":"Fix add","status":"completed"}]}'}},
+        {"type": "token_usage_record", "payload": {"usage": {"input_tokens": 14500, "output_tokens": 30}}},
+        {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "c5", "output": "Plan updated"}},
+        # Turn 5: final assistant summary
+        {"type": "response_item", "payload": {"type": "message", "role": "assistant", "id": "m5", "content": [{"type": "output_text", "text": "Fixed add() in util.py and verified tests pass."}]}},
+        {"type": "token_usage_record", "payload": {"usage": {"input_tokens": 14900, "output_tokens": 25}}},
+    ]
+    raw_jsonl = "\n".join(json.dumps(e) for e in codex_events)
+    rows, warns = parse_uploaded_logs_with_errors(raw_jsonl, "codex_rollout.jsonl")
+    assert not warns
+    assert len(rows) == 5
+    # Turn 1 coalesced commentary text + both parallel exec_command calls
+    assert rows[0]["expected_content"] == "Inspecting util.py first."
+    assert len(rows[0]["expected_tool_calls"]) == 2
+    assert rows[0]["primary_prompt_tokens"] == 12400 and rows[0]["primary_completion_tokens"] == 95
+    # Turn 2 got delta from total_token_usage (26000 - 12400 = 13600, 180 - 95 = 85)
+    assert rows[1]["primary_prompt_tokens"] == 13600 and rows[1]["primary_completion_tokens"] == 85
+    assert rows[2]["primary_prompt_tokens"] == 14100 and rows[2]["primary_completion_tokens"] == 42
+    assert rows[4]["primary_prompt_tokens"] == 14900 and rows[4]["primary_completion_tokens"] == 25
+    assert rows[0]["session_id"] == "codex-sess-48"
+    # Every row has reconstructed Codex tool definitions
+    for r in rows:
+        assert r["tools"] is not None
+        names = {t["function"]["name"] for t in r["tools"]}
+        assert {"exec_command", "apply_patch", "update_plan"}.issubset(names)
+
+    # End-to-end replay against honest echo stub -> 100% READY_TO_SWITCH!
+    seen_reqs: List[Dict[str, Any]] = []
+    echo_runner, echo_url = await _start_app(_make_honest_echo_app(rows, seen_reqs))
+    store = CaptureStore(tmp_path / "qa48_codex.db")
+    cfg = ShadowConfig(
+        primary=EndpointTarget(label="Codex", base_url="https://api.openai.com/v1", model="gpt-5-codex"),
+        candidates=[EndpointTarget(label="HonestEcho", base_url=f"{echo_url}/v1", model="perfect-echo", max_concurrency=2)],
+        use_cache=False,
+    )
+    proxy_runner, proxy_url = await _start_app(create_shadow_app(cfg, store))
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            resp = await client.post(
+                f"{proxy_url}/api/upload",
+                json={"filename": "codex_rollout.jsonl", "content": raw_jsonl, "run_replay": True},
+            )
+            assert resp.status_code == 200
+            assert resp.json()["imported"] == 5
+            assert len(seen_reqs) == 5
+            assert all(req.get("tools") for req in seen_reqs)
+
+            summary = (await client.get(f"{proxy_url}/api/summary")).json()
+            assert summary["compared"] == 5
+            assert summary["matched"] == 5
+            assert summary["parity_pct"] == 100.0
+            assert summary["verdict"] == "READY_TO_SWITCH"
+
+            exported = [json.loads(line) for line in store.export_jsonl().splitlines() if line.strip()]
+            assert len(exported) == 5
+            assert sum(1 for r in exported if r["expected_tool_calls"] and not r["tools"]) == 0
+            assert sum(r["primary_meta"]["prompt_tokens"] for r in exported) == (12400 + 13600 + 14100 + 14500 + 14900)
+    finally:
+        await proxy_runner.cleanup()
+        await echo_runner.cleanup()
+        store.close()
+
+
+def test_qa48_generic_upload_synthesizes_missing_tools() -> None:
+    """Generic uploaded rows with baseline tool_calls but no `tools` schema synthesize tools without falsely counting skipped rows."""
+    generic_row = {
+        "id": "gen-1",
+        "messages": [{"role": "user", "content": "Search docs for auth"}],
+        "expected_tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "search_docs", "arguments": '{"query":"auth","top_k":5}'}}
+        ],
+    }
+    rows, warns = parse_uploaded_logs_with_errors(json.dumps(generic_row), "generic.jsonl")
+    assert len(rows) == 1
+    assert not warns
+    assert rows[0]["tools"] is not None
+    assert rows[0]["tools"][0]["function"]["name"] == "search_docs"
+    assert rows[0]["tools"][0]["function"]["parameters"]["properties"]["top_k"] == {"type": "integer"}

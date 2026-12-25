@@ -44,16 +44,17 @@ async def test_mcp_server_is_ultra_thin_and_functional(tmp_path: Path):
                 "jsonrpc": "2.0",
                 "id": 3,
                 "method": "tools/call",
-                "params": {"name": "quantserve_summary", "arguments": {"candidate": "Qwen2.5-32B AWQ (4-bit)"}},
+                "params": {"name": "quantserve_summary", "arguments": {"candidate": "Gemini-2.5-Flash-Lite"}},
             }
         )
         assert sum_resp["result"]["isError"] is False
         sum_text = sum_resp["result"]["content"][0]["text"]
-        # Token-efficiency assertion: summary digest stays tiny (~150 tokens / < 800 chars)
-        assert len(sum_text) < 900
+        # Token-efficiency assertion: summary digest stays compact (~250-300 tokens / < 1400 chars even with 4 clusters + A/A)
+        assert len(sum_text) < 1400
         sum_data = json.loads(sum_text)
-        assert sum_data["compared"] == 16
-        assert len(sum_data["failure_clusters"]) >= 2
+        assert sum_data["compared"] == 36
+        assert len(sum_data["failure_clusters"]) >= 3
+        assert sum_data["self_baseline"]["parity_pct"] == 94.4
         assert sum_data["quota_saved"] == {
             "tokens": 0,
             "cost_usd": 0.0,
@@ -62,7 +63,7 @@ async def test_mcp_server_is_ultra_thin_and_functional(tmp_path: Path):
             "prefix_bust": False,
         }
 
-        # Verify savings events surface compactly in MCP summary while staying < 900 chars
+        # Verify savings events surface compactly in MCP summary while staying < 1000 chars
         store.record_savings_event("loop_blocked", tokens_saved=4200, cost_saved_usd=0.0126, model="claude-sonnet-4")
         store.record_savings_event("prefix_bust_warning", model="claude-sonnet-4", detail="System prefix mutated")
         sum_resp2 = await server.handle_request(
@@ -70,11 +71,11 @@ async def test_mcp_server_is_ultra_thin_and_functional(tmp_path: Path):
                 "jsonrpc": "2.0",
                 "id": 30,
                 "method": "tools/call",
-                "params": {"name": "quantserve_summary", "arguments": {"candidate": "Qwen2.5-32B AWQ (4-bit)"}},
+                "params": {"name": "quantserve_summary", "arguments": {"candidate": "Gemini-2.5-Flash-Lite"}},
             }
         )
         sum_text2 = sum_resp2["result"]["content"][0]["text"]
-        assert len(sum_text2) < 900
+        assert len(sum_text2) < 1400
         qs_mcp = json.loads(sum_text2)["quota_saved"]
         assert qs_mcp["tokens"] == 4200
         assert qs_mcp["loops"] == 1
@@ -85,12 +86,12 @@ async def test_mcp_server_is_ultra_thin_and_functional(tmp_path: Path):
                 "jsonrpc": "2.0",
                 "id": 4,
                 "method": "tools/call",
-                "params": {"name": "quantserve_inspect", "arguments": {"capture_id": "demo_001", "candidate": "Qwen2.5-32B AWQ (4-bit)"}},
+                "params": {"name": "quantserve_inspect", "arguments": {"capture_id": "vllm-agent-t2-edit", "candidate": "GPT-4.1-mini"}},
             }
         )
         insp_data = json.loads(insp_resp["result"]["content"][0]["text"])
-        assert insp_data["failure_type"] == "missing_json_key"
-        assert "discount" in insp_data["json_diff"]["missing_keys"]
+        assert insp_data["failure_type"] == "tool_action_diff"
+        assert insp_data["tool_diff"]["issues"]
 
         # Friendly alias `id` works alongside `capture_id` (#52)
         insp_alias = await server.handle_request(
@@ -98,11 +99,11 @@ async def test_mcp_server_is_ultra_thin_and_functional(tmp_path: Path):
                 "jsonrpc": "2.0",
                 "id": 41,
                 "method": "tools/call",
-                "params": {"name": "quantserve_inspect", "arguments": {"id": "demo_001", "candidate": "Qwen2.5-32B AWQ (4-bit)"}},
+                "params": {"name": "quantserve_inspect", "arguments": {"id": "vllm-agent-t2-edit", "candidate": "GPT-4.1-mini"}},
             }
         )
         assert insp_alias["result"]["isError"] is False
-        assert json.loads(insp_alias["result"]["content"][0]["text"])["id"] == "demo_001"
+        assert json.loads(insp_alias["result"]["content"][0]["text"])["id"] == "vllm-agent-t2-edit"
     finally:
         store.close()
 
@@ -143,12 +144,12 @@ def test_v2_cli_init_status_inspect_and_parity_gate(tmp_path: Path, capsys):
     init_out = json.loads(capsys.readouterr().out)
     assert Path(init_out["saved"]).is_file()
 
-    # 2. status --demo --agent (compact ~150-token digest)
-    assert cli_main(["status", "--db", str(db_path), "--demo", "--candidate", "Qwen2.5-32B AWQ (4-bit)", "--agent"]) == 0
+    # 2. status --demo --agent (compact ~250-300 token digest)
+    assert cli_main(["status", "--db", str(db_path), "--demo", "--candidate", "Gemini-2.5-Flash-Lite", "--agent"]) == 0
     agent_raw = capsys.readouterr().out.strip()
-    assert len(agent_raw) < 900
+    assert len(agent_raw) < 1400
     agent_data = json.loads(agent_raw)
-    assert agent_data["compared"] == 16
+    assert agent_data["compared"] == 36
     assert "quota_saved" in agent_data
     assert agent_data["quota_saved"]["loops"] == 0
 
@@ -159,25 +160,25 @@ def test_v2_cli_init_status_inspect_and_parity_gate(tmp_path: Path, capsys):
         s_tmp.record_savings_event("prefix_bust_warning", model="gpt-4o", detail="Timestamp changed in system prompt")
     finally:
         s_tmp.close()
-    assert cli_main(["status", "--db", str(db_path), "--candidate", "Qwen2.5-32B AWQ (4-bit)"]) == 0
+    assert cli_main(["status", "--db", str(db_path), "--candidate", "Gemini-2.5-Flash-Lite"]) == 0
     human_out = capsys.readouterr().out
     assert "Quota & Token Savers" in human_out
     assert "1,800 tok" in human_out
     assert "Prefix Cache Warning" in human_out
 
     # 3. status --min-parity 99 exits 1 (CI gate)
-    assert cli_main(["status", "--db", str(db_path), "--candidate", "Qwen2.5-32B AWQ (4-bit)", "--min-parity", "99", "--agent"]) == 1
+    assert cli_main(["status", "--db", str(db_path), "--candidate", "Gemini-2.5-Flash-Lite", "--min-parity", "99", "--agent"]) == 1
     capsys.readouterr()
 
     # A mistyped --candidate must fail the gate, not pass on another candidate's results.
-    assert cli_main(["status", "--db", str(db_path), "--candidate", "Qwen2.5-32B FP8", "--min-parity", "50", "--agent"]) == 0
-    assert cli_main(["status", "--db", str(db_path), "--candidate", "Qwen2.5-32B FP9", "--min-parity", "50", "--agent"]) == 1
+    assert cli_main(["status", "--db", str(db_path), "--candidate", "GPT-4.1-mini", "--min-parity", "75", "--agent"]) == 0
+    assert cli_main(["status", "--db", str(db_path), "--candidate", "GPT-4.1-typo", "--min-parity", "50", "--agent"]) == 1
     capsys.readouterr()
 
-    # 4. inspect demo_002 --agent catches tool_markup_leak
-    assert cli_main(["inspect", "demo_002", "--db", str(db_path), "--candidate", "Qwen2.5-32B AWQ (4-bit)", "--agent"]) == 0
+    # 4. inspect vllm-agent-t2-edit --agent catches real tool_action_diff on GPT-4.1-mini
+    assert cli_main(["inspect", "vllm-agent-t2-edit", "--db", str(db_path), "--candidate", "GPT-4.1-mini", "--agent"]) == 0
     insp_data = json.loads(capsys.readouterr().out)
-    assert insp_data["failure_type"] == "tool_markup_leak"
+    assert insp_data["failure_type"] == "tool_action_diff"
 
 
 def test_mcp_registry_server_json_and_readme_marker():

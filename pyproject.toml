@@ -12,6 +12,7 @@ quantserve = [
     "web/*.css",
     "web/*.js",
     "agent/*.md",
+    "shadow/*.json",
 ]
 
 [project]

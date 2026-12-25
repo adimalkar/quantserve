@@ -328,16 +328,16 @@ async def test_auto_bridge_end_to_end_live_replay_proof_canary_and_cli(tmp_path:
 
 
 def test_cli_bridge_demo_offline_apply_and_disable(tmp_path: Path, capsys):
-    """CLI `quantserve bridge` works on demo dataset (--offline --agent), --apply, and --disable."""
+    """CLI `quantserve bridge` proves real offline wire-repair lift on demo Gemini-2.5-Flash-Lite, --apply, and --disable."""
     cfg_path = tmp_path / "quantserve.yaml"
     demo_db = tmp_path / "demo_bridge.db"
     cfg = ShadowConfig(
         db_path=str(demo_db),
         candidates=[
             EndpointTarget(
-                label="Qwen2.5-32B AWQ (4-bit)",
-                base_url="http://127.0.0.1:8000/v1",
-                model="qwen2.5-32b-awq",
+                label="Gemini-2.5-Flash-Lite",
+                base_url="https://openrouter.ai/api/v1",
+                model="google/gemini-2.5-flash-lite",
             )
         ],
     )
@@ -348,7 +348,7 @@ def test_cli_bridge_demo_offline_apply_and_disable(tmp_path: Path, capsys):
     finally:
         dstore.close()
 
-    # 1. Offline wire-repair proof on demo dataset
+    # 1. Offline wire-repair proof on real famous-repo demo dataset (heals markdown fences on manifest-opencode & manifest-llamacpp)
     assert (
         cli_main(
             [
@@ -358,7 +358,7 @@ def test_cli_bridge_demo_offline_apply_and_disable(tmp_path: Path, capsys):
                 "--config",
                 str(cfg_path),
                 "--candidate",
-                "Qwen2.5-32B AWQ (4-bit)",
+                "Gemini-2.5-Flash-Lite",
                 "--offline",
                 "--agent",
             ]
@@ -367,7 +367,7 @@ def test_cli_bridge_demo_offline_apply_and_disable(tmp_path: Path, capsys):
     )
     demo_out = json.loads(capsys.readouterr().out)
     assert demo_out["mode"] == "wire_preview"
-    assert demo_out["fixed_count"] >= 2
+    assert demo_out["fixed_count"] == 2
     assert demo_out["after"]["parity_pct"] > demo_out["before"]["parity_pct"]
     assert demo_out["applied"] is False
 
@@ -381,7 +381,7 @@ def test_cli_bridge_demo_offline_apply_and_disable(tmp_path: Path, capsys):
                 "--config",
                 str(cfg_path),
                 "--candidate",
-                "Qwen2.5-32B AWQ (4-bit)",
+                "Gemini-2.5-Flash-Lite",
                 "--offline",
                 "--apply",
                 "--json",
@@ -394,7 +394,7 @@ def test_cli_bridge_demo_offline_apply_and_disable(tmp_path: Path, capsys):
     assert load_shadow_config(cfg_path).candidates[0].bridge.is_active() is True
 
     # 3. --disable turns bridge off cleanly
-    assert cli_main(["bridge", "--config", str(cfg_path), "--candidate", "Qwen2.5-32B AWQ (4-bit)", "--disable", "--json"]) == 0
+    assert cli_main(["bridge", "--config", str(cfg_path), "--candidate", "Gemini-2.5-Flash-Lite", "--disable", "--json"]) == 0
     dis_out = json.loads(capsys.readouterr().out)
     assert dis_out["enabled"] is False
     assert load_shadow_config(cfg_path).candidates[0].bridge.enabled is False

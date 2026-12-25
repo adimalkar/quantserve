@@ -390,20 +390,20 @@ def test_human_regression_on_match_has_its_own_cluster(tmp_path):
         store.close()
 
 
-def test_delete_capture_and_optional_cleanup(tmp_path):
+def test_delete_capture_and_optional_cleanup(tmp_path, seed_export_captures):
     store = CaptureStore(tmp_path / "cleanup.db")
     try:
-        load_demo_dataset(store)
+        seed_export_captures(store)
         store.put_cached_response("key", {"answer": 42})
         store.record_savings_event("primary_cache_hit", tokens_saved=17)
         store.record_spend_usd(0.42)
-        store.enqueue_shadow("demo_001")
-        assert store.delete_capture("demo_001")
-        assert not store.delete_capture("demo_001")
-        assert store.get_capture_detail("demo_001") is None
-        assert store.get_capture_detail("demo_002") is not None
-        assert "demo_001" not in store.list_queued_capture_ids()
-        assert store.clear_captures() == 15
+        store.enqueue_shadow("missing")
+        assert store.delete_capture("missing")
+        assert not store.delete_capture("missing")
+        assert store.get_capture_detail("missing") is None
+        assert store.get_capture_detail("matched") is not None
+        assert "missing" not in store.list_queued_capture_ids()
+        assert store.clear_captures() == 1
         assert store.get_cached_response("key") == {"answer": 42}
         store.clear_captures(clear_cache=True)
         assert store.get_cached_response("key") is None
@@ -415,25 +415,25 @@ def test_delete_capture_and_optional_cleanup(tmp_path):
         store.close()
 
 
-def test_filtered_exports_match_one_effective_result(tmp_path):
+def test_filtered_exports_match_one_effective_result(tmp_path, seed_export_captures):
     store = CaptureStore(tmp_path / "export.db")
-    label = "Qwen2.5-32B AWQ (4-bit)"
+    label = "Local"
     try:
-        load_demo_dataset(store)
+        seed_export_captures(store)
         assert store.export_jsonl(candidate_label="unknown") == ""
-        assert store.set_human_verdict("demo_005", label, "regression")
+        assert store.set_human_verdict("matched", label, "regression")
         filters = dict(only_diverged=True, candidate_label=label, failure_type="human_regression")
         record = json.loads(store.export_jsonl(**filters))
-        assert record["id"] == "demo_005"
+        assert record["id"] == "matched"
         assert "primary_meta" in record
         assert [(r["candidate_label"], r["human_verdict"]) for r in record["results"]] == [(label, "regression")]
         baseline = json.loads(store.export_jsonl(include_results=False, **filters))
         assert baseline == {k: v for k, v in record.items() if k not in ("results", "primary_meta")}
         rows = list(csv.DictReader(io.StringIO(store.export_csv(**filters))))
-        assert [r["id"] for r in rows] == ["demo_005"]
+        assert [r["id"] for r in rows] == ["matched"]
         assert json.loads(rows[0]["messages"]) == record["messages"]
-        assert not store.export_jsonl(candidate_label="Qwen2.5-32B FP8", failure_type="human_regression")
-        assert store.set_human_verdict("demo_001", label, "acceptable")
+        assert not store.export_jsonl(candidate_label="Other", failure_type="human_regression")
+        assert store.set_human_verdict("missing", label, "acceptable")
         assert not store.export_jsonl(candidate_label=label, failure_type="missing_json_key")
     finally:
         store.close()

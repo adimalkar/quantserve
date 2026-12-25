@@ -527,6 +527,7 @@ class ShadowConfig(BaseModel):
     db_path: str = ".quantserve/captures.db"
     host: str = "127.0.0.1"
     port: int = Field(default=8080, ge=1, le=65535)
+    open_browser: bool = True
 
 
 DEFAULT_CONFIG_PATH = Path("quantserve.yaml")

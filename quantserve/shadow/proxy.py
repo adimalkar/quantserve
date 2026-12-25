@@ -324,8 +324,17 @@ class ShadowServerState:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._queued_captures: List[str] = []
         self._scan_cache: Dict[str, Dict[str, Any]] = {}
+        self._ui_client_seen: bool = False
         self._config_file_sig: Optional[Tuple[int, int, int]] = self._stat_config_file()
         self.store.clear_stale_shadow_queue()
+
+    def mark_ui_client_seen(self) -> None:
+        """Record that a Studio browser tab has connected or polled since server start (QA-66)."""
+        self._ui_client_seen = True
+
+    def has_ui_client(self) -> bool:
+        """Return True if a Studio browser tab is already connected or has reconnected since startup."""
+        return self._ui_client_seen or bool(self.sse_clients)
 
     def _stat_config_file(self) -> Optional[Tuple[int, int, int]]:
         if not self.config_path:
@@ -2523,6 +2532,7 @@ def create_shadow_app(
 
     async def api_events(request: web.Request) -> web.StreamResponse:
         """Server-Sent Events push stream so the Studio UI updates live as traffic arrives."""
+        state.mark_ui_client_seen()
         state._loop = asyncio.get_running_loop()
         q: asyncio.Queue[Optional[str]] = asyncio.Queue(maxsize=4)
         state.sse_clients.add(q)
@@ -2555,6 +2565,7 @@ def create_shadow_app(
         return resp
 
     async def api_summary(request: web.Request) -> web.Response:
+        state.mark_ui_client_seen()
         state.maybe_reload_config_from_disk()
         cand = request.query.get("candidate") or None
         vol_raw = request.query.get("monthly_volume")
@@ -2970,6 +2981,7 @@ def create_shadow_app(
             "quota_fallback_to_candidate",
             "redact_pii",
             "monthly_request_volume",
+            "open_browser",
         ):
             if key in body:
                 merged[key] = body[key]
@@ -3565,6 +3577,7 @@ def create_shadow_app(
     # 3. Bundled Zero-Build Local Web UI (/)
     # =========================================================================
     async def handle_index(_request: web.Request) -> web.Response:
+        state.mark_ui_client_seen()
         html_file = WEB_DIR / "index.html"
         return web.Response(
             text=html_file.read_text(encoding="utf-8"),

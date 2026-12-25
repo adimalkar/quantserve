@@ -377,6 +377,7 @@ quantserve status --min-parity 95.0
 | `quantserve inspect <id> --agent` | ~200-token single-request Primary vs. Candidate diff |
 | `quantserve bridge --offline --agent` | Synthesize & prove a candidate-only Auto-Bridge adapter (`--apply` / `--disable`) |
 | `quantserve replay --only-diverged` | Re-test only failing prompts using `$0` SQLite cache |
+| `quantserve replay --file logs.jsonl` | Import usable baselines, report rejected records/groups, and exit nonzero without replay if none are usable |
 | `quantserve task list --agent` | List tracked multi-turn agent sessions (`quantserve task mark <id> pass\|fail` to grade) |
 | `quantserve judge --limit 10` | Opt-in semantic AI Judge for ambiguous plain-text diffs |
 | `quantserve mcp` | Run ultra-thin 3-tool stdio MCP server |

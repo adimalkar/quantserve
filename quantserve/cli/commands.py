@@ -58,7 +58,7 @@ from quantserve.shadow.config import (
 from quantserve.shadow.demo_data import load_demo_dataset
 from quantserve.shadow.judge import run_judge_on_ambiguous
 from quantserve.shadow.proxy import create_shadow_app
-from quantserve.shadow.replay import parse_uploaded_logs, replay_captures
+from quantserve.shadow.replay import parse_uploaded_logs_with_errors, replay_captures
 from quantserve.shadow.store import CaptureStore
 from quantserve.workload.drift import WorkloadDriftDetector
 from quantserve.workload.fingerprint import WorkloadFingerprinter
@@ -459,14 +459,42 @@ def cmd_replay(args: Any) -> int:
     if getattr(args, "no_cache", False):
         cfg.use_cache = False
 
+    is_machine_out = bool(getattr(args, "agent", False) or getattr(args, "json", False))
+    import_info = None
+    rows = []
+    # Parse first. A file with no usable baselines must not trigger replay of
+    # existing captures or create a new SQLite store.
+    if getattr(args, "file", None):
+        fpath = Path(args.file)
+        if not fpath.is_file():
+            raise FileNotFoundError(f"Log file not found: {args.file}")
+        rows, warnings = parse_uploaded_logs_with_errors(fpath.read_text(encoding="utf-8"), filename=fpath.name)
+        # Session and batch formats emit warnings per rejected turn/group,
+        # not per raw line. Do not conflate this count with physical lines.
+        preview_limit = 3 if getattr(args, "agent", False) or not is_machine_out else 10
+        import_info = {
+            "imported": len(rows),
+            "skipped": len(warnings),
+            "warnings": warnings[:preview_limit],
+        }
+        if not is_machine_out:
+            print(f"Imported {len(rows)} row(s), skipped {len(warnings)} record(s)/group(s) reported by the parser.")
+            for warning in import_info["warnings"]:
+                print(f"  {warning}")
+            if len(warnings) > preview_limit:
+                print(f"  ... {len(warnings) - preview_limit} more warning(s)")
+        if not rows:
+            error = "No valid rows found in uploaded file; no replay performed."
+            if is_machine_out:
+                payload = {"replayed": 0, "cache_hits": 0, **import_info, "error": error}
+                print(json.dumps(payload, separators=(",", ":") if getattr(args, "agent", False) else None))
+            else:
+                print(f"Error: {error}", file=os.sys.stderr)
+            return 1
+
     store = CaptureStore(cfg.db_path)
     try:
-        # Optional JSONL/CSV import first
-        if getattr(args, "file", None):
-            fpath = Path(args.file)
-            if not fpath.is_file():
-                raise FileNotFoundError(f"Log file not found: {args.file}")
-            rows = parse_uploaded_logs(fpath.read_text(encoding="utf-8"), filename=fpath.name)
+        if import_info is not None:
             from quantserve.shadow.config import estimate_cost_usd
 
             for row in rows:
@@ -517,8 +545,6 @@ def cmd_replay(args: Any) -> int:
         only_diverged = bool(getattr(args, "only_diverged", False))
         no_cache = bool(getattr(args, "no_cache", False))
         use_cache_override: Optional[bool] = False if no_cache else None
-        is_machine_out = bool(getattr(args, "agent", False) or getattr(args, "json", False))
-
         from quantserve.shadow.config import is_local_url
 
         req_conc = getattr(args, "concurrency", None)
@@ -550,9 +576,13 @@ def cmd_replay(args: Any) -> int:
             "cache_hits": result.get("cache_hits", 0),
             "summary": format_compact_summary(result["summary"]),
         }
+        if import_info is not None:
+            compact.update(import_info)
         print(json.dumps(compact, separators=(",", ":")))
         return 0
     if getattr(args, "json", False):
+        if import_info is not None:
+            result.update(import_info)
         print(json.dumps(result, indent=2))
         return 0
 

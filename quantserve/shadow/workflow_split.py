@@ -33,9 +33,12 @@ _REPO_SLUG_RE = re.compile(r"\([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\)")
 _BILLING_HEADER_LINE_RE = re.compile(r"(?im)^\s*x-anthropic-billing-header\s*:[^\n]*$")
 _CC_VERSION_RE = re.compile(r"\bcc_version=[A-Za-z0-9._-]+\b")
 _CCH_HASH_RE = re.compile(r"\bcch=[A-Za-z0-9._-]+\b")
-_DYNAMIC_CONTEXT_TAG_RE = re.compile(
-    r"<(context|retrieved_context|rag_context|documents|document_context)>[\s\S]*?</\1>",
-    re.IGNORECASE,
+_DYNAMIC_CONTEXT_TAGS = (
+    "context",
+    "retrieved_context",
+    "rag_context",
+    "documents",
+    "document_context",
 )
 _WS_RE = re.compile(r"\s+")
 
@@ -89,12 +92,41 @@ def _strip_harness_metadata(text: str) -> str:
     return cleaned.strip()
 
 
+def _replace_dynamic_context_tags(text: str) -> str:
+    """Linear-time replacement of dynamic RAG/context XML blocks without backtracking regex."""
+    if "<" not in text:
+        return text
+    out = text
+    for tag in _DYNAMIC_CONTEXT_TAGS:
+        open_tok = f"<{tag}>"
+        close_tok = f"</{tag}>"
+        low = out.lower()
+        if open_tok not in low:
+            continue
+        parts: List[str] = []
+        pos = 0
+        while True:
+            start = low.find(open_tok, pos)
+            if start == -1:
+                parts.append(out[pos:])
+                break
+            end = low.find(close_tok, start + len(open_tok))
+            if end == -1:
+                parts.append(out[pos:])
+                break
+            parts.append(out[pos:start])
+            parts.append(f"<{tag}><CONTEXT></{tag}>")
+            pos = end + len(close_tok)
+        out = "".join(parts)
+    return out
+
+
 def _normalize_skeleton_text(text: str, max_len: Optional[int] = None) -> str:
     """Normalize dynamic entities (timestamps, written dates, UUIDs, repo paths, dynamic RAG tags) WITHOUT dropping rules or numbers."""
     s = _strip_harness_metadata(text or "")
     if not s:
         return ""
-    s = _DYNAMIC_CONTEXT_TAG_RE.sub(r"<\1><CONTEXT></\1>", s)
+    s = _replace_dynamic_context_tags(s)
     s = _ISO_TS_RE.sub("<TS>", s)
     s = _WRITTEN_DATE_RE.sub("<DATE>", s)
     s = _ISO_DATE_RE.sub("<DATE>", s)

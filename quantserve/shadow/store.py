@@ -265,7 +265,8 @@ class CaptureStore:
                     similarity_score REAL NOT NULL DEFAULT 1.0,
                     diff_details_json TEXT NOT NULL DEFAULT '{}',
                     human_verdict TEXT,
-                    human_note TEXT
+                    human_note TEXT,
+                    grader_version INTEGER NOT NULL DEFAULT 0
                 );
 
                 CREATE TABLE IF NOT EXISTS response_cache (
@@ -319,6 +320,9 @@ class CaptureStore:
                 self._conn.execute("ALTER TABLE captures ADD COLUMN workflow_id TEXT")
             if "workflow_name" not in cap_cols:
                 self._conn.execute("ALTER TABLE captures ADD COLUMN workflow_name TEXT")
+            sh_cols = {str(r["name"]) for r in self._conn.execute("PRAGMA table_info(shadow_results)").fetchall()}
+            if "grader_version" not in sh_cols:
+                self._conn.execute("ALTER TABLE shadow_results ADD COLUMN grader_version INTEGER NOT NULL DEFAULT 0")
             self._conn.execute("CREATE INDEX IF NOT EXISTS idx_captures_workflow ON captures(workflow_id)")
             self._conn.commit()
 
@@ -795,7 +799,11 @@ class CaptureStore:
         status: int = 200,
         error: Optional[str] = None,
         from_cache: bool = False,
+        grader_version: Optional[int] = None,
     ) -> str:
+        from quantserve.shadow.diff_engine import DIFF_ENGINE_VERSION
+
+        eff_grader_ver = DIFF_ENGINE_VERSION if grader_version is None else int(grader_version)
         with self._lock:
             existing = self._conn.execute(
                 "SELECT id, human_verdict, human_note FROM shadow_results WHERE capture_id = ? AND candidate_label = ?",
@@ -813,8 +821,8 @@ class CaptureStore:
                     id, capture_id, created_at, candidate_label, candidate_url, candidate_model,
                     content, tool_calls_json, ttft_ms, e2e_ms, prompt_tokens, completion_tokens,
                     cost_usd, status, error, from_cache, diff_status, failure_type,
-                    similarity_score, diff_details_json, human_verdict, human_note
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    similarity_score, diff_details_json, human_verdict, human_note, grader_version
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     rid,
@@ -839,6 +847,7 @@ class CaptureStore:
                     json.dumps(diff_details),
                     human_verdict,
                     human_note,
+                    eff_grader_ver,
                 ),
             )
             self._conn.commit()
@@ -846,6 +855,97 @@ class CaptureStore:
             self.record_candidate_health(candidate_label, source="shadow")
         self._notify_change("shadow")
         return rid
+
+    def regrade_stale_results(
+        self,
+        *,
+        strict_json_values: bool = False,
+        latency_ratio_warn: float = 2.0,
+        latency_slo_ms: Optional[float] = None,
+        fail_on_latency: bool = False,
+    ) -> int:
+        """Regrade shadow_results produced by older diff_engine versions locally ($0, zero LLM calls) (QA-61)."""
+        from quantserve.shadow.diff_engine import DIFF_ENGINE_VERSION, compare_outputs
+
+        with self._lock:
+            has_stale = self._conn.execute(
+                "SELECT 1 FROM shadow_results WHERE grader_version < ? LIMIT 1",
+                (DIFF_ENGINE_VERSION,),
+            ).fetchone()
+            if has_stale is None:
+                return 0
+            rows = self._conn.execute(
+                """
+                SELECT
+                    s.id AS sh_id, s.content AS cand_content, s.tool_calls_json AS cand_tc_json,
+                    s.e2e_ms AS cand_e2e_ms, s.completion_tokens AS cand_comp_tok,
+                    s.status AS cand_status, s.error AS cand_error, s.diff_status,
+                    c.primary_content, c.primary_tool_calls_json, c.primary_e2e_ms,
+                    c.tools_json, c.extra_params_json
+                FROM shadow_results s
+                JOIN captures c ON c.id = s.capture_id
+                WHERE s.grader_version < ?
+                """,
+                (DIFF_ENGINE_VERSION,),
+            ).fetchall()
+
+        updates: List[tuple[str, str, float, str, int, str]] = []
+        version_only: List[tuple[int, str]] = []
+        for r in rows:
+            if r["diff_status"] in {"untested", "pending", "queued", "incompatible"}:
+                version_only.append((DIFF_ENGINE_VERSION, r["sh_id"]))
+                continue
+            p_tools = json.loads(r["primary_tool_calls_json"]) if r["primary_tool_calls_json"] else []
+            c_tools = json.loads(r["cand_tc_json"]) if r["cand_tc_json"] else []
+            tools_schema = json.loads(r["tools_json"]) if r["tools_json"] else None
+            extra_params = json.loads(r["extra_params_json"]) if r["extra_params_json"] else {}
+            diff = compare_outputs(
+                primary_content=str(r["primary_content"] or ""),
+                candidate_content=str(r["cand_content"] or ""),
+                primary_tool_calls=p_tools,
+                candidate_tool_calls=c_tools,
+                primary_e2e_ms=r["primary_e2e_ms"],
+                candidate_e2e_ms=r["cand_e2e_ms"],
+                candidate_error=r["cand_error"],
+                tools_requested=bool(tools_schema),
+                latency_ratio_warn=latency_ratio_warn,
+                latency_slo_ms=latency_slo_ms,
+                fail_on_latency=fail_on_latency,
+                strict_json_values=strict_json_values,
+                candidate_completion_tokens=int(r["cand_comp_tok"] or 0),
+                candidate_http_status=r["cand_status"],
+                tools_schema=tools_schema,
+                response_format=extra_params.get("response_format") if isinstance(extra_params, dict) else None,
+            )
+            updates.append(
+                (
+                    diff.status,
+                    diff.failure_type,
+                    float(diff.similarity_score),
+                    json.dumps(diff.to_dict()),
+                    DIFF_ENGINE_VERSION,
+                    r["sh_id"],
+                )
+            )
+
+        with self._lock:
+            if updates:
+                self._conn.executemany(
+                    """
+                    UPDATE shadow_results
+                    SET diff_status = ?, failure_type = ?, similarity_score = ?,
+                        diff_details_json = ?, grader_version = ?
+                    WHERE id = ?
+                    """,
+                    updates,
+                )
+            if version_only:
+                self._conn.executemany(
+                    "UPDATE shadow_results SET grader_version = ? WHERE id = ?",
+                    version_only,
+                )
+            self._conn.commit()
+        return len(updates)
 
     def set_human_verdict(
         self,
@@ -1204,6 +1304,7 @@ class CaptureStore:
         min_ready_samples: int = 5,
     ) -> Dict[str, Any]:
         """Compute KPI verdict, parity %, projected monthly savings, and failure clusters."""
+        self.regrade_stale_results()
         labels = self.list_candidate_labels()
         # An explicit label that has no results stays selected, so the summary reports
         # NO_DATA instead of silently describing another candidate.
@@ -1621,18 +1722,25 @@ class CaptureStore:
         split_config: Optional[Any] = None,
         min_samples: Optional[int] = None,
         min_parity_pct: Optional[float] = None,
+        candidate_model: Optional[str] = None,
+        candidate_url: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Aggregate captured traffic by deterministic workflow fingerprint for Verified Workflow Split.
 
-        Proof rigor (QA-55 & QA-65):
+        Proof rigor (QA-55, QA-59, QA-61, QA-65):
+        - Automatically regrades any stale rows from older diff_engine versions locally ($0, QA-61).
+        - Ties proof strictly to `(candidate_label, candidate_model, candidate_url)` when supplied (QA-59).
         - JSON workflows (`json_object`, `raw_json`, `json_schema:*`) ALWAYS verify strict JSON values
-          unless a capture was explicitly approved via `human_verdict == 'acceptable'`.
+          unless a capture was explicitly approved via `human_verdict == 'acceptable'` (QA-65).
         - Plain-text workflows (`text`) require explicit human or AI-Judge approval (or exact normalized
-          text equality); ungraded lexical overlap is counted as `ungraded_text` and cannot offload.
-        - Generic/empty system prompts (`is_generic_prompt`) are blocked from offloading.
+          text equality); ungraded lexical overlap is counted as `ungraded_text` and cannot offload (QA-55).
+        - Generic/empty system prompts (`is_generic_prompt`) are blocked from offloading (QA-56).
         """
+        from quantserve.shadow.config import normalize_v1_url
         from quantserve.shadow.diff_engine import _diff_json_values, _try_parse_json
         from quantserve.shadow.workflow_split import evaluate_workflow_eligibility, fingerprint_workflow
+
+        self.regrade_stale_results()
 
         labels = self.list_candidate_labels()
         non_baseline = [lbl for lbl in labels if lbl != SELF_BASELINE_LABEL]
@@ -1655,6 +1763,8 @@ class CaptureStore:
         rules_map = dict(getattr(split_config, "rules", {}) or {}) if split_config is not None else {}
         split_enabled = bool(getattr(split_config, "enabled", False)) if split_config is not None else False
         shadow_rate = float(getattr(split_config, "shadow_sample_rate", 0.05)) if split_config is not None else 0.05
+        want_model = (candidate_model or "").strip() or None
+        want_url = normalize_v1_url(candidate_url) if (candidate_url and str(candidate_url).strip()) else None
 
         with self._lock:
             cap_rows = self._conn.execute(
@@ -1662,7 +1772,7 @@ class CaptureStore:
                 SELECT
                     c.id, c.created_at, c.messages_json, c.tools_json, c.extra_params_json,
                     c.workflow_id, c.workflow_name, c.primary_content, c.primary_e2e_ms, c.primary_cost_usd,
-                    s.candidate_label, s.e2e_ms AS cand_e2e_ms, s.cost_usd AS cand_cost_usd,
+                    s.candidate_label, s.candidate_model, s.candidate_url, s.e2e_ms AS cand_e2e_ms, s.cost_usd AS cand_cost_usd,
                     s.diff_status, s.failure_type, s.human_verdict,
                     s.status AS cand_http_status, s.error AS cand_error,
                     s.content AS cand_content, s.tool_calls_json AS cand_tool_calls_json
@@ -1727,6 +1837,11 @@ class CaptureStore:
                 b["sample_ids"].append(r["id"])
 
             if r["candidate_label"] is None:
+                continue
+            # QA-59: Ignore historical shadow rows from a different model or base URL under the same label
+            if want_model and str(r["candidate_model"] or "").strip() and str(r["candidate_model"]).strip() != want_model:
+                continue
+            if want_url and str(r["candidate_url"] or "").strip() and normalize_v1_url(str(r["candidate_url"])) != want_url:
                 continue
             eff_status, eff_failure = _effective_diff(r)
             if eff_status in {"untested", "pending", "queued"}:
@@ -1832,10 +1947,23 @@ class CaptureStore:
                 status = "auto_reverted"
                 reverted_count += 1
             elif split_enabled and rule is not None and getattr(rule, "enabled", False):
-                status = "offloaded"
-                offloaded_count += 1
-                offloaded_traffic_pct += share_pct
-                offloaded_monthly_savings += est_savings
+                # QA-59: Only report offloaded if rule matches current active candidate identity
+                rule_model = str(getattr(rule, "candidate_model", "") or "").strip()
+                rule_url = str(getattr(rule, "candidate_url", "") or "").strip()
+                identity_ok = (
+                    (not want_model or not rule_model or rule_model == want_model)
+                    and (not want_url or not rule_url or normalize_v1_url(rule_url) == want_url)
+                    and (not active_label or getattr(rule, "candidate_label", "") == active_label)
+                )
+                if identity_ok:
+                    status = "offloaded"
+                    offloaded_count += 1
+                    offloaded_traffic_pct += share_pct
+                    offloaded_monthly_savings += est_savings
+                elif eligible:
+                    ready_count += 1
+                    ready_traffic_pct += share_pct
+                    ready_monthly_savings += est_savings
             elif eligible:
                 ready_count += 1
                 ready_traffic_pct += share_pct

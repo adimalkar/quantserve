@@ -47,6 +47,7 @@ from quantserve.shadow.config import (
     discover_local_servers,
     estimate_cost_usd,
     is_private_or_local_url,
+    load_shadow_config,
     lookup_model_pricing,
     normalize_v1_url,
     openrouter_extra_headers,
@@ -69,7 +70,7 @@ from quantserve.shadow.repo_scanner import (
     scan_codebase,
     serialize_scan_result,
 )
-from quantserve.shadow.store import CaptureStore, extract_forwarded_request_params, make_cache_key
+from quantserve.shadow.store import SELF_BASELINE_LABEL, CaptureStore, extract_forwarded_request_params, make_cache_key
 from quantserve.shadow.token_saver import (
     LoopGuard,
     PrefixStabilityTracker,
@@ -309,6 +310,7 @@ class ShadowServerState:
     """Mutable runtime state held by the unified aiohttp app."""
 
     def __init__(self, config: ShadowConfig, store: CaptureStore, config_path: Optional[Path] = None):
+        config.workflow_split.revoke_rules_for_changed_candidates(config.candidates, config.candidates)
         self.config = config
         self.store = store
         self.config_path = config_path
@@ -322,7 +324,84 @@ class ShadowServerState:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._queued_captures: List[str] = []
         self._scan_cache: Dict[str, Dict[str, Any]] = {}
+        self._config_file_sig: Optional[Tuple[int, int, int]] = self._stat_config_file()
         self.store.clear_stale_shadow_queue()
+
+    def _stat_config_file(self) -> Optional[Tuple[int, int, int]]:
+        if not self.config_path:
+            return None
+        try:
+            st = self.config_path.stat()
+            return (st.st_mtime_ns, st.st_size, st.st_ino)
+        except OSError:
+            return None
+
+    def persist_config(self) -> None:
+        """Save current config to disk and refresh mtime signature so hot-reload ignores self-writes."""
+        if not self.config_path:
+            return
+        save_shadow_config(self.config, self.config_path)
+        self._config_file_sig = self._stat_config_file()
+
+    def maybe_reload_config_from_disk(self) -> bool:
+        """Hot-reload quantserve.yaml when edited on disk or updated by `quantserve split` (QA-58, QA-59)."""
+        if not self.config_path:
+            return False
+        sig = self._stat_config_file()
+        if sig is None or sig == self._config_file_sig:
+            return False
+        try:
+            reloaded = load_shadow_config(self.config_path)
+        except Exception as exc:
+            logger.warning("Skipping config hot-reload due to parse error in %s: %s", self.config_path, exc)
+            return False
+
+        prev_cfg = self.config
+        # Preserve session-only in-memory API keys when endpoints are unchanged
+        if prev_cfg.primary.api_key and normalize_v1_url(prev_cfg.primary.base_url) == normalize_v1_url(reloaded.primary.base_url):
+            reloaded.primary.api_key = prev_cfg.primary.api_key
+        prev_by_label = {c.label: c for c in prev_cfg.candidates}
+        for c in reloaded.candidates:
+            pc = prev_by_label.get(c.label)
+            if pc is not None and pc.api_key and normalize_v1_url(pc.base_url) == normalize_v1_url(c.base_url):
+                c.api_key = pc.api_key
+
+        revoked = reloaded.workflow_split.revoke_rules_for_changed_candidates(prev_cfg.candidates, reloaded.candidates)
+        prev_identities = [(c.label, c.model, normalize_v1_url(c.base_url)) for c in prev_cfg.candidates]
+        new_identities = [(c.label, c.model, normalize_v1_url(c.base_url)) for c in reloaded.candidates]
+        self.config = reloaded
+        self._config_file_sig = sig
+        if prev_identities != new_identities:
+            self.circuit_breaker.reset()
+        if revoked:
+            try:
+                self.persist_config()
+            except Exception:
+                pass
+        self.notify_ui("config")
+        return True
+
+    def resolve_candidate_identity(
+        self,
+        candidate_label: Optional[str] = None,
+    ) -> Tuple[Optional[str], Optional[str], Optional[str]]:
+        """Resolve `(active_label, configured_model, configured_base_url)` for exact-identity workflow proofs (QA-59)."""
+        if candidate_label:
+            eff_label: Optional[str] = candidate_label
+        else:
+            labels = self.store.list_candidate_labels()
+            non_base = [lbl for lbl in labels if lbl != SELF_BASELINE_LABEL]
+            eff_label = (
+                non_base[0]
+                if non_base
+                else (labels[0] if labels else (self.config.candidates[0].label if self.config.candidates else None))
+            )
+        cand_obj = next((c for c in self.config.candidates if eff_label and c.label == eff_label), None)
+        return (
+            eff_label,
+            cand_obj.model if cand_obj else None,
+            cand_obj.base_url if cand_obj else None,
+        )
 
     def spawn_shadow(self, capture_id: str, coro: Any) -> asyncio.Task[Any]:
         """Track a queued/in-flight background shadow task so Studio, CLI, and MCP share live queue state."""
@@ -872,7 +951,7 @@ def create_shadow_app(
                 )
                 if state.config_path:
                     try:
-                        save_shadow_config(state.config, state.config_path)
+                        state.persist_config()
                     except Exception:
                         pass
                 state.store.record_savings_event(
@@ -892,6 +971,7 @@ def create_shadow_app(
         except Exception:
             return web.json_response({"error": {"message": "Invalid JSON body"}}, status=400)
 
+        state.maybe_reload_config_from_disk()
         cfg = state.config
         primary = cfg.primary
         v1_url = normalize_v1_url(primary.base_url)
@@ -1054,7 +1134,7 @@ def create_shadow_app(
             )
             wf_rule = cfg.workflow_split.active_rule_for(wf_fp.workflow_id)
             if wf_rule is not None:
-                wf_cand = next((c for c in cfg.candidates if c.label == wf_rule.candidate_label), None)
+                wf_cand = next((c for c in cfg.candidates if wf_rule.matches_candidate(c)), None)
                 if wf_cand is not None:
                     wf_resp, _wf_st = await _serve_via_candidate(
                         request=request,
@@ -1830,6 +1910,7 @@ def create_shadow_app(
         except Exception:
             return web.json_response({"type": "error", "error": {"type": "invalid_request_error", "message": "Invalid JSON body"}}, status=400)
 
+        state.maybe_reload_config_from_disk()
         cfg = state.config
         primary = cfg.primary
         # Use configured primary URL if it's custom/local/Anthropic, else default to api.anthropic.com
@@ -2008,7 +2089,7 @@ def create_shadow_app(
             )
             wf_rule_a = cfg.workflow_split.active_rule_for(wf_fp_a.workflow_id)
             if wf_rule_a is not None:
-                wf_cand_a = next((c for c in cfg.candidates if c.label == wf_rule_a.candidate_label), None)
+                wf_cand_a = next((c for c in cfg.candidates if wf_rule_a.matches_candidate(c)), None)
                 if wf_cand_a is not None:
                     wf_resp_a, _wf_st_a = await _serve_via_candidate(
                         request=request,
@@ -2431,6 +2512,7 @@ def create_shadow_app(
     # 2. Local Web UI & Agent REST API (/api/*)
     # =========================================================================
     async def api_health(_request: web.Request) -> web.Response:
+        state.maybe_reload_config_from_disk()
         return web.json_response(
             {
                 "ok": True,
@@ -2473,6 +2555,7 @@ def create_shadow_app(
         return resp
 
     async def api_summary(request: web.Request) -> web.Response:
+        state.maybe_reload_config_from_disk()
         cand = request.query.get("candidate") or None
         vol_raw = request.query.get("monthly_volume")
         vol = int(vol_raw) if (vol_raw and vol_raw.isdigit()) else state.config.monthly_request_volume
@@ -2513,10 +2596,13 @@ def create_shadow_app(
             matched_cand.bridge.model_dump(mode="json") if (matched_cand and matched_cand.bridge) else None
         )
         summary["circuit_breakers"] = state.circuit_breaker.snapshot()
+        matched_cand_exact = next((c for c in state.config.candidates if active_lbl and c.label == active_lbl), None)
         wf_overview = state.store.get_workflow_breakdown(
             candidate_label=active_lbl,
             monthly_volume=max(100, vol),
             split_config=state.config.workflow_split,
+            candidate_model=matched_cand_exact.model if matched_cand_exact else None,
+            candidate_url=matched_cand_exact.base_url if matched_cand_exact else None,
         )
         summary["workflow_split"] = {
             "enabled": wf_overview["enabled"],
@@ -2533,19 +2619,24 @@ def create_shadow_app(
         return web.json_response(summary)
 
     async def api_workflows(request: web.Request) -> web.Response:
+        state.maybe_reload_config_from_disk()
         cand = request.query.get("candidate") or None
         vol_raw = request.query.get("monthly_volume")
         vol = int(vol_raw) if (vol_raw and vol_raw.isdigit()) else state.config.monthly_request_volume
+        _eff_lbl, cand_model, cand_url = state.resolve_candidate_identity(cand)
         res = state.store.get_workflow_breakdown(
             candidate_label=cand,
             monthly_volume=max(100, vol),
             split_config=state.config.workflow_split,
+            candidate_model=cand_model,
+            candidate_url=cand_url,
         )
         return web.json_response(res)
 
     async def api_workflow_split(request: web.Request) -> web.Response:
         from datetime import datetime, timezone
 
+        state.maybe_reload_config_from_disk()
         body = await request.json() if request.can_read_body else {}
         if not isinstance(body, dict):
             return web.json_response({"error": "Body must be a JSON object"}, status=400)
@@ -2553,6 +2644,7 @@ def create_shadow_app(
         cand = body.get("candidate") or None
         vol_raw = body.get("monthly_volume")
         vol = int(vol_raw) if (vol_raw is not None and str(vol_raw).isdigit()) else state.config.monthly_request_volume
+        force_flag = bool(body.get("force", False))
 
         ws_cfg = state.config.workflow_split
         if body.get("min_samples") is not None:
@@ -2565,14 +2657,20 @@ def create_shadow_app(
             ws_cfg.auto_revert = bool(body["auto_revert"])
 
         now_iso = datetime.now(timezone.utc).isoformat()
+        _eff_lbl, cand_model, cand_url = state.resolve_candidate_identity(cand)
         breakdown = state.store.get_workflow_breakdown(
             candidate_label=cand,
             monthly_volume=max(100, vol),
             split_config=ws_cfg,
+            candidate_model=cand_model,
+            candidate_url=cand_url,
         )
         target_cand = breakdown.get("active_candidate") or (
             state.config.candidates[0].label if state.config.candidates else None
         )
+        target_cand_obj = next((c for c in state.config.candidates if c.label == target_cand), None)
+        target_model = target_cand_obj.model if target_cand_obj else ""
+        target_url = normalize_v1_url(target_cand_obj.base_url) if target_cand_obj else ""
 
         if action == "offload_ready":
             if not target_cand:
@@ -2583,6 +2681,8 @@ def create_shadow_app(
                         workflow_id=wf["workflow_id"],
                         name=wf["name"],
                         candidate_label=target_cand,
+                        candidate_model=target_model,
+                        candidate_url=target_url,
                         enabled=True,
                         verified_parity_pct=float(wf["parity_pct"]),
                         verified_samples=int(wf["compared"]),
@@ -2600,10 +2700,28 @@ def create_shadow_app(
             if enable_flag:
                 if not target_cand:
                     return web.json_response({"error": "No candidate available."}, status=400)
+                if wf_match is None and not force_flag:
+                    return web.json_response(
+                        {"error": f"Workflow '{wf_id}' not found in capture database."},
+                        status=400,
+                    )
+                if wf_match is not None and not wf_match["eligible"] and not force_flag:
+                    return web.json_response(
+                        {
+                            "error": (
+                                f"Workflow '{wf_id}' is not eligible for offload "
+                                f"(status={wf_match['status']}, parity={wf_match['parity_pct']}%, "
+                                f"compared={wf_match['compared']}). Pass force=true to override."
+                            )
+                        },
+                        status=400,
+                    )
                 ws_cfg.rules[wf_id] = WorkflowSplitRule(
                     workflow_id=wf_id,
                     name=wf_match["name"] if wf_match else wf_id,
                     candidate_label=target_cand,
+                    candidate_model=target_model,
+                    candidate_url=target_url,
                     enabled=True,
                     verified_parity_pct=float(wf_match["parity_pct"]) if wf_match else 100.0,
                     verified_samples=int(wf_match["compared"]) if wf_match else 0,
@@ -2625,12 +2743,14 @@ def create_shadow_app(
             return web.json_response({"error": f"Unknown action '{action}'"}, status=400)
 
         if state.config_path:
-            save_shadow_config(state.config, state.config_path)
+            state.persist_config()
         state.notify_ui("summary")
         updated = state.store.get_workflow_breakdown(
             candidate_label=target_cand,
             monthly_volume=max(100, vol),
             split_config=ws_cfg,
+            candidate_model=target_model or None,
+            candidate_url=target_url or None,
         )
         return web.json_response({"ok": True, **updated})
 
@@ -2710,6 +2830,7 @@ def create_shadow_app(
         return web.json_response({"ok": True, "session_id": sid, "outcome": outcome})
 
     async def api_get_config(_request: web.Request) -> web.Response:
+        state.maybe_reload_config_from_disk()
         return web.json_response(
             {
                 "config": state.config.model_dump(mode="json"),
@@ -2867,12 +2988,22 @@ def create_shadow_app(
                     if "bridge" not in raw_c and idx < len(state.config.candidates) and state.config.candidates[idx].bridge:
                         new_cfg.candidates[idx].bridge = state.config.candidates[idx].bridge
 
+        # QA-59: Revoke any offloaded workflow rules whose candidate model or base URL changed
+        revoked_workflows = new_cfg.workflow_split.revoke_rules_for_changed_candidates(
+            state.config.candidates, new_cfg.candidates
+        )
         state.config = new_cfg
         state.circuit_breaker.reset()
         if body.get("save_yaml") and state.config_path:
-            save_shadow_config(new_cfg, state.config_path)
+            state.persist_config()
         state.notify_ui("config")
-        return web.json_response({"ok": True, "config": new_cfg.model_dump(mode="json")})
+        return web.json_response(
+            {
+                "ok": True,
+                "config": new_cfg.model_dump(mode="json"),
+                "revoked_workflows": revoked_workflows,
+            }
+        )
 
     async def api_discover(_request: web.Request) -> web.Response:
         found = await discover_local_servers()

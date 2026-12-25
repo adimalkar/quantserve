@@ -227,6 +227,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sp.add_argument("--disable", action="store_true", help="Disable Verified Workflow Split (route all workflows back to Primary)")
     p_sp.add_argument("--workflow", type=str, default=None, help="Single workflow ID (wf_...) to toggle")
     p_sp.add_argument("--enable", action="store_true", help="Enable the specified --workflow")
+    p_sp.add_argument("--force", action="store_true", help="Force-enable an ineligible or auto-reverted --workflow (bypasses 100%%-parity proof check)")
     p_sp.add_argument("--min-samples", type=int, default=None, help="Minimum compared samples required before offloading (default: 4)")
     p_sp.add_argument("--min-parity", type=float, default=None, help="Minimum parity %% required (default: 100.0)")
     p_sp.add_argument("--shadow-rate", type=float, default=None, help="Background shadow verification rate on offloaded workflows (default: 0.05)")

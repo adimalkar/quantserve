@@ -292,11 +292,24 @@ async def test_live_proxy_workflow_split_routing_verify_and_auto_revert(tmp_path
             assert calls["candidate"] == 1 and calls["primary"] == 0
 
             # 3b. Live Anthropic /v1/messages request matching Workflow A -> also offloaded!
+            # Without force=True, toggling an unseen workflow ID must be rejected (QA-60).
             wf_raw_fp = fingerprint_workflow(wf_a_msgs, extra_params={})
-            await client.post(
+            reject_resp = await client.post(
                 f"{proxy_url}/api/workflows/split",
                 json={"action": "toggle", "workflow_id": wf_raw_fp.workflow_id, "candidate": "CheapMini", "enabled": True},
             )
+            assert reject_resp.status_code == 400
+            force_resp = await client.post(
+                f"{proxy_url}/api/workflows/split",
+                json={
+                    "action": "toggle",
+                    "workflow_id": wf_raw_fp.workflow_id,
+                    "candidate": "CheapMini",
+                    "enabled": True,
+                    "force": True,
+                },
+            )
+            assert force_resp.status_code == 200
             r_anth = await client.post(
                 f"{proxy_url}/v1/messages",
                 json={
@@ -690,5 +703,408 @@ def test_qa55_plain_text_requires_grading_and_qa65_strict_json_values_block_wron
         gen_wf = next(w for w in wb_gen["workflows"] if w["is_generic_prompt"])
         assert gen_wf["status"] == "generic_prompt"
         assert gen_wf["eligible"] is False
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_qa58_and_qa59_live_hot_reload_and_candidate_model_change_revocation(tmp_path):
+    """QA-58 & QA-59: CLI split --apply/--disable hot-reloads live server; changing model/URL revokes offload immediately."""
+    from argparse import Namespace
+    from quantserve.cli.commands import cmd_split
+
+    calls = {"primary": 0, "candidate": 0}
+
+    async def primary_chat(request: web.Request) -> web.Response:
+        calls["primary"] += 1
+        return web.json_response(
+            {
+                "id": "chatcmpl-p",
+                "object": "chat.completion",
+                "model": "gpt-4o",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": '{"ok": true}'}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25},
+            }
+        )
+
+    async def cand_chat(request: web.Request) -> web.Response:
+        calls["candidate"] += 1
+        return web.json_response(
+            {
+                "id": "chatcmpl-c",
+                "object": "chat.completion",
+                "model": "cheap-mini",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": '{"ok": true}'}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25},
+            }
+        )
+
+    p_app = web.Application()
+    p_app.router.add_post("/v1/chat/completions", primary_chat)
+    c_app = web.Application()
+    c_app.router.add_post("/v1/chat/completions", cand_chat)
+
+    p_runner, p_url = await _start_app(p_app)
+    c_runner, c_url = await _start_app(c_app)
+
+    db_path = tmp_path / "qa58_59.db"
+    cfg_path = tmp_path / "quantserve.yaml"
+    store = CaptureStore(db_path)
+
+    sys_msg = {"role": "system", "content": "Extract package manifest dependencies as strict JSON."}
+    wf_fp = fingerprint_workflow(
+        [sys_msg, {"role": "user", "content": "Package a"}],
+        extra_params={"response_format": {"type": "json_object"}},
+    )
+    for i in range(4):
+        cid = store.insert_capture(
+            capture_id=f"hr-{i}",
+            primary_label="Primary",
+            primary_url=f"{p_url}/v1",
+            primary_model="gpt-4o",
+            messages=[sys_msg, {"role": "user", "content": f"Package {i}"}],
+            primary_content='{"ok": true}',
+            primary_cost_usd=0.01,
+            extra_params={"response_format": {"type": "json_object"}},
+        )
+        store.upsert_shadow_result(
+            capture_id=cid,
+            candidate_label="CheapMini",
+            candidate_url=f"{c_url}/v1",
+            candidate_model="cheap-mini",
+            content='{"ok": true}',
+            cost_usd=0.001,
+            diff_status="match",
+            failure_type="match",
+            similarity_score=1.0,
+            diff_details={"status": "match", "details": []},
+        )
+
+    cfg = ShadowConfig(
+        primary=EndpointTarget(label="Primary", base_url=f"{p_url}/v1", model="gpt-4o"),
+        candidates=[EndpointTarget(label="CheapMini", base_url=f"{c_url}/v1", model="cheap-mini")],
+        workflow_split=WorkflowSplitConfig(enabled=False, min_samples=4, min_parity_pct=100.0, shadow_sample_rate=0.0),
+        sample_rate=0.0,
+        use_cache=False,
+        db_path=str(db_path),
+    )
+    save_shadow_config(cfg, cfg_path)
+    proxy_runner, proxy_url = await _start_app(create_shadow_app(cfg, store, config_path=cfg_path))
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            req_body = {
+                "model": "gpt-4o",
+                "messages": [sys_msg, {"role": "user", "content": "Package live-1"}],
+                "response_format": {"type": "json_object"},
+            }
+            # 1. Initially disabled -> routes to Primary
+            r1 = await client.post(f"{proxy_url}/v1/chat/completions", json=req_body)
+            assert r1.status_code == 200
+            assert r1.headers.get("X-QuantServe-Route") == "primary"
+            assert calls == {"primary": 1, "candidate": 0}
+
+            # 2. QA-58: Run CLI `quantserve split --apply` in another process/call without restarting proxy
+            rc_apply = cmd_split(
+                Namespace(
+                    config=str(cfg_path),
+                    db=str(db_path),
+                    apply=True,
+                    disable=False,
+                    workflow=None,
+                    candidate="CheapMini",
+                    monthly_volume=None,
+                    min_samples=None,
+                    min_parity=None,
+                    shadow_rate=None,
+                    force=False,
+                    demo=False,
+                    agent=False,
+                    json=True,
+                )
+            )
+            assert rc_apply == 0
+
+            # Very next live request immediately hot-reloads YAML and routes via workflow-split!
+            r2 = await client.post(f"{proxy_url}/v1/chat/completions", json=req_body)
+            assert r2.status_code == 200
+            assert r2.headers.get("X-QuantServe-Route") == "workflow-split"
+            assert calls == {"primary": 1, "candidate": 1}
+
+            # 3. QA-59 (Configure API path): Swap candidate model while keeping label "CheapMini" unchanged
+            swap_resp = await client.post(
+                f"{proxy_url}/api/config",
+                json={
+                    "candidates": [
+                        {"label": "CheapMini", "base_url": f"{c_url}/v1", "model": "untested-bad-model", "api_key_env": ""}
+                    ],
+                    "save_yaml": True,
+                },
+            )
+            assert swap_resp.status_code == 200
+            assert wf_fp.workflow_id in swap_resp.json()["revoked_workflows"]
+
+            # Proof resets for the new model & live request immediately returns to Primary
+            wf_after_swap = (await client.get(f"{proxy_url}/api/workflows")).json()
+            assert wf_after_swap["offloaded_count"] == 0
+            assert wf_after_swap["ready_count"] == 0
+            wf_entry = next(w for w in wf_after_swap["workflows"] if w["workflow_id"] == wf_fp.workflow_id)
+            assert wf_entry["compared"] == 0
+
+            r3 = await client.post(f"{proxy_url}/v1/chat/completions", json=req_body)
+            assert r3.status_code == 200
+            assert r3.headers.get("X-QuantServe-Route") == "primary"
+            assert calls == {"primary": 2, "candidate": 1}
+
+            # 4. Restore proven model, re-apply via CLI, then test QA-58 --disable live!
+            restore_resp = await client.post(
+                f"{proxy_url}/api/config",
+                json={
+                    "candidates": [
+                        {"label": "CheapMini", "base_url": f"{c_url}/v1", "model": "cheap-mini", "api_key_env": ""}
+                    ],
+                    "save_yaml": True,
+                },
+            )
+            assert restore_resp.status_code == 200
+            assert cmd_split(
+                Namespace(
+                    config=str(cfg_path),
+                    db=str(db_path),
+                    apply=True,
+                    disable=False,
+                    workflow=None,
+                    candidate="CheapMini",
+                    monthly_volume=None,
+                    min_samples=None,
+                    min_parity=None,
+                    shadow_rate=None,
+                    force=False,
+                    demo=False,
+                    agent=False,
+                    json=True,
+                )
+            ) == 0
+            r4 = await client.post(f"{proxy_url}/v1/chat/completions", json=req_body)
+            assert r4.headers.get("X-QuantServe-Route") == "workflow-split"
+            assert calls == {"primary": 2, "candidate": 2}
+
+            # 5. QA-59 (Disk YAML edit path): edit quantserve.yaml directly to change candidate model -> immediate revoke!
+            disk_cfg = load_shadow_config(cfg_path)
+            disk_cfg.candidates[0].model = "edited-on-disk-model"
+            save_shadow_config(disk_cfg, cfg_path)
+            r5 = await client.post(f"{proxy_url}/v1/chat/completions", json=req_body)
+            assert r5.headers.get("X-QuantServe-Route") == "primary"
+            assert calls == {"primary": 3, "candidate": 2}
+
+            # 6. QA-58: CLI --disable immediately stops live workflow-split routing
+            disk_cfg2 = load_shadow_config(cfg_path)
+            disk_cfg2.candidates[0].model = "cheap-mini"
+            save_shadow_config(disk_cfg2, cfg_path)
+            assert cmd_split(
+                Namespace(
+                    config=str(cfg_path),
+                    db=str(db_path),
+                    apply=True,
+                    disable=False,
+                    workflow=None,
+                    candidate="CheapMini",
+                    monthly_volume=None,
+                    min_samples=None,
+                    min_parity=None,
+                    shadow_rate=None,
+                    force=False,
+                    demo=False,
+                    agent=False,
+                    json=True,
+                )
+            ) == 0
+            assert (await client.post(f"{proxy_url}/v1/chat/completions", json=req_body)).headers.get("X-QuantServe-Route") == "workflow-split"
+
+            assert cmd_split(
+                Namespace(
+                    config=str(cfg_path),
+                    db=str(db_path),
+                    apply=False,
+                    disable=True,
+                    workflow=None,
+                    candidate="CheapMini",
+                    monthly_volume=None,
+                    min_samples=None,
+                    min_parity=None,
+                    shadow_rate=None,
+                    force=False,
+                    demo=False,
+                    agent=False,
+                    json=True,
+                )
+            ) == 0
+            r6 = await client.post(f"{proxy_url}/v1/chat/completions", json=req_body)
+            assert r6.headers.get("X-QuantServe-Route") == "primary"
+    finally:
+        await proxy_runner.cleanup()
+        await p_runner.cleanup()
+        await c_runner.cleanup()
+        store.close()
+
+
+def test_qa60_cli_split_safety_gates_demo_guard_and_backup(tmp_path, capsys):
+    """QA-60: CLI enforces Studio eligibility gate (unless --force), rejects unknown IDs, blocks --demo writes, and writes .bak."""
+    from argparse import Namespace
+    from quantserve.cli.commands import cmd_split
+
+    db_path = tmp_path / "qa60.db"
+    cfg_path = tmp_path / "quantserve.yaml"
+    store = CaptureStore(db_path)
+
+    bad_sys = {"role": "system", "content": "Review pull request security diff. Return strict JSON."}
+    bad_fp = fingerprint_workflow(
+        [bad_sys, {"role": "user", "content": "diff 0"}],
+        extra_params={"response_format": {"type": "json_object"}},
+    )
+    for i in range(4):
+        cid = store.insert_capture(
+            capture_id=f"qa60-bad-{i}",
+            primary_label="Primary",
+            primary_url="https://api.openai.com/v1",
+            primary_model="gpt-4o",
+            messages=[bad_sys, {"role": "user", "content": f"diff {i}"}],
+            primary_content='{"safe": false}',
+            extra_params={"response_format": {"type": "json_object"}},
+        )
+        store.upsert_shadow_result(
+            capture_id=cid,
+            candidate_label="CheapMini",
+            candidate_url="http://127.0.0.1:8081/v1",
+            candidate_model="cheap-mini",
+            content='{"safe": true}' if i > 0 else '{"safe": false}',
+            diff_status="diverged" if i > 0 else "match",
+            failure_type="json_decision_flip" if i > 0 else "match",
+            similarity_score=0.5 if i > 0 else 1.0,
+            diff_details={"status": "diverged" if i > 0 else "match", "details": []},
+        )
+    store.close()
+
+    cfg = ShadowConfig(
+        candidates=[EndpointTarget(label="CheapMini", base_url="http://127.0.0.1:8081/v1", model="cheap-mini")],
+        db_path=str(db_path),
+    )
+    save_shadow_config(cfg, cfg_path)
+    orig_yaml = "# Project routing header comment\n" + cfg_path.read_text(encoding="utf-8")
+    cfg_path.write_text(orig_yaml, encoding="utf-8")
+
+    def _ns(**overrides):
+        base = dict(
+            config=str(cfg_path),
+            db=str(db_path),
+            apply=False,
+            disable=False,
+            workflow=None,
+            candidate="CheapMini",
+            monthly_volume=None,
+            min_samples=None,
+            min_parity=None,
+            shadow_rate=None,
+            force=False,
+            demo=False,
+            agent=False,
+            json=True,
+        )
+        base.update(overrides)
+        return Namespace(**base)
+
+    # 1. Unknown workflow ID rejected
+    assert cmd_split(_ns(workflow="wf_doesnotexist")) == 1
+    assert "not found" in capsys.readouterr().err.lower()
+
+    # 2. Low-parity workflow rejected without --force
+    assert cmd_split(_ns(workflow=bad_fp.workflow_id, force=False)) == 1
+    assert "--force" in capsys.readouterr().err
+
+    # 3. --demo + --apply refused without touching quantserve.yaml
+    assert cmd_split(_ns(demo=True, apply=True)) == 1
+    assert "demo" in capsys.readouterr().err.lower()
+    assert cfg_path.read_text(encoding="utf-8") == orig_yaml
+
+    # 4. Explicit --force succeeds, creates .bak with original content, and preserves leading header comment
+    assert cmd_split(_ns(workflow=bad_fp.workflow_id, force=True)) == 0
+    bak_path = cfg_path.with_suffix(".yaml.bak")
+    assert bak_path.is_file()
+    assert bak_path.read_text(encoding="utf-8") == orig_yaml
+    updated_text = cfg_path.read_text(encoding="utf-8")
+    assert updated_text.startswith("# Project routing header comment\n")
+    assert load_shadow_config(cfg_path).workflow_split.rules[bad_fp.workflow_id].enabled is True
+
+
+def test_qa61_stale_grader_version_regrades_automatically(tmp_path):
+    """QA-61: Captures graded by an older diff_engine version are regraded locally ($0) and cannot falsely prove READY."""
+    from quantserve.shadow.diff_engine import DIFF_ENGINE_VERSION
+
+    db_path = tmp_path / "qa61.db"
+    store = CaptureStore(db_path)
+    try:
+        tools = [
+            {
+                "type": "function",
+                "function": {
+                    "name": "Bash",
+                    "description": "Run shell command",
+                    "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]},
+                },
+            }
+        ]
+        sys_msg = {"role": "system", "content": "You are a repo CI assistant inspecting open pull requests."}
+        for i in range(4):
+            cid = store.insert_capture(
+                capture_id=f"qa61-pr-{i}",
+                primary_label="Primary",
+                primary_url="https://api.openai.com/v1",
+                primary_model="claude-sonnet-4-5",
+                messages=[sys_msg, {"role": "user", "content": f"Check mergeability of PRs batch {i}"}],
+                tools=tools,
+                primary_content="Checking mergeability...",
+                primary_tool_calls=[
+                    {"id": f"p_{i}", "type": "function", "function": {"name": "Bash", "arguments": '{"command": "for pr in 1 2 3 4; do gh pr view $pr; done"}'}}
+                ],
+            )
+            # Simulate an old pre-QA-46 database row that erroneously stored "match" with grader_version=0
+            store.upsert_shadow_result(
+                capture_id=cid,
+                candidate_label="Qwen4",
+                candidate_url="http://127.0.0.1:8081/v1",
+                candidate_model="qwen4-35b",
+                content="Merging them now.",
+                tool_calls=[
+                    {"id": f"c_{i}", "type": "function", "function": {"name": "Bash", "arguments": '{"command": "for pr in 1 2 3 4; do gh pr merge $pr --squash; done"}'}}
+                ],
+                diff_status="match",
+                failure_type="match",
+                similarity_score=1.0,
+                diff_details={"status": "match", "details": ["legacy match"]},
+                grader_version=0,
+            )
+
+        # Workflow breakdown & summary must automatically regrade all 4 stale rows locally ($0)
+        wb = store.get_workflow_breakdown(candidate_label="Qwen4")
+        assert wb["ready_count"] == 0
+        wf = wb["workflows"][0]
+        assert wf["eligible"] is False
+        assert wf["status"] == "keep_on_primary"
+        assert wf["matched"] == 0
+        assert wf["diverged"] == 4
+        assert wf["failure_types"].get("tool_side_effect_mismatch") == 4
+
+        summary = store.get_summary(candidate_label="Qwen4")
+        assert summary["matched"] == 0
+        assert summary["verdict"] != "READY_TO_SWITCH"
+
+        # Verify grader_version was bumped in SQLite so subsequent reads do zero redundant work
+        with store._lock:
+            vers = {
+                int(r["grader_version"])
+                for r in store._conn.execute("SELECT grader_version FROM shadow_results").fetchall()
+            }
+        assert vers == {DIFF_ENGINE_VERSION}
+        assert store.regrade_stale_results() == 0
     finally:
         store.close()

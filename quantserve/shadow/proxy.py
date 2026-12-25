@@ -42,6 +42,8 @@ from quantserve.shadow.config import (
     BridgeProfile,
     EndpointTarget,
     ShadowConfig,
+    WorkflowSplitConfig,
+    WorkflowSplitRule,
     discover_local_servers,
     estimate_cost_usd,
     is_private_or_local_url,
@@ -51,6 +53,7 @@ from quantserve.shadow.config import (
     redact_payload,
     save_shadow_config,
 )
+from quantserve.shadow.workflow_split import fingerprint_workflow
 from quantserve.shadow.demo_data import load_demo_dataset
 from quantserve.shadow.judge import run_judge_on_ambiguous
 from quantserve.shadow.replay import (
@@ -473,7 +476,7 @@ def create_shadow_app(
             response.headers.setdefault("Access-Control-Allow-Origin", "*")
             response.headers.setdefault(
                 "Access-Control-Expose-Headers",
-                "X-QuantServe-Capture-Id, X-QuantServe-Route, X-QuantServe-Session, X-QuantServe-Bridge",
+                "X-QuantServe-Capture-Id, X-QuantServe-Route, X-QuantServe-Session, X-QuantServe-Bridge, X-QuantServe-Workflow",
             )
         elif request.path.startswith("/api/"):
             response.headers.setdefault("Cache-Control", "no-store, no-cache, must-revalidate")
@@ -572,15 +575,18 @@ def create_shadow_app(
         cache_bypass: bool = False,
         first_user_prompt: str = "",
         record_canary_session: bool = False,
+        target_candidate: Optional[EndpointTarget] = None,
+        extra_response_headers: Optional[Dict[str, str]] = None,
+        on_served: Optional[Any] = None,
     ) -> Tuple[Optional[web.StreamResponse], str]:
-        """Serve a turn via candidates[0] for auxiliary offload, 429/529 failover, or Anthropic canary.
+        """Serve a turn via a candidate for workflow split, auxiliary offload, 429/529 failover, or Anthropic canary.
 
         Returns `(response_or_none, status_tag)` where `status_tag` is `"ok"`, `"circuit_open"`, or `"failed"`.
         """
         cfg = state.config
-        if not cfg.candidates:
+        if target_candidate is None and not cfg.candidates:
             return None, "failed"
-        cand = cfg.candidates[0]
+        cand = target_candidate or cfg.candidates[0]
         cb_key = _candidate_circuit_key(cand)
         cb_allowed, _cb_state = state.circuit_breaker.try_acquire(
             cb_key,
@@ -666,16 +672,29 @@ def create_shadow_app(
                 tool_calls=len(tcalls) if isinstance(tcalls, list) else 0,
                 e2e_ms=float(res.get("e2e_ms") or 0.0),
             )
+        if callable(on_served):
+            try:
+                on_served(res)
+            except Exception:
+                pass
         resp_headers = {"X-QuantServe-Route": route_header}
         if session_id:
             resp_headers["X-QuantServe-Session"] = session_id
         if cand.bridge and cand.bridge.is_active():
             resp_headers["X-QuantServe-Bridge"] = "active"
-        bridge_hdrs = {"X-QuantServe-Bridge": "active"} if (cand.bridge and cand.bridge.is_active()) else None
+        if extra_response_headers:
+            resp_headers.update(extra_response_headers)
+        stream_extra_hdrs: Dict[str, str] = {}
+        if cand.bridge and cand.bridge.is_active():
+            stream_extra_hdrs["X-QuantServe-Bridge"] = "active"
+        if extra_response_headers:
+            stream_extra_hdrs.update(extra_response_headers)
         if protocol == "anthropic":
             if is_stream:
                 chunks = build_anthropic_sse_chunks(cand.model, content, tcalls, input_tokens=p_tok, output_tokens=c_tok)
-                resp = await _send_sse_chunks(request, chunks, route_header, session_id=session_id, extra_headers=bridge_hdrs)
+                resp = await _send_sse_chunks(
+                    request, chunks, route_header, session_id=session_id, extra_headers=stream_extra_hdrs or None
+                )
                 return resp, "ok"
             return (
                 web.json_response(
@@ -686,7 +705,9 @@ def create_shadow_app(
             )
         if is_stream:
             chunks = build_openai_sse_chunks(cand.model, content, tcalls)
-            resp = await _send_sse_chunks(request, chunks, route_header, session_id=session_id, extra_headers=bridge_hdrs)
+            resp = await _send_sse_chunks(
+                request, chunks, route_header, session_id=session_id, extra_headers=stream_extra_hdrs or None
+            )
             return resp, "ok"
         return (
             web.json_response(
@@ -695,6 +716,136 @@ def create_shadow_app(
             ),
             "ok",
         )
+
+    def _spawn_workflow_verify(
+        *,
+        wf_rule: WorkflowSplitRule,
+        wf_cand: EndpointTarget,
+        primary_target: EndpointTarget,
+        primary_url: str,
+        req_model: str,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]],
+        temperature: Optional[float],
+        extra_params: Optional[Dict[str, Any]],
+        session_id: Optional[str],
+        is_stream: bool,
+        fallback_api_key: Optional[str],
+        cand_res: Dict[str, Any],
+    ) -> None:
+        """Background shadow verification (default 5%) with self-protecting auto-revert on regression."""
+        cfg = state.config
+        ws_cfg = cfg.workflow_split
+        if ws_cfg.shadow_sample_rate <= 0.0 or random.random() >= ws_cfg.shadow_sample_rate:
+            return
+
+        async def _verify() -> None:
+            p_res = await call_candidate_once(
+                target=primary_target,
+                messages=messages,
+                store=state.store,
+                tools=tools,
+                temperature=temperature,
+                use_cache=False,
+                max_daily_spend_usd=1e9,
+                fallback_api_key=fallback_api_key,
+                redact_pii=cfg.redact_pii,
+                extra_params=extra_params,
+            )
+            if not p_res.get("ok"):
+                return
+            from datetime import datetime, timezone
+            from quantserve.shadow.diff_engine import compare_outputs
+
+            cid_ver = state.store.insert_capture(
+                session_tag="workflow-verify",
+                session_id=session_id,
+                route="workflow-split",
+                primary_label=primary_target.label,
+                primary_url=primary_url,
+                primary_model=req_model,
+                messages=redact_payload(messages) if cfg.redact_pii else messages,
+                tools=tools,
+                temperature=temperature,
+                primary_content=redact_payload(p_res["content"]) if cfg.redact_pii else p_res["content"],
+                primary_tool_calls=redact_payload(p_res["tool_calls"]) if cfg.redact_pii else p_res["tool_calls"],
+                primary_ttft_ms=p_res["ttft_ms"],
+                primary_e2e_ms=p_res["e2e_ms"],
+                primary_prompt_tokens=int(p_res.get("prompt_tokens") or 0),
+                primary_completion_tokens=int(p_res.get("completion_tokens") or 0),
+                primary_cost_usd=float(p_res.get("cost_usd") or 0.0),
+                streamed=is_stream,
+                extra_params=extra_params,
+            )
+            c_content = str(cand_res.get("content") or "")
+            c_tools = cand_res.get("tool_calls") or []
+            diff = compare_outputs(
+                primary_content=p_res["content"],
+                candidate_content=c_content,
+                primary_tool_calls=p_res["tool_calls"],
+                candidate_tool_calls=c_tools,
+                primary_e2e_ms=p_res["e2e_ms"],
+                candidate_e2e_ms=cand_res.get("e2e_ms"),
+                tools_requested=bool(tools),
+                tools_schema=tools,
+                response_format=(extra_params or {}).get("response_format") if isinstance(extra_params, dict) else None,
+                latency_ratio_warn=cfg.latency_ratio_warn,
+                latency_slo_ms=cfg.latency_slo_ms,
+                fail_on_latency=cfg.fail_on_latency,
+                strict_json_values=cfg.strict_json_values,
+            )
+            state.store.upsert_shadow_result(
+                capture_id=cid_ver,
+                candidate_label=wf_cand.label,
+                candidate_url=wf_cand.base_url,
+                candidate_model=wf_cand.model,
+                content=redact_payload(c_content) if cfg.redact_pii else c_content,
+                tool_calls=redact_payload(c_tools) if cfg.redact_pii else c_tools,
+                ttft_ms=cand_res.get("ttft_ms"),
+                e2e_ms=cand_res.get("e2e_ms"),
+                prompt_tokens=int(cand_res.get("prompt_tokens") or 0),
+                completion_tokens=int(cand_res.get("completion_tokens") or 0),
+                cost_usd=float(cand_res.get("cost_usd") or 0.0),
+                diff_status=diff.status,
+                failure_type=diff.failure_type,
+                similarity_score=diff.similarity_score,
+                diff_details=diff.to_dict(),
+            )
+            if not ws_cfg.auto_revert or not wf_rule.enabled:
+                return
+            stats = state.store.get_workflow_live_verify_stats(
+                wf_rule.workflow_id,
+                wf_cand.label,
+                since_iso=wf_rule.enabled_at,
+            )
+            immediate_danger = diff.failure_type == "tool_side_effect_mismatch"
+            below_threshold = (
+                stats["compared"] >= ws_cfg.auto_revert_min_samples
+                and stats["parity_pct"] < ws_cfg.auto_revert_min_parity_pct
+            )
+            if immediate_danger or below_threshold:
+                now_iso = datetime.now(timezone.utc).isoformat()
+                wf_rule.enabled = False
+                wf_rule.auto_reverted_at = now_iso
+                wf_rule.auto_revert_reason = (
+                    f"Auto-reverted to Primary: live shadow verification dropped to "
+                    f"{stats['parity_pct']}% ({stats['matched']}/{stats['compared']}, {diff.failure_type})"
+                )
+                if state.config_path:
+                    try:
+                        save_shadow_config(state.config, state.config_path)
+                    except Exception:
+                        pass
+                state.store.record_savings_event(
+                    event_type="workflow_auto_reverted",
+                    tokens_saved=0,
+                    cost_saved_usd=0.0,
+                    model=wf_cand.model,
+                    detail=f"{wf_rule.workflow_id}: {wf_rule.auto_revert_reason}",
+                )
+                state.notify_ui("summary")
+
+        state.spawn_background(_verify())
 
     async def handle_v1_chat_completions(request: web.Request) -> web.StreamResponse:
         try:
@@ -853,6 +1004,53 @@ def create_shadow_app(
                 state.store.record_savings_event(
                     "prompt_cache_injected", tokens_saved=0, model=req_model, detail=f"{openai_bp_injected} OpenRouter breakpoints"
                 )
+
+        # Verified Workflow Split (Feature 2): route ONLY 100%-proven workflows to their verified candidate
+        if cfg.workflow_split.enabled and cfg.candidates and controls["route_override"] not in {"primary", "canary"}:
+            wf_fp = fingerprint_workflow(messages, tools=tools, extra_params=extra_params)
+            wf_rule = cfg.workflow_split.active_rule_for(wf_fp.workflow_id)
+            if wf_rule is not None:
+                wf_cand = next((c for c in cfg.candidates if c.label == wf_rule.candidate_label), None)
+                if wf_cand is not None:
+                    wf_resp, _wf_st = await _serve_via_candidate(
+                        request=request,
+                        protocol="openai",
+                        route_header="workflow-split",
+                        event_type="workflow_split_offload",
+                        req_model=req_model,
+                        primary_url=v1_url,
+                        messages=messages,
+                        tools=tools,
+                        temperature=temperature,
+                        max_tokens=body.get("max_tokens"),
+                        is_stream=is_stream,
+                        detail=f"{wf_fp.workflow_id}: {wf_fp.name}",
+                        extra_params=extra_params,
+                        session_id=session_id,
+                        cache_bypass=controls["cache_bypass"],
+                        first_user_prompt=first_user_prompt,
+                        target_candidate=wf_cand,
+                        extra_response_headers={"X-QuantServe-Workflow": wf_fp.workflow_id},
+                        on_served=lambda cand_res: _spawn_workflow_verify(
+                            wf_rule=wf_rule,
+                            wf_cand=wf_cand,
+                            primary_target=primary,
+                            primary_url=v1_url,
+                            req_model=req_model,
+                            messages=messages,
+                            tools=tools,
+                            temperature=temperature,
+                            extra_params=extra_params,
+                            session_id=session_id,
+                            is_stream=is_stream,
+                            fallback_api_key=request.headers.get("Authorization"),
+                            cand_res=cand_res,
+                        ),
+                    )
+                    if wf_resp is not None:
+                        if cfg.loop_guard_max_identical > 0:
+                            state.loop_guard.record(req_model, messages, tools=tools, session_id=session_id)
+                        return wf_resp
 
         # Gradual Canary Traffic Split (session-sticky by default; supports per-request override & circuit breaker)
         if controls["route_override"] == "primary":
@@ -1752,6 +1950,56 @@ def create_shadow_app(
                 if aux_resp is not None:
                     return aux_resp
 
+        # 3a. Verified Workflow Split (Anthropic parity with OpenAI, deterministic fingerprint + 5% verify + auto-revert)
+        if cfg.workflow_split.enabled and cfg.candidates and controls["route_override"] not in {"primary", "canary"}:
+            wf_fp_a = fingerprint_workflow(messages, tools=tools, extra_params=anth_extra_params)
+            wf_rule_a = cfg.workflow_split.active_rule_for(wf_fp_a.workflow_id)
+            if wf_rule_a is not None:
+                wf_cand_a = next((c for c in cfg.candidates if c.label == wf_rule_a.candidate_label), None)
+                if wf_cand_a is not None:
+                    wf_resp_a, _wf_st_a = await _serve_via_candidate(
+                        request=request,
+                        protocol="anthropic",
+                        route_header="workflow-split",
+                        event_type="workflow_split_offload",
+                        req_model=req_model,
+                        primary_url=primary_base,
+                        messages=messages,
+                        tools=tools,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        is_stream=is_stream,
+                        system=body.get("system"),
+                        detail=f"{wf_fp_a.workflow_id}: {wf_fp_a.name}",
+                        extra_params=anth_extra_params,
+                        session_id=session_id,
+                        cache_bypass=controls["cache_bypass"],
+                        first_user_prompt=first_user_prompt,
+                        target_candidate=wf_cand_a,
+                        extra_response_headers={"X-QuantServe-Workflow": wf_fp_a.workflow_id},
+                        on_served=lambda cand_res: _spawn_workflow_verify(
+                            wf_rule=wf_rule_a,
+                            wf_cand=wf_cand_a,
+                            primary_target=primary,
+                            primary_url=primary_base,
+                            req_model=req_model,
+                            messages=messages,
+                            tools=tools,
+                            temperature=temperature,
+                            extra_params=anth_extra_params,
+                            session_id=session_id,
+                            is_stream=is_stream,
+                            fallback_api_key=request.headers.get("x-api-key") or request.headers.get("Authorization"),
+                            cand_res=cand_res,
+                        ),
+                    )
+                    if wf_resp_a is not None:
+                        if cfg.loop_guard_max_identical > 0:
+                            state.loop_guard.record(
+                                req_model, messages, tools=tools, system=body.get("system"), session_id=session_id
+                            )
+                        return wf_resp_a
+
         # 3b. Gradual Canary Traffic Split (Anthropic parity with OpenAI, session-sticky + circuit breaker)
         if controls["route_override"] == "primary":
             use_anth_canary = False
@@ -2208,12 +2456,132 @@ def create_shadow_app(
             matched_cand.bridge.model_dump(mode="json") if (matched_cand and matched_cand.bridge) else None
         )
         summary["circuit_breakers"] = state.circuit_breaker.snapshot()
+        wf_overview = state.store.get_workflow_breakdown(
+            candidate_label=active_lbl,
+            monthly_volume=max(100, vol),
+            split_config=state.config.workflow_split,
+        )
+        summary["workflow_split"] = {
+            "enabled": wf_overview["enabled"],
+            "total_workflows": wf_overview["total_workflows"],
+            "ready_count": wf_overview["ready_count"],
+            "offloaded_count": wf_overview["offloaded_count"],
+            "reverted_count": wf_overview["reverted_count"],
+            "ready_traffic_pct": wf_overview["ready_traffic_pct"],
+            "offloaded_traffic_pct": wf_overview["offloaded_traffic_pct"],
+            "ready_monthly_savings_usd": wf_overview["ready_monthly_savings_usd"],
+            "offloaded_monthly_savings_usd": wf_overview["offloaded_monthly_savings_usd"],
+            "shadow_sample_rate": wf_overview["shadow_sample_rate"],
+        }
         return web.json_response(summary)
+
+    async def api_workflows(request: web.Request) -> web.Response:
+        cand = request.query.get("candidate") or None
+        vol_raw = request.query.get("monthly_volume")
+        vol = int(vol_raw) if (vol_raw and vol_raw.isdigit()) else state.config.monthly_request_volume
+        res = state.store.get_workflow_breakdown(
+            candidate_label=cand,
+            monthly_volume=max(100, vol),
+            split_config=state.config.workflow_split,
+        )
+        return web.json_response(res)
+
+    async def api_workflow_split(request: web.Request) -> web.Response:
+        from datetime import datetime, timezone
+
+        body = await request.json() if request.can_read_body else {}
+        if not isinstance(body, dict):
+            return web.json_response({"error": "Body must be a JSON object"}, status=400)
+        action = str(body.get("action") or "offload_ready").strip().lower()
+        cand = body.get("candidate") or None
+        vol_raw = body.get("monthly_volume")
+        vol = int(vol_raw) if (vol_raw is not None and str(vol_raw).isdigit()) else state.config.monthly_request_volume
+
+        ws_cfg = state.config.workflow_split
+        if body.get("min_samples") is not None:
+            ws_cfg.min_samples = max(1, min(1000, int(body["min_samples"])))
+        if body.get("min_parity_pct") is not None:
+            ws_cfg.min_parity_pct = max(50.0, min(100.0, float(body["min_parity_pct"])))
+        if body.get("shadow_sample_rate") is not None:
+            ws_cfg.shadow_sample_rate = max(0.0, min(1.0, float(body["shadow_sample_rate"])))
+        if body.get("auto_revert") is not None:
+            ws_cfg.auto_revert = bool(body["auto_revert"])
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        breakdown = state.store.get_workflow_breakdown(
+            candidate_label=cand,
+            monthly_volume=max(100, vol),
+            split_config=ws_cfg,
+        )
+        target_cand = breakdown.get("active_candidate") or (
+            state.config.candidates[0].label if state.config.candidates else None
+        )
+
+        if action == "offload_ready":
+            if not target_cand:
+                return web.json_response({"error": "No candidate available to offload workflows to."}, status=400)
+            for wf in breakdown["workflows"]:
+                if wf["eligible"] or wf["status"] == "offloaded":
+                    ws_cfg.rules[wf["workflow_id"]] = WorkflowSplitRule(
+                        workflow_id=wf["workflow_id"],
+                        name=wf["name"],
+                        candidate_label=target_cand,
+                        enabled=True,
+                        verified_parity_pct=float(wf["parity_pct"]),
+                        verified_samples=int(wf["compared"]),
+                        enabled_at=now_iso,
+                        auto_reverted_at=None,
+                        auto_revert_reason=None,
+                    )
+            ws_cfg.enabled = any(r.enabled for r in ws_cfg.rules.values())
+        elif action == "toggle":
+            wf_id = str(body.get("workflow_id") or "").strip()
+            if not wf_id:
+                return web.json_response({"error": "Missing 'workflow_id'"}, status=400)
+            enable_flag = bool(body.get("enabled", True))
+            wf_match = next((w for w in breakdown["workflows"] if w["workflow_id"] == wf_id), None)
+            if enable_flag:
+                if not target_cand:
+                    return web.json_response({"error": "No candidate available."}, status=400)
+                ws_cfg.rules[wf_id] = WorkflowSplitRule(
+                    workflow_id=wf_id,
+                    name=wf_match["name"] if wf_match else wf_id,
+                    candidate_label=target_cand,
+                    enabled=True,
+                    verified_parity_pct=float(wf_match["parity_pct"]) if wf_match else 100.0,
+                    verified_samples=int(wf_match["compared"]) if wf_match else 0,
+                    enabled_at=now_iso,
+                    auto_reverted_at=None,
+                    auto_revert_reason=None,
+                )
+            else:
+                if wf_id in ws_cfg.rules:
+                    ws_cfg.rules[wf_id].enabled = False
+                    ws_cfg.rules[wf_id].auto_reverted_at = None
+                    ws_cfg.rules[wf_id].auto_revert_reason = None
+            ws_cfg.enabled = any(r.enabled for r in ws_cfg.rules.values())
+        elif action == "disable_all":
+            ws_cfg.enabled = False
+            for r in ws_cfg.rules.values():
+                r.enabled = False
+        else:
+            return web.json_response({"error": f"Unknown action '{action}'"}, status=400)
+
+        if state.config_path:
+            save_shadow_config(state.config, state.config_path)
+        state.notify_ui("summary")
+        updated = state.store.get_workflow_breakdown(
+            candidate_label=target_cand,
+            monthly_volume=max(100, vol),
+            split_config=ws_cfg,
+        )
+        return web.json_response({"ok": True, **updated})
 
     async def api_captures(request: web.Request) -> web.Response:
         cand = request.query.get("candidate") or None
         status_filter = request.query.get("status") or "all"
         failure_type = request.query.get("failure_type") or None
+        workflow_id = request.query.get("workflow_id") or None
         q = request.query.get("q") or None
         limit = min(200, max(1, int(request.query.get("limit", "50"))))
         offset = max(0, int(request.query.get("offset", "0")))
@@ -2224,6 +2592,7 @@ def create_shadow_app(
             query=q,
             limit=limit,
             offset=offset,
+            workflow_id=workflow_id,
         )
         for item in res["items"]:
             pos = state.queue_position(item["id"])
@@ -2880,6 +3249,8 @@ def create_shadow_app(
     app.router.add_post("/api/captures/{capture_id}/verdict", api_verdict)
     app.router.add_get("/api/sessions", api_sessions)
     app.router.add_post("/api/sessions/{session_id}/outcome", api_session_outcome)
+    app.router.add_get("/api/workflows", api_workflows)
+    app.router.add_post("/api/workflows/split", api_workflow_split)
     app.router.add_get("/api/config", api_get_config)
     app.router.add_post("/api/config", api_set_config)
     app.router.add_post("/api/test-connection", api_test_connection)

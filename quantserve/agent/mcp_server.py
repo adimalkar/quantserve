@@ -106,6 +106,7 @@ _SUMMARY_OUTPUT_SCHEMA: Dict[str, Any] = {
         "today_spend_usd": {"type": "number"},
         "quota_saved": {"type": "object"},
         "canary_tasks": {"type": "object"},
+        "ready_workflows": {"type": "object"},
         "failure_clusters": {"type": "array", "items": {"type": "object"}},
     },
     "required": ["verdict", "compared", "parity_pct", "est_monthly_savings_usd", "failure_clusters"],
@@ -296,6 +297,22 @@ def format_compact_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
             "parity_pct": sb["parity_pct"],
             "relative_pct": sb.get("relative_parity_pct"),
             "compared": sb["compared"],
+        }
+    ws = summary.get("workflow_split")
+    if isinstance(ws, dict) and (ws.get("ready_count", 0) > 0 or ws.get("offloaded_count", 0) > 0):
+        out["ready_workflows"] = {
+            "ready": int(ws.get("ready_count", 0)),
+            "offloaded": int(ws.get("offloaded_count", 0)),
+            "savings_usd": float(
+                ws.get("offloaded_monthly_savings_usd")
+                if ws.get("offloaded_count", 0) > 0
+                else ws.get("ready_monthly_savings_usd", 0.0)
+            ),
+            "traffic_pct": float(
+                ws.get("offloaded_traffic_pct")
+                if ws.get("offloaded_count", 0) > 0
+                else ws.get("ready_traffic_pct", 0.0)
+            ),
         }
     if summary.get("primary_pricing_unknown"):
         out["pricing_unknown"] = True
@@ -616,6 +633,22 @@ class QuantServeMCPServer:
             else:
                 vol = self.config.monthly_request_volume
             raw = self.store.get_summary(candidate_label=cand_label, monthly_volume=vol)
+            wf_ov = self.store.get_workflow_breakdown(
+                candidate_label=raw.get("active_candidate"),
+                monthly_volume=vol,
+                split_config=self.config.workflow_split,
+            )
+            raw["workflow_split"] = {
+                "enabled": wf_ov["enabled"],
+                "total_workflows": wf_ov["total_workflows"],
+                "ready_count": wf_ov["ready_count"],
+                "offloaded_count": wf_ov["offloaded_count"],
+                "reverted_count": wf_ov["reverted_count"],
+                "ready_traffic_pct": wf_ov["ready_traffic_pct"],
+                "offloaded_traffic_pct": wf_ov["offloaded_traffic_pct"],
+                "ready_monthly_savings_usd": wf_ov["ready_monthly_savings_usd"],
+                "offloaded_monthly_savings_usd": wf_ov["offloaded_monthly_savings_usd"],
+            }
             return format_compact_summary(raw)
 
         if name == "quantserve_inspect":

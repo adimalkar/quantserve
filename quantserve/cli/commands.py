@@ -304,6 +304,22 @@ def cmd_status(args: Any) -> int:
             load_demo_dataset(store)
         vol = getattr(args, "monthly_volume", None) or cfg.monthly_request_volume
         summary = store.get_summary(candidate_label=getattr(args, "candidate", None), monthly_volume=vol)
+        wf_ov = store.get_workflow_breakdown(
+            candidate_label=summary.get("active_candidate"),
+            monthly_volume=vol,
+            split_config=cfg.workflow_split,
+        )
+        summary["workflow_split"] = {
+            "enabled": wf_ov["enabled"],
+            "total_workflows": wf_ov["total_workflows"],
+            "ready_count": wf_ov["ready_count"],
+            "offloaded_count": wf_ov["offloaded_count"],
+            "reverted_count": wf_ov["reverted_count"],
+            "ready_traffic_pct": wf_ov["ready_traffic_pct"],
+            "offloaded_traffic_pct": wf_ov["offloaded_traffic_pct"],
+            "ready_monthly_savings_usd": wf_ov["ready_monthly_savings_usd"],
+            "offloaded_monthly_savings_usd": wf_ov["offloaded_monthly_savings_usd"],
+        }
     finally:
         store.close()
 
@@ -368,6 +384,19 @@ def cmd_status(args: Any) -> int:
     if summary.get("primary_pricing_unknown"):
         note = summary.get("pricing_note") or f"Pricing unknown for {summary.get('observed_primary_model') or 'primary'} — set price in Configure or quantserve.yaml"
         table.add_row("Est. Monthly Savings", f"[yellow]{note}[/yellow]")
+    ws_ov = summary.get("workflow_split") or {}
+    if ws_ov.get("offloaded_count", 0) > 0:
+        table.add_row(
+            "Workflow Split",
+            f"[bold green]ACTIVE[/bold green] ({ws_ov['offloaded_count']}/{ws_ov['total_workflows']} workflows offloaded · "
+            f"{ws_ov['offloaded_traffic_pct']}% traffic · saves ${ws_ov['offloaded_monthly_savings_usd']:.2f}/mo)",
+        )
+    elif ws_ov.get("ready_count", 0) > 0:
+        table.add_row(
+            "Workflow Split",
+            f"[cyan]{ws_ov['ready_count']}/{ws_ov['total_workflows']} verified 100%-parity workflows ready[/cyan] "
+            f"({ws_ov['ready_traffic_pct']}% traffic · save ${ws_ov['ready_monthly_savings_usd']:.2f}/mo via `quantserve split --apply`)",
+        )
     else:
         cand_tag = " · candidate: local ($0)" if summary.get("candidate_is_local") else ""
         table.add_row(
@@ -731,6 +760,181 @@ def cmd_judge(args: Any) -> int:
     if res["judged"] == 0 and res.get("reason"):
         console.print(f"[dim]{res['reason']}[/dim]")
     return 0 if res["regressions"] == 0 else 1
+
+
+def cmd_split(args: Any) -> int:
+    """Inspect or enable Verified Workflow Split (`quantserve split [--apply|--disable|--workflow wf_...]`)."""
+    from datetime import datetime, timezone
+    from quantserve.shadow.config import WorkflowSplitRule
+
+    cfg_path = Path(args.config) if getattr(args, "config", None) else DEFAULT_CONFIG_PATH
+    cfg = load_shadow_config(cfg_path)
+    db_path = getattr(args, "db", None) or cfg.db_path
+    vol = getattr(args, "monthly_volume", None) or cfg.monthly_request_volume
+    ws_cfg = cfg.workflow_split
+
+    if getattr(args, "min_samples", None) is not None:
+        ws_cfg.min_samples = max(1, int(args.min_samples))
+    if getattr(args, "min_parity", None) is not None:
+        ws_cfg.min_parity_pct = max(50.0, min(100.0, float(args.min_parity)))
+    if getattr(args, "shadow_rate", None) is not None:
+        ws_cfg.shadow_sample_rate = max(0.0, min(1.0, float(args.shadow_rate)))
+
+    store = CaptureStore(db_path)
+    try:
+        if getattr(args, "demo", False) and store.get_summary()["total_captures"] == 0:
+            load_demo_dataset(store)
+        cand_arg = getattr(args, "candidate", None)
+        breakdown = store.get_workflow_breakdown(
+            candidate_label=cand_arg,
+            monthly_volume=vol,
+            split_config=ws_cfg,
+        )
+        target_cand = breakdown.get("active_candidate") or (cfg.candidates[0].label if cfg.candidates else None)
+        applied = False
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        if getattr(args, "disable", False) and not getattr(args, "workflow", None):
+            ws_cfg.enabled = False
+            for r in ws_cfg.rules.values():
+                r.enabled = False
+            save_shadow_config(cfg, cfg_path)
+            applied = True
+        elif getattr(args, "workflow", None):
+            wf_id = str(args.workflow).strip()
+            wf_match = next((w for w in breakdown["workflows"] if w["workflow_id"] == wf_id), None)
+            if getattr(args, "disable", False):
+                if wf_id in ws_cfg.rules:
+                    ws_cfg.rules[wf_id].enabled = False
+                    ws_cfg.rules[wf_id].auto_reverted_at = None
+                    ws_cfg.rules[wf_id].auto_revert_reason = None
+            else:
+                if not target_cand:
+                    print("Error: No candidate available to offload workflow to.", file=os.sys.stderr)
+                    return 1
+                ws_cfg.rules[wf_id] = WorkflowSplitRule(
+                    workflow_id=wf_id,
+                    name=wf_match["name"] if wf_match else wf_id,
+                    candidate_label=target_cand,
+                    enabled=True,
+                    verified_parity_pct=float(wf_match["parity_pct"]) if wf_match else 100.0,
+                    verified_samples=int(wf_match["compared"]) if wf_match else 0,
+                    enabled_at=now_iso,
+                    auto_reverted_at=None,
+                    auto_revert_reason=None,
+                )
+            ws_cfg.enabled = any(r.enabled for r in ws_cfg.rules.values())
+            save_shadow_config(cfg, cfg_path)
+            applied = True
+        elif getattr(args, "apply", False):
+            if not target_cand:
+                print("Error: No candidate available to offload workflows to.", file=os.sys.stderr)
+                return 1
+            for wf in breakdown["workflows"]:
+                if wf["eligible"] or wf["status"] == "offloaded":
+                    ws_cfg.rules[wf["workflow_id"]] = WorkflowSplitRule(
+                        workflow_id=wf["workflow_id"],
+                        name=wf["name"],
+                        candidate_label=target_cand,
+                        enabled=True,
+                        verified_parity_pct=float(wf["parity_pct"]),
+                        verified_samples=int(wf["compared"]),
+                        enabled_at=now_iso,
+                        auto_reverted_at=None,
+                        auto_revert_reason=None,
+                    )
+            ws_cfg.enabled = any(r.enabled for r in ws_cfg.rules.values())
+            save_shadow_config(cfg, cfg_path)
+            applied = True
+
+        if applied:
+            breakdown = store.get_workflow_breakdown(
+                candidate_label=target_cand,
+                monthly_volume=vol,
+                split_config=ws_cfg,
+            )
+    finally:
+        store.close()
+
+    if getattr(args, "agent", False):
+        compact = {
+            "candidate": breakdown["active_candidate"],
+            "enabled": breakdown["enabled"],
+            "applied": applied,
+            "ready_count": breakdown["ready_count"],
+            "offloaded_count": breakdown["offloaded_count"],
+            "reverted_count": breakdown["reverted_count"],
+            "ready_traffic_pct": breakdown["ready_traffic_pct"],
+            "offloaded_traffic_pct": breakdown["offloaded_traffic_pct"],
+            "ready_monthly_savings_usd": breakdown["ready_monthly_savings_usd"],
+            "offloaded_monthly_savings_usd": breakdown["offloaded_monthly_savings_usd"],
+            "shadow_sample_rate": breakdown["shadow_sample_rate"],
+            "workflows": [
+                {
+                    "id": w["workflow_id"],
+                    "name": w["name"],
+                    "status": w["status"],
+                    "parity_pct": w["parity_pct"],
+                    "matched": w["matched"],
+                    "compared": w["compared"],
+                    "share_pct": w["traffic_share_pct"],
+                    "savings_usd": w["est_monthly_savings_usd"],
+                }
+                for w in breakdown["workflows"]
+            ],
+        }
+        print(json.dumps(compact, separators=(",", ":")))
+        return 0
+
+    if getattr(args, "json", False):
+        print(json.dumps({"applied": applied, **breakdown}, indent=2))
+        return 0
+
+    if not breakdown["workflows"]:
+        console.print("[dim]No captured workflows yet. Send live traffic or run `quantserve split --demo`.[/dim]")
+        return 0
+
+    tbl = Table(
+        title=(
+            f"QuantServe Verified Workflow Split ({breakdown['active_candidate'] or 'No candidate'} · "
+            f"shadow verify {int(round(breakdown['shadow_sample_rate'] * 100))}% · auto-revert ON)"
+        )
+    )
+    tbl.add_column("Workflow ID", style="bold cyan")
+    tbl.add_column("Workflow")
+    tbl.add_column("Parity", justify="right")
+    tbl.add_column("Traffic", justify="right")
+    tbl.add_column("Est. Savings", justify="right", style="green")
+    tbl.add_column("Status")
+    status_styles = {
+        "offloaded": "[bold green]⚡ OFFLOADED[/bold green]",
+        "ready": "[bold cyan]✓ READY TO OFFLOAD[/bold cyan]",
+        "auto_reverted": "[bold yellow]⚠ AUTO-REVERTED[/bold yellow]",
+        "keep_on_primary": "[dim]Keep on Primary[/dim]",
+        "low_sample": "[dim]Low sample[/dim]",
+    }
+    for w in breakdown["workflows"]:
+        tbl.add_row(
+            w["workflow_id"],
+            w["name"],
+            f"{w['parity_pct']:.1f}% ({w['matched']}/{w['compared']})",
+            f"{w['traffic_share_pct']:.1f}%",
+            f"${w['est_monthly_savings_usd']:.2f}/mo",
+            status_styles.get(w["status"], w["status"]),
+        )
+    console.print(tbl)
+    if breakdown["offloaded_count"] > 0:
+        console.print(
+            f"[bold green]⚡ Active:[/bold green] {breakdown['offloaded_count']} workflow(s) offloaded "
+            f"({breakdown['offloaded_traffic_pct']}% traffic · saves ${breakdown['offloaded_monthly_savings_usd']:.2f}/mo). "
+            f"Unseen prompt shapes stay on Primary."
+        )
+    elif breakdown["ready_count"] > 0:
+        console.print(
+            f"[bold cyan]Next step:[/bold cyan] Run [bold]quantserve split --apply[/bold] to safely offload "
+            f"{breakdown['ready_count']} verified 100%-parity workflow(s) and save ${breakdown['ready_monthly_savings_usd']:.2f}/mo."
+        )
+    return 0
 
 
 def cmd_task(args: Any) -> int:

@@ -13,6 +13,32 @@ import uuid
 from quantserve.workload.fingerprint import percentile
 
 
+def compute_verdict(
+    *,
+    matched: int,
+    compared: int,
+    errors: int,
+    incompatible: int,
+    queued_count: int = 0,
+    min_ready_samples: int = 5,
+) -> tuple[float, str]:
+    parity = round((matched / compared) * 100.0, 1) if compared > 0 else 0.0
+    min_ready = max(1, int(min_ready_samples))
+    if queued_count > 0:
+        return parity, "TESTING"
+    if compared == 0 and incompatible > 0:
+        return parity, "DO_NOT_SWITCH"
+    if compared == 0:
+        return parity, "NO_DATA"
+    if compared < min_ready:
+        return parity, "LOW_SAMPLE"
+    if parity >= 95.0 and errors == 0 and incompatible == 0:
+        return parity, "READY_TO_SWITCH"
+    if parity >= 85.0:
+        return parity, "REVIEW_DIVERGENCES"
+    return parity, "DO_NOT_SWITCH"
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -1353,19 +1379,14 @@ class CaptureStore:
         queued_ids = self.list_queued_capture_ids(active_label)
         queued_count = len(queued_ids)
         min_ready = max(1, int(min_ready_samples))
-
-        if queued_count > 0:
-            verdict = "TESTING"
-        elif compared == 0 and incompatible > 0:
-            verdict = "DO_NOT_SWITCH"
-        elif compared == 0:
-            verdict = "NO_DATA"
-        elif parity_pct >= 95.0 and errors == 0 and incompatible == 0:
-            verdict = "READY_TO_SWITCH" if compared >= min_ready else "LOW_SAMPLE"
-        elif parity_pct >= 85.0:
-            verdict = "REVIEW_DIVERGENCES"
-        else:
-            verdict = "DO_NOT_SWITCH"
+        parity_pct, verdict = compute_verdict(
+            matched=matched,
+            compared=compared,
+            errors=errors,
+            incompatible=incompatible,
+            queued_count=queued_count,
+            min_ready_samples=min_ready,
+        )
 
         verdict_parts: List[str] = []
         if compared > 0:

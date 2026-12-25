@@ -163,9 +163,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_br.set_defaults(func=cmd_bridge)
 
     # 8a2. split (Verified Workflow Split — deterministic per-workflow offload + 5% shadow verify + auto-revert)
-    p_sp = sub.add_parser("split", help="Inspect or enable Verified Workflow Split (offload only 100%-parity workflows with 5% shadow auto-revert)")
+    p_sp = sub.add_parser("split", help="Inspect or enable Verified Workflow Split (offload only 100%%-parity workflows with 5%% shadow auto-revert)")
     p_sp.add_argument("--candidate", type=str, default=None, help="Candidate label to evaluate/offload")
-    p_sp.add_argument("--apply", action="store_true", help="Offload all 100%-parity verified workflows and save rules to quantserve.yaml")
+    p_sp.add_argument("--apply", action="store_true", help="Offload all 100%%-parity verified workflows and save rules to quantserve.yaml")
     p_sp.add_argument("--disable", action="store_true", help="Disable Verified Workflow Split (route all workflows back to Primary)")
     p_sp.add_argument("--workflow", type=str, default=None, help="Single workflow ID (wf_...) to toggle")
     p_sp.add_argument("--enable", action="store_true", help="Enable the specified --workflow")

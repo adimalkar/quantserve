@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from quantserve.shadow.config import BridgeProfile, EndpointTarget, ShadowConfig
 from quantserve.shadow.diff_engine import _try_parse_json, compare_outputs
-from quantserve.shadow.store import CaptureStore, _effective_diff
+from quantserve.shadow.store import CaptureStore, compute_verdict, _effective_diff
 
 # Known request parameters commonly rejected by open-weight / third-party OpenAI-compatible servers
 _KNOWN_DROPPABLE_PARAMS = (
@@ -770,18 +770,14 @@ def _compute_verdict(
     queued_count: int = 0,
     min_ready_samples: int = 5,
 ) -> Tuple[float, str]:
-    parity = round((matched / compared) * 100.0, 1) if compared > 0 else 0.0
-    if queued_count > 0:
-        return parity, "TESTING"
-    if compared == 0 and incompatible > 0:
-        return parity, "DO_NOT_SWITCH"
-    if compared == 0:
-        return parity, "NO_DATA"
-    if parity >= 95.0 and errors == 0 and incompatible == 0:
-        return parity, ("READY_TO_SWITCH" if compared >= min_ready_samples else "LOW_SAMPLE")
-    if parity >= 85.0:
-        return parity, "REVIEW_DIVERGENCES"
-    return parity, "DO_NOT_SWITCH"
+    return compute_verdict(
+        matched=matched,
+        compared=compared,
+        errors=errors,
+        incompatible=incompatible,
+        queued_count=queued_count,
+        min_ready_samples=min_ready_samples,
+    )
 
 
 async def prove_bridge_profile(

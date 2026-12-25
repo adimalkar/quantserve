@@ -1363,9 +1363,12 @@
   $("btn-upload").addEventListener("click", openUpload);
   $("empty-open-upload").addEventListener("click", openUpload);
 
-  // Codebase Auto-Scan & Multi-Model Compare Modal
+  // Codebase Auto-Scan & Multi-Model Compare Modal (Local Folder, GitHub/Git URL, Presets & Recent Agent Sessions)
   const _scanState = {
+    tab: "local",
     data: null,
+    browseCurrent: "",
+    browseParent: null,
     selectedTraceIds: new Set(),
     selectedTaskIds: new Set(),
     selectedCandidates: new Set(),
@@ -1376,6 +1379,236 @@
     if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
     if (b >= 1024) return `${(b / 1024).toFixed(1)} KB`;
     return `${b} B`;
+  }
+
+  function renderScanComparisonCards(res) {
+    const cmps = res.comparisons || [];
+    const outEl = $("scan-compare-output");
+    if (!outEl) return;
+    outEl.classList.remove("hidden");
+    outEl.innerHTML = `
+      <div class="scan-compare-head">
+        <strong>Multi-Model Comparison Complete</strong>
+        <span class="mono-muted">${res.imported_trace_rows || 0} trace row(s) + ${res.primary_captured || 0} codebase task(s)</span>
+      </div>
+      <div class="scan-compare-cards">
+        ${cmps.map((c) => `
+          <div class="scan-cmp-card">
+            <div class="scan-cmp-top">
+              <strong>${esc(c.candidate)}</strong>
+              <span class="verdict-pill ${c.verdict === "READY_TO_SWITCH" ? "ok" : (c.verdict === "DO_NOT_SWITCH" ? "bad" : "warn")}">${esc(String(c.verdict || "").replace(/_/g, " "))}</span>
+            </div>
+            <div class="scan-cmp-metrics">
+              <span>Parity: <strong>${Number(c.parity_pct || 0).toFixed(1)}%</strong> (${c.matched}/${c.compared})</span>
+              <span>Savings: <strong class="accent-green">${fmtUsd(c.est_monthly_savings_usd)}/mo</strong></span>
+              <span>Split Ready: <strong>${c.ready_workflows || 0}</strong></span>
+            </div>
+            <button type="button" class="btn btn-sm btn-secondary scan-inspect-cand-btn" data-cand="${esc(c.candidate)}">Inspect Side-by-Side Diffs →</button>
+          </div>`).join("")}
+      </div>`;
+    outEl.querySelectorAll(".scan-inspect-cand-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        state.candidate = btn.dataset.cand;
+        state.selectedId = null;
+        $("modal-scan").classList.add("hidden");
+        await refreshAll();
+      });
+    });
+    outEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
+  function switchScanTab(tab) {
+    _scanState.tab = tab;
+    document.querySelectorAll(".scan-tab").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.scanTab === tab);
+    });
+    const panels = {
+      local: $("scan-panel-local"),
+      url: $("scan-panel-url"),
+      sessions: $("scan-panel-sessions"),
+    };
+    Object.entries(panels).forEach(([k, el]) => {
+      if (el) el.classList.toggle("hidden", k !== tab);
+    });
+    if ($("scan-options-bar")) $("scan-options-bar").classList.toggle("hidden", tab === "sessions");
+    if ($("scan-empty-hint") && !_scanState.data) {
+      $("scan-empty-hint").classList.toggle("hidden", tab === "sessions");
+    }
+    if (tab === "sessions") {
+      loadRecentAgentSessions();
+    }
+  }
+
+  async function browseFolder(targetPath = "") {
+    const browserEl = $("scan-folder-browser");
+    const grid = $("browse-dir-list");
+    if (!browserEl || !grid) return;
+    browserEl.classList.remove("hidden");
+    grid.innerHTML = `<div class="scan-empty-row">Loading directories…</div>`;
+    try {
+      const qs = targetPath ? `?path=${encodeURIComponent(targetPath)}` : "";
+      const res = await api(`/api/fs/browse${qs}`);
+      _scanState.browseCurrent = res.current;
+      _scanState.browseParent = res.parent;
+      $("browse-current-path").textContent = res.current;
+      $("btn-browse-up").disabled = !res.parent;
+      $("btn-browse-select").disabled = !res.can_scan;
+
+      const sibEl = $("browse-sibling-repos");
+      if (sibEl) {
+        const sibs = res.sibling_repos || [];
+        if (sibs.length) {
+          sibEl.classList.remove("hidden");
+          sibEl.innerHTML = `<span class="mono-muted" style="font-size:11px;">Nearby repos:</span> ` +
+            sibs.slice(0, 8).map((r) => `<button type="button" class="browse-sib-chip" data-path="${esc(r.path)}">📁 ${esc(r.name)}</button>`).join("");
+          sibEl.querySelectorAll(".browse-sib-chip").forEach((btn) => {
+            btn.addEventListener("click", () => {
+              $("scan-path-input").value = btn.dataset.path;
+              browserEl.classList.add("hidden");
+              showToast(`Selected ${btn.textContent.trim()}`);
+            });
+          });
+        } else {
+          sibEl.classList.add("hidden");
+          sibEl.innerHTML = "";
+        }
+      }
+
+      const dirs = res.dirs || [];
+      if (!dirs.length) {
+        grid.innerHTML = `<div class="scan-empty-row">No subdirectories here. Click "Use Folder" to scan this directory.</div>`;
+      } else {
+        grid.innerHTML = dirs.map((d) => `
+          <div class="browse-dir-item">
+            <button type="button" class="browse-dir-open" data-path="${esc(d.path)}" title="Open ${esc(d.path)}">
+              <span>📁 ${esc(d.name)}</span>
+              ${d.is_git_repo ? `<span class="browse-git-pill">git</span>` : ""}
+            </button>
+            ${d.is_git_repo ? `<button type="button" class="btn btn-sm btn-ghost browse-dir-pick" data-path="${esc(d.path)}">Pick</button>` : ""}
+          </div>`).join("");
+        grid.querySelectorAll(".browse-dir-open").forEach((btn) => {
+          btn.addEventListener("click", () => browseFolder(btn.dataset.path));
+        });
+        grid.querySelectorAll(".browse-dir-pick").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            $("scan-path-input").value = btn.dataset.path;
+            browserEl.classList.add("hidden");
+          });
+        });
+      }
+    } catch (e) {
+      grid.innerHTML = `<div class="scan-empty-row accent-red">${esc(e.message)}</div>`;
+    }
+  }
+
+  async function loadRecentAgentSessions() {
+    const listEl = $("scan-recent-sessions-list");
+    if (!listEl) return;
+    listEl.innerHTML = `<div class="scan-empty-row">Scanning ~/.claude/projects &amp; ~/.codex/sessions…</div>`;
+    try {
+      const res = await api("/api/scan/recent-sessions?limit=10");
+      const sessions = res.sessions || [];
+      if (!sessions.length) {
+        listEl.innerHTML = `<div class="scan-empty-row">No recent Claude Code or Codex sessions found on this machine.</div>`;
+        return;
+      }
+      listEl.innerHTML = sessions.map((s) => `
+        <div class="scan-session-row">
+          <div class="scan-item-main">
+            <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+              <span class="scan-badge source-${esc(s.source)}">${esc(s.source.replace(/_/g, " "))}</span>
+              <strong style="font-size:12px;">${esc(s.project_name)}</strong>
+              <span class="mono-muted" style="font-size:11px;">${fmtKb(s.size_bytes)}</span>
+            </div>
+            <div class="scan-item-sub">${esc(s.preview || s.rel_path)}</div>
+          </div>
+          <button type="button" class="btn btn-sm btn-primary scan-import-sess-btn" data-sid="${esc(s.id)}">Test ($0)</button>
+        </div>`).join("");
+      listEl.querySelectorAll(".scan-import-sess-btn").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const sid = btn.dataset.sid;
+          btn.disabled = true;
+          btn.textContent = "Testing…";
+          $("scan-status").className = "status-msg";
+          $("scan-status").textContent = "Importing coding-agent session ($0 Primary) & replaying across candidates…";
+          try {
+            const runRes = await api("/api/scan/import-session", {
+              method: "POST",
+              body: JSON.stringify({
+                session_id: sid,
+                max_rows_per_trace: Math.max(0, Number($("scan-opt-max-rows")?.value || 25)),
+              }),
+            });
+            renderScanComparisonCards(runRes);
+            if (runRes.active_candidate) state.candidate = runRes.active_candidate;
+            $("scan-status").textContent = `Imported ${runRes.imported_trace_rows || 0} turn(s) at $0 Primary across ${(runRes.comparisons || []).length} candidate(s).`;
+            showToast(`Session imported: ${runRes.imported_trace_rows || 0} turns ($0 Primary)`);
+            await refreshAll();
+          } catch (e) {
+            $("scan-status").className = "status-msg accent-red";
+            $("scan-status").textContent = `Error: ${e.message}`;
+          } finally {
+            btn.disabled = false;
+            btn.textContent = "Test ($0)";
+          }
+        });
+      });
+    } catch (e) {
+      listEl.innerHTML = `<div class="scan-empty-row accent-red">${esc(e.message)}</div>`;
+    }
+  }
+
+  function applyScanPreset(preset) {
+    const d = _scanState.data;
+    if (!d) return;
+    document.querySelectorAll(".scan-preset-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.scanPreset === preset);
+    });
+    const traces = d.traces || [];
+    const tasks = d.tasks || [];
+
+    _scanState.selectedTraceIds.clear();
+    _scanState.selectedTaskIds.clear();
+
+    if (preset === "all") {
+      traces.forEach((t) => _scanState.selectedTraceIds.add(t.id));
+      tasks.forEach((tk) => _scanState.selectedTaskIds.add(tk.id));
+    } else if (preset === "traces") {
+      traces.forEach((t) => _scanState.selectedTraceIds.add(t.id));
+    } else if (preset === "full") {
+      tasks.forEach((tk) => _scanState.selectedTaskIds.add(tk.id));
+    } else if (preset === "diffs") {
+      tasks.filter((tk) => tk.category === "pr_review" || tk.category === "commit_msg")
+        .forEach((tk) => _scanState.selectedTaskIds.add(tk.id));
+    } else if (preset === "quick") {
+      // Pick up to 5 high-signal diverse tasks: schema/manifest, code audits, PR diff, agent tool
+      const desiredOrder = ["schema_audit", "manifest_audit", "code_audit", "pr_review", "agent_tool", "config_audit"];
+      const picked = [];
+      const seen = new Set();
+      for (const cat of desiredOrder) {
+        const hit = tasks.find((tk) => tk.category === cat && !seen.has(tk.id));
+        if (hit && picked.length < 5) {
+          picked.push(hit.id);
+          seen.add(hit.id);
+        }
+      }
+      for (const tk of tasks) {
+        if (picked.length >= 5) break;
+        if (!seen.has(tk.id)) {
+          picked.push(tk.id);
+          seen.add(tk.id);
+        }
+      }
+      picked.forEach((id) => _scanState.selectedTaskIds.add(id));
+    }
+
+    document.querySelectorAll(".scan-trace-chk").forEach((chk) => {
+      chk.checked = _scanState.selectedTraceIds.has(chk.dataset.traceId);
+    });
+    document.querySelectorAll(".scan-task-chk").forEach((chk) => {
+      chk.checked = _scanState.selectedTaskIds.has(chk.dataset.taskId);
+    });
+    _estimateSelectedCost();
   }
 
   function _estimateSelectedCost() {
@@ -1469,18 +1702,24 @@
     $("scan-results").classList.remove("hidden");
     $("scan-compare-output").classList.add("hidden");
     $("scan-compare-output").innerHTML = "";
+    document.querySelectorAll(".scan-preset-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.scanPreset === "all");
+    });
 
     const traces = data.traces || [];
     const tasks = data.tasks || [];
     const cands = data.candidates || [];
+    const srcLabel = data.source_type === "remote_url"
+      ? `${data.repo_url || data.repo_slug}${data.ref ? ` @ ${data.ref}` : ""}${data.cached ? " (cached clone)" : ""}`
+      : data.repo_root;
 
     $("scan-summary-bar").innerHTML = `
-      <span><strong>${esc(data.repo_name)}</strong> <span class="mono-muted">(${esc(data.repo_root)})</span></span>
+      <span><strong>${esc(data.repo_name)}</strong> <span class="mono-muted">(${esc(srcLabel)})</span></span>
       <span class="mono-muted">${data.scanned_files_count} files scanned · ${traces.length} trace/session(s) · ${tasks.length} full-scale task(s)</span>`;
 
     const trList = $("scan-traces-list");
     if (!traces.length) {
-      trList.innerHTML = `<div class="scan-empty-row">No existing LLM traces or matching Claude Code / Codex sessions found for this directory.</div>`;
+      trList.innerHTML = `<div class="scan-empty-row">No existing LLM traces or matching Claude Code / Codex sessions found for this repository.</div>`;
     } else {
       trList.innerHTML = traces.map((t) => `
         <label class="scan-item-row">
@@ -1543,11 +1782,12 @@
     _estimateSelectedCost();
   }
 
-  async function openScanModal() {
+  async function openScanModal(initialTab = "local") {
     const modal = $("modal-scan");
     if (!modal) return;
     $("scan-status").textContent = "";
     modal.classList.remove("hidden");
+    switchScanTab(initialTab);
     const pathEl = $("scan-path-input");
     if (pathEl && !pathEl.value.trim()) {
       try {
@@ -1560,35 +1800,112 @@
     }
   }
 
-  if ($("btn-scan-repo")) $("btn-scan-repo").addEventListener("click", openScanModal);
-  if ($("empty-open-scan")) $("empty-open-scan").addEventListener("click", openScanModal);
+  if ($("btn-scan-repo")) $("btn-scan-repo").addEventListener("click", () => openScanModal("local"));
+  if ($("empty-open-scan")) $("empty-open-scan").addEventListener("click", () => openScanModal("local"));
+  if ($("empty-open-scan-url")) $("empty-open-scan-url").addEventListener("click", () => openScanModal("url"));
+  if ($("empty-open-scan-sessions")) $("empty-open-scan-sessions").addEventListener("click", () => openScanModal("sessions"));
+
+  document.querySelectorAll(".scan-tab").forEach((btn) => {
+    btn.addEventListener("click", () => switchScanTab(btn.dataset.scanTab));
+  });
+  document.querySelectorAll(".scan-preset-btn").forEach((btn) => {
+    btn.addEventListener("click", () => applyScanPreset(btn.dataset.scanPreset));
+  });
+  document.querySelectorAll(".scan-example-chip").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if ($("scan-url-input")) $("scan-url-input").value = btn.dataset.repoUrl;
+    });
+  });
+
+  if ($("btn-scan-browse-toggle")) {
+    $("btn-scan-browse-toggle").addEventListener("click", () => {
+      const fb = $("scan-folder-browser");
+      if (!fb) return;
+      if (fb.classList.contains("hidden")) {
+        browseFolder(($("scan-path-input")?.value || "").trim());
+      } else {
+        fb.classList.add("hidden");
+      }
+    });
+  }
+  if ($("btn-browse-up")) {
+    $("btn-browse-up").addEventListener("click", () => {
+      if (_scanState.browseParent) browseFolder(_scanState.browseParent);
+    });
+  }
+  if ($("btn-browse-select")) {
+    $("btn-browse-select").addEventListener("click", () => {
+      if (_scanState.browseCurrent) {
+        $("scan-path-input").value = _scanState.browseCurrent;
+        $("scan-folder-browser").classList.add("hidden");
+      }
+    });
+  }
+  if ($("btn-scan-refresh-sessions")) {
+    $("btn-scan-refresh-sessions").addEventListener("click", loadRecentAgentSessions);
+  }
+
+  async function triggerScanRequest(payload, triggerBtn, busyLabel) {
+    $("scan-status").className = "status-msg";
+    $("scan-status").textContent = busyLabel;
+    if (triggerBtn) triggerBtn.disabled = true;
+    try {
+      const res = await api("/api/scan", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+      if (res.source_type === "local" && $("scan-path-input") && res.repo_root) {
+        $("scan-path-input").value = res.repo_root;
+      }
+      if ($("scan-folder-browser")) $("scan-folder-browser").classList.add("hidden");
+      renderScanResults(res);
+      $("scan-status").textContent = `Discovered ${(res.traces || []).length} trace/session(s) and ${(res.tasks || []).length} full-scale codebase task(s).`;
+    } catch (e) {
+      $("scan-status").className = "status-msg accent-red";
+      $("scan-status").textContent = `Error: ${e.message}`;
+    } finally {
+      if (triggerBtn) triggerBtn.disabled = false;
+    }
+  }
 
   if ($("btn-scan-discover")) {
-    $("btn-scan-discover").addEventListener("click", async () => {
+    $("btn-scan-discover").addEventListener("click", () => {
       const pathVal = ($("scan-path-input")?.value || "").trim();
-      $("scan-status").className = "status-msg";
-      $("scan-status").textContent = "Scanning repository files, git diffs & coding-agent sessions (0 API calls)…";
-      $("btn-scan-discover").disabled = true;
-      try {
-        const res = await api("/api/scan", {
-          method: "POST",
-          body: JSON.stringify({
-            path: pathVal || null,
-            include_traces: true,
-            include_agent_sessions: Boolean($("scan-opt-agent")?.checked),
-            include_code: Boolean($("scan-opt-code")?.checked),
-            max_rows_per_trace: Math.max(0, Number($("scan-opt-max-rows")?.value || 25)),
-          }),
-        });
-        if ($("scan-path-input") && res.repo_root) $("scan-path-input").value = res.repo_root;
-        renderScanResults(res);
-        $("scan-status").textContent = `Discovered ${(res.traces || []).length} trace/session(s) and ${(res.tasks || []).length} full-scale codebase task(s).`;
-      } catch (e) {
+      triggerScanRequest(
+        {
+          path: pathVal || null,
+          include_traces: true,
+          include_agent_sessions: Boolean($("scan-opt-agent")?.checked),
+          include_code: Boolean($("scan-opt-code")?.checked),
+          max_rows_per_trace: Math.max(0, Number($("scan-opt-max-rows")?.value || 25)),
+        },
+        $("btn-scan-discover"),
+        "Scanning repository files, git diffs & coding-agent sessions (0 API calls)…"
+      );
+    });
+  }
+
+  if ($("btn-scan-discover-url")) {
+    $("btn-scan-discover-url").addEventListener("click", () => {
+      const urlVal = ($("scan-url-input")?.value || "").trim();
+      const refVal = ($("scan-ref-input")?.value || "").trim();
+      if (!urlVal) {
         $("scan-status").className = "status-msg accent-red";
-        $("scan-status").textContent = `Error: ${e.message}`;
-      } finally {
-        $("btn-scan-discover").disabled = false;
+        $("scan-status").textContent = "Paste a GitHub / Git repository URL (or owner/repo) first.";
+        return;
       }
+      triggerScanRequest(
+        {
+          repo_url: urlVal,
+          ref: refVal || null,
+          include_traces: true,
+          include_agent_sessions: false,
+          include_code: Boolean($("scan-opt-code")?.checked),
+          max_rows_per_trace: Math.max(0, Number($("scan-opt-max-rows")?.value || 25)),
+        },
+        $("btn-scan-discover-url"),
+        `Shallow-cloning ${urlVal} and scanning codebase (0 LLM API calls)…`
+      );
     });
   }
 
@@ -1661,43 +1978,10 @@
             include_self_baseline: Boolean($("scan-opt-self-aa")?.checked),
           }),
         });
-        const cmps = res.comparisons || [];
-        const outEl = $("scan-compare-output");
-        if (outEl) {
-          outEl.classList.remove("hidden");
-          outEl.innerHTML = `
-            <div class="scan-compare-head">
-              <strong>Multi-Model Comparison Complete</strong>
-              <span class="mono-muted">${res.imported_trace_rows || 0} trace row(s) + ${res.primary_captured || 0} codebase task(s)</span>
-            </div>
-            <div class="scan-compare-cards">
-              ${cmps.map((c) => `
-                <div class="scan-cmp-card">
-                  <div class="scan-cmp-top">
-                    <strong>${esc(c.candidate)}</strong>
-                    <span class="verdict-pill ${c.verdict === "READY_TO_SWITCH" ? "ok" : (c.verdict === "DO_NOT_SWITCH" ? "bad" : "warn")}">${esc(String(c.verdict || "").replace(/_/g, " "))}</span>
-                  </div>
-                  <div class="scan-cmp-metrics">
-                    <span>Parity: <strong>${Number(c.parity_pct || 0).toFixed(1)}%</strong> (${c.matched}/${c.compared})</span>
-                    <span>Savings: <strong class="accent-green">${fmtUsd(c.est_monthly_savings_usd)}/mo</strong></span>
-                    <span>Split Ready: <strong>${c.ready_workflows || 0}</strong></span>
-                  </div>
-                  <button type="button" class="btn btn-sm btn-secondary scan-inspect-cand-btn" data-cand="${esc(c.candidate)}">Inspect Side-by-Side Diffs →</button>
-                </div>`).join("")}
-            </div>`;
-          outEl.querySelectorAll(".scan-inspect-cand-btn").forEach((btn) => {
-            btn.addEventListener("click", async () => {
-              state.candidate = btn.dataset.cand;
-              state.selectedId = null;
-              $("modal-scan").classList.add("hidden");
-              await refreshAll();
-            });
-          });
-          outEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
-        }
+        renderScanComparisonCards(res);
         if (res.active_candidate) state.candidate = res.active_candidate;
-        $("scan-status").textContent = `Done: compared ${res.total_captures_added || 0} item(s) across ${cmps.length} model(s).`;
-        showToast(`Codebase scan complete: ${res.total_captures_added || 0} capture(s) across ${cmps.length} model(s)`);
+        $("scan-status").textContent = `Done: compared ${res.total_captures_added || 0} item(s) across ${(res.comparisons || []).length} model(s).`;
+        showToast(`Codebase scan complete: ${res.total_captures_added || 0} capture(s) across ${(res.comparisons || []).length} model(s)`);
         await refreshAll();
       } catch (e) {
         $("scan-status").className = "status-msg accent-red";

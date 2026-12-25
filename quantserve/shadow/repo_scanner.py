@@ -17,18 +17,21 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import fnmatch
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from urllib.parse import urlparse
 import uuid
 
 from quantserve.shadow.config import (
     EndpointTarget,
     ShadowConfig,
     estimate_cost_usd,
+    is_private_or_local_url,
     lookup_model_pricing,
     normalize_v1_url,
     redact_payload,
@@ -600,6 +603,370 @@ def _truncate_at_line_boundary(text: str, max_chars: int) -> Tuple[str, bool]:
     if nl > int(max_chars * 0.6):
         cut = cut[:nl]
     return cut + "\n... [truncated for prompt budget]", True
+
+
+_SHORTHAND_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$")
+
+
+def is_repo_url_like(raw: str) -> bool:
+    """Return True if `raw` looks like a remote HTTPS git URL or GitHub `owner/repo` shorthand."""
+    s = (raw or "").strip()
+    if not s:
+        return False
+    low = s.lower()
+    if low.startswith(("https://", "http://", "git://", "ssh://", "file://", "ext::")):
+        return True
+    if _SHORTHAND_REPO_RE.match(s) and not Path(s).expanduser().exists():
+        return True
+    return False
+
+
+def normalize_repo_url(raw_url: str, ref: Optional[str] = None) -> Tuple[str, str, Optional[str]]:
+    """Validate and normalize a public HTTPS Git URL or `owner/repo` shorthand.
+
+    Returns `(clone_url, display_slug, resolved_ref)`. Rejects non-HTTPS schemes,
+    embedded credentials, option-injection strings, and private/loopback/metadata hosts.
+    """
+    raw = (raw_url or "").strip()
+    if not raw:
+        raise ValueError("Repository URL must not be empty.")
+    if raw.startswith("-") or any(ch.isspace() for ch in raw):
+        raise ValueError("Invalid repository URL format.")
+
+    inferred_ref = (ref or "").strip() or None
+    if _SHORTHAND_REPO_RE.match(raw):
+        owner, repo_name = raw.split("/", 1)
+        clean_repo = repo_name[:-4] if repo_name.endswith(".git") else repo_name
+        if not owner or not clean_repo or owner in {".", ".."} or clean_repo in {".", ".."}:
+            raise ValueError("Invalid GitHub repository shorthand; expected 'owner/repo'.")
+        clone_url = f"https://github.com/{owner}/{clean_repo}.git"
+        display_slug = f"{owner}/{clean_repo}"
+    else:
+        parsed = urlparse(raw)
+        if parsed.scheme.lower() != "https":
+            raise ValueError("Only public HTTPS Git repository URLs (or 'owner/repo' shorthand) are supported.")
+        if parsed.username or parsed.password:
+            raise ValueError("Credentials in repository URLs are not permitted.")
+        host = (parsed.hostname or "").strip().lower()
+        if not host or host.startswith("-"):
+            raise ValueError("Repository URL must include a valid hostname.")
+        if is_private_or_local_url(f"https://{host}"):
+            raise ValueError(f"Refusing to clone from private or local address: {host}")
+        try:
+            ip = ipaddress.ip_address(host)
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved:
+                raise ValueError(f"Refusing to clone from restricted IP address: {host}")
+        except ValueError as exc:
+            if "Refusing to clone" in str(exc):
+                raise
+
+        segs = [seg for seg in (parsed.path or "").split("/") if seg]
+        if len(segs) < 2:
+            raise ValueError("Repository URL must include both owner and repository name (e.g. https://github.com/owner/repo).")
+        if any(seg in {".", ".."} or seg.startswith("-") for seg in segs[:2]):
+            raise ValueError("Invalid repository path segments in URL.")
+
+        owner, repo_seg = segs[0], segs[1]
+        # Handle pasted browser URLs like https://github.com/owner/repo/tree/<branch>
+        if len(segs) >= 4 and segs[2] in {"tree", "blob"} and not inferred_ref:
+            inferred_ref = "/".join(segs[3:])
+        clean_repo = repo_seg[:-4] if repo_seg.endswith(".git") else repo_seg
+        port_part = f":{parsed.port}" if parsed.port and parsed.port != 443 else ""
+        clone_url = f"https://{host}{port_part}/{owner}/{clean_repo}.git"
+        display_slug = f"{owner}/{clean_repo}"
+
+    if inferred_ref is not None:
+        if ".." in inferred_ref or not _SAFE_GIT_REF_RE.match(inferred_ref):
+            raise ValueError(f"Invalid branch or tag ref: {inferred_ref!r}")
+
+    return clone_url, display_slug, inferred_ref
+
+
+def clone_or_update_repo_url(
+    raw_url: str,
+    *,
+    ref: Optional[str] = None,
+    cache_dir: Optional[str | Path] = None,
+    timeout_s: float = 45.0,
+) -> Tuple[Path, Dict[str, Any]]:
+    """Shallow-clone (or refresh) a validated public HTTPS Git repository into a local cache folder."""
+    clone_url, display_slug, resolved_ref = normalize_repo_url(raw_url, ref=ref)
+    base_cache = Path(cache_dir).expanduser().resolve() if cache_dir else (Path(".quantserve") / "repo_cache").resolve()
+    base_cache.mkdir(parents=True, exist_ok=True)
+
+    # Pure hash directory name prevents any path-injection from URL strings
+    key_hash = hashlib.sha256(f"{clone_url}@{resolved_ref or ''}".encode("utf-8")).hexdigest()[:12]
+    dest = (base_cache / f"repo_{key_hash}").resolve()
+    if not dest.is_relative_to(base_cache):
+        raise ValueError("Resolved cache path escaped cache root.")
+
+    git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    reused_cache = False
+
+    if (dest / ".git").exists():
+        reused_cache = True
+        try:
+            fetch_args = ["git", "-C", str(dest), "fetch", "--depth", "8", "origin"]
+            if resolved_ref:
+                fetch_args.append(resolved_ref)
+            f_proc = subprocess.run(fetch_args, capture_output=True, text=True, timeout=timeout_s, env=git_env, check=False)
+            if f_proc.returncode == 0:
+                subprocess.run(
+                    ["git", "-C", str(dest), "reset", "--hard", "FETCH_HEAD"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                    env=git_env,
+                    check=False,
+                )
+        except (OSError, subprocess.SubprocessError):
+            # If offline, continue scanning the existing cached checkout cleanly
+            pass
+    else:
+        clone_cmd = ["git", "clone", "--depth", "8", "--single-branch"]
+        if resolved_ref:
+            clone_cmd.extend(["--branch", resolved_ref])
+        clone_cmd.extend(["--", clone_url, str(dest)])
+        try:
+            proc = subprocess.run(clone_cmd, capture_output=True, text=True, timeout=timeout_s, env=git_env, check=False)
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError(f"Timed out cloning {display_slug} after {int(timeout_s)}s.") from exc
+        except OSError as exc:
+            raise ValueError(f"git is required to clone repository URLs: {exc}") from exc
+        if proc.returncode != 0:
+            err_tail = (proc.stderr or proc.stdout or "git clone failed").strip().splitlines()
+            short_err = err_tail[-1][:220] if err_tail else "git clone failed"
+            raise ValueError(f"Could not clone {display_slug}: {short_err}")
+
+    return dest, {
+        "source_type": "remote_url",
+        "repo_url": clone_url,
+        "repo_slug": display_slug,
+        "ref": resolved_ref,
+        "cached": reused_cache,
+    }
+
+
+def _is_blocked_browse_dir(path: Path) -> bool:
+    for blocked in _BLOCKED_SYSTEM_ROOTS:
+        bp = Path(blocked)
+        if bp.exists():
+            br = bp.resolve()
+            if path == br or path.is_relative_to(br):
+                return True
+    home = Path.home().resolve()
+    for sub in _BLOCKED_HOME_SUBDIRS:
+        sp = (home / sub).resolve()
+        if path == sp or path.is_relative_to(sp):
+            return True
+    return False
+
+
+def browse_local_directory(raw_path: Optional[str | Path] = None, *, max_entries: int = 120) -> Dict[str, Any]:
+    """Safely browse local subdirectories & detect git repos for the GUI folder picker."""
+    target_raw = str(raw_path).strip() if raw_path is not None else ""
+    current = Path(target_raw).expanduser().resolve() if target_raw else Path.cwd().resolve()
+    if not current.exists() or not current.is_dir():
+        raise ValueError(f"Directory does not exist: {current}")
+    if _is_blocked_browse_dir(current):
+        raise ValueError(f"Refusing to browse protected directory: {current}")
+
+    home = Path.home().resolve()
+    is_fs_root = current == Path(current.anchor)
+    can_scan = not is_fs_root and current != home
+
+    dirs: List[Dict[str, Any]] = []
+    try:
+        for entry in current.iterdir():
+            if not entry.is_dir() or entry.is_symlink():
+                continue
+            name = entry.name
+            if name.startswith(".") or name.lower() in SKIP_DIR_NAMES:
+                continue
+            resolved = entry.resolve()
+            if _is_blocked_browse_dir(resolved):
+                continue
+            is_git = (resolved / ".git").exists()
+            dirs.append(
+                {
+                    "name": name,
+                    "path": str(resolved),
+                    "is_git_repo": is_git,
+                }
+            )
+    except OSError as exc:
+        raise ValueError(f"Cannot list directory {current}: {exc}") from exc
+
+    dirs.sort(key=lambda d: (not d["is_git_repo"], d["name"].lower()))
+    dirs = dirs[:max_entries]
+
+    parent_path: Optional[str] = None
+    if not is_fs_root:
+        cand_parent = current.parent.resolve()
+        if not _is_blocked_browse_dir(cand_parent):
+            parent_path = str(cand_parent)
+
+    sibling_repos: List[Dict[str, Any]] = []
+    if parent_path and not is_fs_root:
+        p_dir = Path(parent_path)
+        if p_dir != Path(p_dir.anchor):
+            try:
+                for entry in p_dir.iterdir():
+                    if not entry.is_dir() or entry.is_symlink() or entry.name.startswith("."):
+                        continue
+                    res = entry.resolve()
+                    if res == current or _is_blocked_browse_dir(res):
+                        continue
+                    if (res / ".git").exists():
+                        sibling_repos.append({"name": entry.name, "path": str(res)})
+            except OSError:
+                sibling_repos = []
+            sibling_repos.sort(key=lambda d: d["name"].lower())
+            sibling_repos = sibling_repos[:16]
+
+    return {
+        "current": str(current),
+        "name": current.name or str(current),
+        "parent": parent_path,
+        "can_scan": can_scan,
+        "is_git_repo": (current / ".git").exists(),
+        "dirs": dirs,
+        "sibling_repos": sibling_repos,
+    }
+
+
+def _extract_quick_session_preview(jsonl_path: Path, source: str) -> str:
+    """Fast header-only preview extraction for recent coding-agent sessions (avoids parsing multi-MB logs)."""
+    try:
+        with jsonl_path.open("r", encoding="utf-8", errors="ignore") as fh:
+            for _ in range(40):
+                line = fh.readline()
+                if not line:
+                    break
+                if source == "claude_code":
+                    if '"type":"user"' not in line and '"type": "user"' not in line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if ev.get("isMeta") or ev.get("isSidechain"):
+                        continue
+                    msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+                    c = msg.get("content")
+                    if isinstance(c, str) and c.strip():
+                        return re.sub(r"\s+", " ", c.strip())[:140]
+                    if isinstance(c, list):
+                        for blk in c:
+                            if isinstance(blk, dict) and blk.get("type") == "text" and blk.get("text"):
+                                return re.sub(r"\s+", " ", str(blk["text"]).strip())[:140]
+                else:
+                    if '"response_item"' not in line or '"user"' not in line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
+                    if payload.get("type") == "message" and str(payload.get("role") or "").lower() == "user":
+                        c = payload.get("content")
+                        if isinstance(c, str) and c.strip():
+                            return re.sub(r"\s+", " ", c.strip())[:140]
+                        if isinstance(c, list):
+                            for blk in c:
+                                if isinstance(blk, dict) and blk.get("text"):
+                                    return re.sub(r"\s+", " ", str(blk["text"]).strip())[:140]
+    except OSError:
+        return ""
+    return ""
+
+
+def discover_recent_agent_sessions(
+    *,
+    limit: int = 8,
+    claude_projects_dir: Optional[Path] = None,
+    codex_sessions_dir: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """Fast discovery of the most recent local Claude Code & Codex sessions across all projects."""
+    candidates: List[Tuple[float, str, Path]] = []
+
+    cc_root = (
+        Path(claude_projects_dir).expanduser().resolve()
+        if claude_projects_dir is not None
+        else (Path.home() / ".claude" / "projects")
+    )
+    if cc_root.is_dir():
+        try:
+            for proj in cc_root.iterdir():
+                if not proj.is_dir() or proj.is_symlink():
+                    continue
+                try:
+                    for jp in proj.glob("*.jsonl"):
+                        if jp.is_file() and not jp.is_symlink():
+                            st = jp.stat()
+                            if 128 <= st.st_size <= 25 * 1024 * 1024:
+                                candidates.append((st.st_mtime, "claude_code", jp.resolve()))
+                except OSError:
+                    continue
+        except OSError:
+            pass
+
+    codex_root = (
+        Path(codex_sessions_dir).expanduser().resolve()
+        if codex_sessions_dir is not None
+        else (Path.home() / ".codex" / "sessions")
+    )
+    if codex_root.is_dir():
+        try:
+            for jp in codex_root.rglob("*.jsonl"):
+                if jp.is_file() and not jp.is_symlink():
+                    try:
+                        st = jp.stat()
+                        if 128 <= st.st_size <= 25 * 1024 * 1024:
+                            candidates.append((st.st_mtime, "codex", jp.resolve()))
+                    except OSError:
+                        continue
+        except OSError:
+            pass
+
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    sessions: List[Dict[str, Any]] = []
+
+    for mtime, source, jp in candidates[: max(limit * 3, 24)]:
+        if len(sessions) >= limit:
+            break
+        cwd_path = _extract_claude_session_cwd(jp) if source == "claude_code" else _extract_codex_rollout_cwd(jp)
+        preview = _extract_quick_session_preview(jp, source)
+        if not preview and cwd_path is None:
+            continue
+        project_name = cwd_path.name if cwd_path else jp.parent.name
+        if source == "claude_code":
+            rel_display = f"~/.claude/projects/{jp.parent.name}/{jp.name}"
+        else:
+            try:
+                rel_display = f"~/.codex/sessions/{jp.relative_to(codex_root).as_posix()}"
+            except ValueError:
+                rel_display = jp.name
+        try:
+            size_bytes = jp.stat().st_size
+        except OSError:
+            size_bytes = 0
+        sessions.append(
+            {
+                "id": _short_id("sess", f"{source}:{jp}"),
+                "source": source,
+                "project_name": project_name,
+                "cwd": str(cwd_path) if cwd_path else "",
+                "rel_path": rel_display,
+                "path": str(jp),
+                "size_bytes": size_bytes,
+                "modified_at": datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat(),
+                "preview": preview or f"{source} session ({jp.name})",
+            }
+        )
+
+    return sessions
 
 
 def validate_repo_root(raw_path: str | Path) -> Path:

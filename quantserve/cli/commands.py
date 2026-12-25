@@ -60,6 +60,8 @@ from quantserve.shadow.judge import run_judge_on_ambiguous
 from quantserve.shadow.proxy import create_shadow_app
 from quantserve.shadow.replay import parse_uploaded_logs, replay_captures
 from quantserve.shadow.repo_scanner import (
+    clone_or_update_repo_url,
+    is_repo_url_like,
     run_codebase_scan_comparison,
     scan_codebase,
     serialize_scan_result,
@@ -656,17 +658,29 @@ def cmd_scan(args: Any) -> int:
         preview_candidates = [c for c in preview_candidates if c.label in want or c.model in want]
 
     max_rows_per_trace = max(0, int(getattr(args, "max_rows_per_trace", 25)))
+    raw_target = str(getattr(args, "path", ".") or ".").strip()
+    remote_meta: dict[str, Any] = {}
+    include_agent_sessions = not bool(getattr(args, "no_agent_sessions", False))
+    if is_repo_url_like(raw_target):
+        cloned_dir, remote_meta = clone_or_update_repo_url(raw_target, ref=getattr(args, "ref", None))
+        scan_target: str | Path = cloned_dir
+        include_agent_sessions = False
+    else:
+        scan_target = raw_target
+
     scan_res = scan_codebase(
-        getattr(args, "path", "."),
+        scan_target,
         primary=cfg.primary,
         candidates=preview_candidates,
         include_traces=not bool(getattr(args, "no_traces", False)),
-        include_agent_sessions=not bool(getattr(args, "no_agent_sessions", False)),
+        include_agent_sessions=include_agent_sessions,
         include_code=not bool(getattr(args, "no_code", False)),
         max_files=max(1, int(getattr(args, "max_files", 24))),
         max_git_commits=max(0, int(getattr(args, "max_commits", 6))),
         max_rows_per_trace=max_rows_per_trace or None,
     )
+    if remote_meta.get("repo_slug"):
+        scan_res["repo_name"] = remote_meta["repo_slug"]
 
     do_run = bool(getattr(args, "run", False))
     do_import_traces = bool(getattr(args, "import_traces", False))

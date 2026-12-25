@@ -19,6 +19,8 @@
     summary: null,
     presets: [],
     pricingCatalog: {},
+    serverCwd: "",
+    scanData: null,
     activeMobilePane: "stream",
   };
 
@@ -1360,6 +1362,351 @@
   const openUpload = () => { $("up-status").textContent = ""; $("modal-upload").classList.remove("hidden"); };
   $("btn-upload").addEventListener("click", openUpload);
   $("empty-open-upload").addEventListener("click", openUpload);
+
+  // Codebase Auto-Scan & Multi-Model Compare Modal
+  const _scanState = {
+    data: null,
+    selectedTraceIds: new Set(),
+    selectedTaskIds: new Set(),
+    selectedCandidates: new Set(),
+  };
+
+  function fmtKb(bytes) {
+    const b = Number(bytes || 0);
+    if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(1)} MB`;
+    if (b >= 1024) return `${(b / 1024).toFixed(1)} KB`;
+    return `${b} B`;
+  }
+
+  function _estimateSelectedCost() {
+    const d = _scanState.data;
+    if (!d) return;
+    const est = d.cost_estimate || {};
+    const maxRows = Math.max(0, Number($("scan-opt-max-rows")?.value || 25));
+    const selTraces = (d.traces || []).filter((t) => _scanState.selectedTraceIds.has(t.id));
+    const selTasks = (d.tasks || []).filter((tk) => _scanState.selectedTaskIds.has(tk.id));
+
+    let traceRows = 0;
+    let traceIn = 0;
+    let traceOut = 0;
+    for (const tr of selTraces) {
+      if (maxRows > 0 && tr.row_count > maxRows) {
+        const ratio = maxRows / Math.max(1, tr.row_count);
+        traceRows += maxRows;
+        traceIn += Math.round((tr.estimated_prompt_tokens || 0) * ratio);
+        traceOut += Math.round((tr.estimated_completion_tokens || 0) * ratio);
+      } else {
+        traceRows += tr.row_count || 0;
+        traceIn += tr.estimated_prompt_tokens || 0;
+        traceOut += tr.estimated_completion_tokens || 0;
+      }
+    }
+    const taskIn = selTasks.reduce((a, t) => a + (t.estimated_prompt_tokens || 0), 0);
+    const taskOut = selTasks.reduce((a, t) => a + (t.estimated_completion_tokens || 0), 0);
+
+    const totalTaskIn = Math.max(1, est.task_prompt_tokens || 0);
+    const totalTaskOut = Math.max(1, est.task_completion_tokens || 0);
+    const taskRatio = (est.task_count || 0) > 0
+      ? ((taskIn + taskOut) / Math.max(1, totalTaskIn + totalTaskOut))
+      : 0;
+    const totalTraceTok = Math.max(1, (est.trace_prompt_tokens || 0) + (est.trace_completion_tokens || 0));
+    const traceRatio = (est.trace_rows || 0) > 0
+      ? ((traceIn + traceOut) / totalTraceTok)
+      : 0;
+
+    const pBaseTasksUsd = Number((est.primary && est.primary.tasks_cost_usd) || 0);
+    const pEstUsd = selTasks.length > 0 ? pBaseTasksUsd * taskRatio : 0;
+
+    const candEstimates = (est.candidates || []).filter((c) => _scanState.selectedCandidates.has(c.label));
+    let candEstUsd = 0;
+    for (const ce of candEstimates) {
+      candEstUsd += (selTraces.length > 0 ? Number(ce.traces_cost_usd || 0) * traceRatio : 0);
+      candEstUsd += (selTasks.length > 0 ? Number(ce.tasks_cost_usd || 0) * taskRatio : 0);
+    }
+
+    const adHocModel = ($("scan-adhoc-model")?.value || "").trim();
+    const adHocUrl = ($("scan-adhoc-url")?.value || "").trim();
+    const extraCount = (adHocModel && adHocUrl) ? 1 : 0;
+    const selfCount = $("scan-opt-self-aa")?.checked ? 1 : 0;
+    const modelCount = _scanState.selectedCandidates.size + extraCount + selfCount;
+
+    const costEl = $("scan-cost-bar");
+    if (costEl) {
+      costEl.innerHTML = `
+        <div class="scan-cost-item">
+          <span class="mono-muted">Selected</span>
+          <strong>${selTraces.length} trace file(s) (${traceRows} rows) · ${selTasks.length} codebase task(s)</strong>
+        </div>
+        <div class="scan-cost-item">
+          <span class="mono-muted">Est. Primary (${esc((d.primary && d.primary.model) || "primary")})</span>
+          <strong class="${pEstUsd === 0 ? "accent-green" : ""}">${pEstUsd === 0 ? "$0.00 (traces only)" : `~${fmtUsd(pEstUsd)}`}</strong>
+        </div>
+        <div class="scan-cost-item">
+          <span class="mono-muted">Est. Candidates (${modelCount} model${modelCount === 1 ? "" : "s"})</span>
+          <strong>${candEstUsd === 0 ? "$0.00 (local / $0)" : `~${fmtUsd(candEstUsd)}`}</strong>
+        </div>`;
+    }
+
+    const runBtn = $("btn-scan-run");
+    if (runBtn) {
+      const canRun = (selTraces.length > 0 || selTasks.length > 0) && modelCount > 0;
+      runBtn.disabled = !canRun;
+      if (selTraces.length > 0 && selTasks.length === 0) {
+        runBtn.textContent = `Import ${traceRows} Trace Row(s) & Compare (${modelCount} Model${modelCount === 1 ? "" : "s"})`;
+      } else {
+        runBtn.textContent = `Import & Compare Selected (${selTraces.length + selTasks.length} Items · ${modelCount} Model${modelCount === 1 ? "" : "s"})`;
+      }
+    }
+  }
+
+  function renderScanResults(data) {
+    _scanState.data = data;
+    _scanState.selectedTraceIds = new Set((data.traces || []).map((t) => t.id));
+    _scanState.selectedTaskIds = new Set((data.tasks || []).map((tk) => tk.id));
+    _scanState.selectedCandidates = new Set((data.candidates || []).map((c) => c.label));
+
+    $("scan-empty-hint").classList.add("hidden");
+    $("scan-results").classList.remove("hidden");
+    $("scan-compare-output").classList.add("hidden");
+    $("scan-compare-output").innerHTML = "";
+
+    const traces = data.traces || [];
+    const tasks = data.tasks || [];
+    const cands = data.candidates || [];
+
+    $("scan-summary-bar").innerHTML = `
+      <span><strong>${esc(data.repo_name)}</strong> <span class="mono-muted">(${esc(data.repo_root)})</span></span>
+      <span class="mono-muted">${data.scanned_files_count} files scanned · ${traces.length} trace/session(s) · ${tasks.length} full-scale task(s)</span>`;
+
+    const trList = $("scan-traces-list");
+    if (!traces.length) {
+      trList.innerHTML = `<div class="scan-empty-row">No existing LLM traces or matching Claude Code / Codex sessions found for this directory.</div>`;
+    } else {
+      trList.innerHTML = traces.map((t) => `
+        <label class="scan-item-row">
+          <input type="checkbox" class="scan-trace-chk" data-trace-id="${esc(t.id)}" checked />
+          <span class="scan-badge source-${esc(t.source)}">${esc(t.source.replace(/_/g, " "))}</span>
+          <span class="scan-item-main">
+            <span class="scan-item-path">${esc(t.rel_path)}</span>
+            <span class="scan-item-sub">${t.row_count} rows · ${fmtKb(t.size_bytes)}${t.has_tools ? " · 🔧 tools" : ""}${t.models && t.models.length ? ` · ${esc(t.models.slice(0, 2).join(", "))}` : ""}</span>
+          </span>
+        </label>`).join("");
+      trList.querySelectorAll(".scan-trace-chk").forEach((chk) => {
+        chk.addEventListener("change", () => {
+          if (chk.checked) _scanState.selectedTraceIds.add(chk.dataset.traceId);
+          else _scanState.selectedTraceIds.delete(chk.dataset.traceId);
+          _estimateSelectedCost();
+        });
+      });
+    }
+
+    const tkList = $("scan-tasks-list");
+    if (!tasks.length) {
+      tkList.innerHTML = `<div class="scan-empty-row">No substantial codebase files or git diffs selected.</div>`;
+    } else {
+      tkList.innerHTML = tasks.map((tk) => `
+        <label class="scan-item-row">
+          <input type="checkbox" class="scan-task-chk" data-task-id="${esc(tk.id)}" checked />
+          <span class="scan-badge cat-${esc(tk.category)}">${esc(tk.category.replace(/_/g, " "))}</span>
+          <span class="scan-item-main">
+            <span class="scan-item-path">${esc(tk.rel_path)}</span>
+            <span class="scan-item-sub">${Number(tk.char_count || 0).toLocaleString()} chars (~${fmtTok(tk.estimated_prompt_tokens)} tok) · ${esc(tk.workflow_name)}</span>
+          </span>
+        </label>`).join("");
+      tkList.querySelectorAll(".scan-task-chk").forEach((chk) => {
+        chk.addEventListener("change", () => {
+          if (chk.checked) _scanState.selectedTaskIds.add(chk.dataset.taskId);
+          else _scanState.selectedTaskIds.delete(chk.dataset.taskId);
+          _estimateSelectedCost();
+        });
+      });
+    }
+
+    const cList = $("scan-candidates-list");
+    if (!cands.length) {
+      cList.innerHTML = `<div class="scan-empty-row">No candidate configured in quantserve.yaml — expand "+ Compare an additional model endpoint" below or open Configure.</div>`;
+    } else {
+      cList.innerHTML = cands.map((c) => `
+        <label class="scan-cand-chip">
+          <input type="checkbox" class="scan-cand-chk" data-cand-label="${esc(c.label)}" checked />
+          <span><strong>${esc(c.label)}</strong> <span class="mono-muted">(${esc(c.model)})</span></span>
+        </label>`).join("");
+      cList.querySelectorAll(".scan-cand-chk").forEach((chk) => {
+        chk.addEventListener("change", () => {
+          if (chk.checked) _scanState.selectedCandidates.add(chk.dataset.candLabel);
+          else _scanState.selectedCandidates.delete(chk.dataset.candLabel);
+          _estimateSelectedCost();
+        });
+      });
+    }
+
+    _estimateSelectedCost();
+  }
+
+  async function openScanModal() {
+    const modal = $("modal-scan");
+    if (!modal) return;
+    $("scan-status").textContent = "";
+    modal.classList.remove("hidden");
+    const pathEl = $("scan-path-input");
+    if (pathEl && !pathEl.value.trim()) {
+      try {
+        const cfg = await api("/api/config");
+        if (cfg.cwd) {
+          state.serverCwd = cfg.cwd;
+          pathEl.value = cfg.cwd;
+        }
+      } catch {}
+    }
+  }
+
+  if ($("btn-scan-repo")) $("btn-scan-repo").addEventListener("click", openScanModal);
+  if ($("empty-open-scan")) $("empty-open-scan").addEventListener("click", openScanModal);
+
+  if ($("btn-scan-discover")) {
+    $("btn-scan-discover").addEventListener("click", async () => {
+      const pathVal = ($("scan-path-input")?.value || "").trim();
+      $("scan-status").className = "status-msg";
+      $("scan-status").textContent = "Scanning repository files, git diffs & coding-agent sessions (0 API calls)…";
+      $("btn-scan-discover").disabled = true;
+      try {
+        const res = await api("/api/scan", {
+          method: "POST",
+          body: JSON.stringify({
+            path: pathVal || null,
+            include_traces: true,
+            include_agent_sessions: Boolean($("scan-opt-agent")?.checked),
+            include_code: Boolean($("scan-opt-code")?.checked),
+            max_rows_per_trace: Math.max(0, Number($("scan-opt-max-rows")?.value || 25)),
+          }),
+        });
+        if ($("scan-path-input") && res.repo_root) $("scan-path-input").value = res.repo_root;
+        renderScanResults(res);
+        $("scan-status").textContent = `Discovered ${(res.traces || []).length} trace/session(s) and ${(res.tasks || []).length} full-scale codebase task(s).`;
+      } catch (e) {
+        $("scan-status").className = "status-msg accent-red";
+        $("scan-status").textContent = `Error: ${e.message}`;
+      } finally {
+        $("btn-scan-discover").disabled = false;
+      }
+    });
+  }
+
+  if ($("btn-scan-traces-all")) {
+    $("btn-scan-traces-all").addEventListener("click", () => {
+      document.querySelectorAll(".scan-trace-chk").forEach((c) => { c.checked = true; _scanState.selectedTraceIds.add(c.dataset.traceId); });
+      _estimateSelectedCost();
+    });
+  }
+  if ($("btn-scan-traces-none")) {
+    $("btn-scan-traces-none").addEventListener("click", () => {
+      document.querySelectorAll(".scan-trace-chk").forEach((c) => { c.checked = false; });
+      _scanState.selectedTraceIds.clear();
+      _estimateSelectedCost();
+    });
+  }
+  if ($("btn-scan-tasks-all")) {
+    $("btn-scan-tasks-all").addEventListener("click", () => {
+      document.querySelectorAll(".scan-task-chk").forEach((c) => { c.checked = true; _scanState.selectedTaskIds.add(c.dataset.taskId); });
+      _estimateSelectedCost();
+    });
+  }
+  if ($("btn-scan-tasks-none")) {
+    $("btn-scan-tasks-none").addEventListener("click", () => {
+      document.querySelectorAll(".scan-task-chk").forEach((c) => { c.checked = false; });
+      _scanState.selectedTaskIds.clear();
+      _estimateSelectedCost();
+    });
+  }
+  ["scan-opt-max-rows", "scan-opt-self-aa", "scan-adhoc-url", "scan-adhoc-model"].forEach((id) => {
+    const el = $(id);
+    if (el) el.addEventListener("input", _estimateSelectedCost);
+    if (el) el.addEventListener("change", _estimateSelectedCost);
+  });
+
+  if ($("btn-scan-run")) {
+    $("btn-scan-run").addEventListener("click", async () => {
+      if (!_scanState.data) return;
+      const traceIds = Array.from(_scanState.selectedTraceIds);
+      const taskIds = Array.from(_scanState.selectedTaskIds);
+      const candLabels = Array.from(_scanState.selectedCandidates);
+      const adHoc = [];
+      const ahUrl = ($("scan-adhoc-url")?.value || "").trim();
+      const ahModel = ($("scan-adhoc-model")?.value || "").trim();
+      if (ahUrl && ahModel) {
+        const ahLabel = ($("scan-adhoc-label")?.value || "").trim() || ahModel;
+        adHoc.push({
+          label: ahLabel,
+          base_url: ahUrl,
+          model: ahModel,
+          api_key_env: ($("scan-adhoc-env")?.value || "").trim(),
+        });
+        candLabels.push(ahLabel);
+      }
+
+      $("btn-scan-run").disabled = true;
+      $("scan-status").className = "status-msg";
+      $("scan-status").textContent = "Running Primary baseline & replaying across selected candidate model(s)…";
+      try {
+        const res = await api("/api/scan/run", {
+          method: "POST",
+          body: JSON.stringify({
+            scan_id: _scanState.data.scan_id,
+            repo_path: _scanState.data.repo_root,
+            trace_ids: traceIds,
+            task_ids: taskIds,
+            candidate_labels: candLabels,
+            ad_hoc_candidates: adHoc,
+            max_rows_per_trace: Math.max(0, Number($("scan-opt-max-rows")?.value || 25)),
+            include_self_baseline: Boolean($("scan-opt-self-aa")?.checked),
+          }),
+        });
+        const cmps = res.comparisons || [];
+        const outEl = $("scan-compare-output");
+        if (outEl) {
+          outEl.classList.remove("hidden");
+          outEl.innerHTML = `
+            <div class="scan-compare-head">
+              <strong>Multi-Model Comparison Complete</strong>
+              <span class="mono-muted">${res.imported_trace_rows || 0} trace row(s) + ${res.primary_captured || 0} codebase task(s)</span>
+            </div>
+            <div class="scan-compare-cards">
+              ${cmps.map((c) => `
+                <div class="scan-cmp-card">
+                  <div class="scan-cmp-top">
+                    <strong>${esc(c.candidate)}</strong>
+                    <span class="verdict-pill ${c.verdict === "READY_TO_SWITCH" ? "ok" : (c.verdict === "DO_NOT_SWITCH" ? "bad" : "warn")}">${esc(String(c.verdict || "").replace(/_/g, " "))}</span>
+                  </div>
+                  <div class="scan-cmp-metrics">
+                    <span>Parity: <strong>${Number(c.parity_pct || 0).toFixed(1)}%</strong> (${c.matched}/${c.compared})</span>
+                    <span>Savings: <strong class="accent-green">${fmtUsd(c.est_monthly_savings_usd)}/mo</strong></span>
+                    <span>Split Ready: <strong>${c.ready_workflows || 0}</strong></span>
+                  </div>
+                  <button type="button" class="btn btn-sm btn-secondary scan-inspect-cand-btn" data-cand="${esc(c.candidate)}">Inspect Side-by-Side Diffs →</button>
+                </div>`).join("")}
+            </div>`;
+          outEl.querySelectorAll(".scan-inspect-cand-btn").forEach((btn) => {
+            btn.addEventListener("click", async () => {
+              state.candidate = btn.dataset.cand;
+              state.selectedId = null;
+              $("modal-scan").classList.add("hidden");
+              await refreshAll();
+            });
+          });
+          outEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+        if (res.active_candidate) state.candidate = res.active_candidate;
+        $("scan-status").textContent = `Done: compared ${res.total_captures_added || 0} item(s) across ${cmps.length} model(s).`;
+        showToast(`Codebase scan complete: ${res.total_captures_added || 0} capture(s) across ${cmps.length} model(s)`);
+        await refreshAll();
+      } catch (e) {
+        $("scan-status").className = "status-msg accent-red";
+        $("scan-status").textContent = `Error: ${e.message}`;
+      } finally {
+        _estimateSelectedCost();
+      }
+    });
+  }
 
   async function handleFileUpload(file) {
     if (!file) return;

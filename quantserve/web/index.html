@@ -4,6 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>QuantServe — Shadow Diff &amp; Migration Studio</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%230ea5e9'/><text x='16' y='21' font-family='sans-serif' font-size='14' font-weight='700' text-anchor='middle' fill='%23020617'>QS</text></svg>" />
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
 <body>
@@ -31,6 +32,7 @@
 
       <div class="topbar-actions">
         <button id="btn-playground" class="btn btn-secondary">Playground</button>
+        <button id="btn-scan-repo" class="btn btn-secondary">Scan Repo</button>
         <button id="btn-upload" class="btn btn-secondary">Upload Logs</button>
         <button id="btn-config" class="btn btn-secondary">Configure</button>
         <button id="btn-demo" class="btn btn-primary">Load Demo</button>
@@ -127,10 +129,11 @@
 
         <div class="empty-card">
           <div class="step-num">2</div>
-          <h3>Test a Prompt or Drop Logs</h3>
-          <p>No code required. Try a live side-by-side prompt in the Playground or drop your existing <code>.jsonl</code> / <code>.csv</code> logs.</p>
+          <h3>Scan a Codebase or Drop Logs</h3>
+          <p>Point QuantServe at any local repo to auto-fetch traces, Claude Code / Codex sessions, and full-scale repo files—or drop <code>.jsonl</code> / <code>.csv</code> logs.</p>
           <div class="btn-group-col">
-            <button id="empty-open-playground" class="btn btn-secondary btn-full">Open Side-by-Side Playground</button>
+            <button id="empty-open-scan" class="btn btn-secondary btn-full">Auto-Scan Local Codebase</button>
+            <button id="empty-open-playground" class="btn btn-ghost btn-full">Open Side-by-Side Playground</button>
             <button id="empty-open-upload" class="btn btn-ghost btn-full">Drag &amp; Drop JSONL / CSV Logs</button>
           </div>
         </div>
@@ -424,6 +427,89 @@
       </div>
       <div class="modal-foot">
         <button class="btn btn-ghost" data-close="modal-upload">Close</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Scan Repo Modal (Codebase Auto-Scan & Multi-Model Compare) -->
+  <div id="modal-scan" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="scan-title">
+    <div class="modal-card modal-scan-card">
+      <div class="modal-head">
+        <h2 id="scan-title">Scan Codebase — Auto-Fetch Traces &amp; Full-Scale Benchmarks</h2>
+        <button class="modal-close" data-close="modal-scan" aria-label="Close">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="scan-path-bar">
+          <input id="scan-path-input" type="text" placeholder="/path/to/your/repository" aria-label="Local repository path" />
+          <button id="btn-scan-discover" type="button" class="btn btn-primary">Scan Codebase</button>
+        </div>
+        <div class="scan-options-row">
+          <label class="checkbox-row"><input id="scan-opt-agent" type="checkbox" checked /> Claude Code &amp; Codex sessions ($0 Primary)</label>
+          <label class="checkbox-row"><input id="scan-opt-code" type="checkbox" checked /> Full codebase files, schemas &amp; git diffs</label>
+          <label class="scan-inline-num">Max rows/trace <input id="scan-opt-max-rows" type="number" min="0" max="500" step="5" value="25" /></label>
+        </div>
+
+        <div id="scan-empty-hint" class="scan-empty-hint">
+          Click <strong>Scan Codebase</strong> to inspect files locally (<strong>0 API calls</strong>). QuantServe respects <code>.gitignore</code> and automatically skips <code>.env*</code>, credentials, lockfiles, and binaries.
+        </div>
+
+        <div id="scan-results" class="scan-results hidden">
+          <div id="scan-summary-bar" class="scan-summary-bar"></div>
+
+          <div class="scan-section">
+            <div class="scan-section-head">
+              <div>
+                <strong>Mode 1 · Discovered Traces &amp; Coding-Agent Sessions</strong>
+                <span class="scan-pill ok">$0 Primary</span>
+              </div>
+              <div class="scan-section-actions">
+                <button id="btn-scan-traces-all" type="button" class="btn btn-sm btn-ghost">Select All</button>
+                <button id="btn-scan-traces-none" type="button" class="btn btn-sm btn-ghost">None</button>
+              </div>
+            </div>
+            <div id="scan-traces-list" class="scan-checklist"></div>
+          </div>
+
+          <div class="scan-section">
+            <div class="scan-section-head">
+              <div>
+                <strong>Mode 2 · Full-Scale Codebase Files, Schemas &amp; Git Diffs</strong>
+                <span class="scan-pill accent">Live Primary → Candidates</span>
+              </div>
+              <div class="scan-section-actions">
+                <button id="btn-scan-tasks-all" type="button" class="btn btn-sm btn-ghost">Select All</button>
+                <button id="btn-scan-tasks-none" type="button" class="btn btn-sm btn-ghost">None</button>
+              </div>
+            </div>
+            <div id="scan-tasks-list" class="scan-checklist"></div>
+          </div>
+
+          <div class="scan-section">
+            <div class="scan-section-head">
+              <strong>Models to Compare</strong>
+              <label class="checkbox-row" style="font-size:12px;"><input id="scan-opt-self-aa" type="checkbox" /> Include Primary (Self A/A)</label>
+            </div>
+            <div id="scan-candidates-list" class="scan-candidates-grid"></div>
+            <details class="scan-adhoc-box">
+              <summary>+ Compare an additional model endpoint (optional)</summary>
+              <div class="scan-adhoc-grid">
+                <input id="scan-adhoc-label" type="text" placeholder="Label (e.g. DeepSeek V3)" />
+                <input id="scan-adhoc-url" type="text" placeholder="Base URL (e.g. https://api.deepseek.com/v1)" />
+                <input id="scan-adhoc-model" type="text" placeholder="Model ID (e.g. deepseek-chat)" />
+                <input id="scan-adhoc-env" type="text" placeholder="API Key Env (e.g. DEEPSEEK_API_KEY)" />
+              </div>
+            </details>
+          </div>
+
+          <div id="scan-cost-bar" class="scan-cost-bar"></div>
+          <div id="scan-compare-output" class="scan-compare-output hidden"></div>
+        </div>
+
+        <div id="scan-status" class="status-msg"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" data-close="modal-scan">Close</button>
+        <button id="btn-scan-run" type="button" class="btn btn-primary" disabled>Import &amp; Compare Selected</button>
       </div>
     </div>
   </div>

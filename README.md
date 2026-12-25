@@ -168,6 +168,31 @@ quantserve split --disable
 
 ---
 
+## Codebase Auto-Scan & Multi-Model Compare
+
+Don't want to hand-hunt scattered log files or write synthetic benchmark scripts? Point QuantServe at any local repository directory (**Scan Repo** in Studio, or `quantserve scan`) to automatically fetch everything relevant and compare multiple candidate models side-by-side:
+
+<div align="center">
+<img src="docs/assets/repo-scan.png" alt="QuantServe Scan Codebase modal showing Mode 1 discovered traces ($0 Primary), Mode 2 full-scale codebase files and git diffs, multi-model selector, pre-run cost preview, and side-by-side multi-model comparison results" width="100%" />
+</div>
+
+- **Mode 1 — Existing LLM Traces & Coding-Agent Sessions (`$0` Primary Cost):** Automatically discovers valid `.jsonl`, `.json`, and `.csv` traces inside your repo **plus** matching **Claude Code** sessions (`~/.claude/projects/`) and **OpenAI Codex** rollouts (`~/.codex/sessions/`) whose `cwd` belongs to the repo — while skipping non-LLM configs, lockfiles, `.gitignore` entries, `.env*`, and secrets.
+- **Mode 2 — Full-Scale Codebase Files, Schemas & Git Diffs:** Fetches substantial real repo files (OpenAPI/JSON schemas, manifests & CI workflows, multi-file `git show` commit diffs, structured JSON/YAML configs, and core source modules up to 7.5 KB each — never tiny stubs) and synthesizes full-depth structured-output & 6-tool coding-agent tasks with crisp workflow fingerprints.
+- **Pre-Run Token & Cost Preview + Multi-Model Picker:** Preview exact Primary and per-Candidate USD estimates *before* calling any API, select multiple candidates (plus optional Primary A/A baseline), and inspect side-by-side diffs & Workflow Split readiness in one click.
+
+```bash
+# Dry-run scan (0 API calls): list traces, sessions, full-scale repo tasks & exact cost estimate
+quantserve scan .
+
+# Mode 1 ($0 Primary): import discovered traces + Claude Code/Codex sessions & replay across models
+quantserve scan . --import-traces
+
+# Mode 1 + Mode 2: full codebase multi-model comparison across all configured candidates
+quantserve scan . --run --candidates "DeepSeek V3,Local Ollama"
+```
+
+---
+
 ## Zero-Code Configure & Gradual Canary Rollout
 
 No hand-editing YAML unless you want to. Click **Configure** in the Web Studio to auto-scan local servers (**Ollama, vLLM, SGLang, llama.cpp**), pick 1-click cloud presets (**OpenAI, Anthropic, DeepSeek, Groq, OpenRouter, Together, Fireworks**), verify connectivity, and tune your rollout safely:

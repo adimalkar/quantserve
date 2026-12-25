@@ -23,7 +23,9 @@ from quantserve.shadow.repo_scanner import (
     discover_repo_artifacts,
     discover_repo_traces,
     estimate_scan_costs,
+    run_codebase_scan_comparison,
     scan_codebase,
+    serialize_scan_result,
     validate_repo_root,
 )
 from quantserve.shadow.sdk import ShadowClient, shadow
@@ -53,7 +55,9 @@ __all__ = [
     "discover_repo_artifacts",
     "discover_repo_traces",
     "estimate_scan_costs",
+    "run_codebase_scan_comparison",
     "scan_codebase",
+    "serialize_scan_result",
     "validate_repo_root",
     "ShadowClient",
     "shadow",

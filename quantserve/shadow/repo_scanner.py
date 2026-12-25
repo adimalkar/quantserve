@@ -12,6 +12,7 @@ Points QuantServe at any local codebase directory and automatically:
 """
 from __future__ import annotations
 
+import asyncio
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import fnmatch
@@ -21,12 +22,16 @@ import os
 from pathlib import Path
 import re
 import subprocess
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+import uuid
 
 from quantserve.shadow.config import (
     EndpointTarget,
+    ShadowConfig,
     estimate_cost_usd,
     lookup_model_pricing,
+    normalize_v1_url,
+    redact_payload,
 )
 from quantserve.shadow.log_importer import parse_uploaded_logs_universal
 from quantserve.shadow.workflow_split import fingerprint_workflow
@@ -1841,6 +1846,7 @@ def scan_codebase(
     )
 
     return {
+        "scan_id": f"scan_{uuid.uuid4().hex[:12]}",
         "repo_root": str(repo_root),
         "repo_name": repo_root.name,
         "scanned_files_count": len(repo_files),
@@ -1848,4 +1854,305 @@ def scan_codebase(
         "artifacts": artifacts,
         "tasks": tasks,
         "cost_estimate": cost_estimate,
+    }
+
+
+def serialize_scan_result(
+    scan_result: Dict[str, Any],
+    *,
+    primary: Optional[EndpointTarget] = None,
+    candidates: Optional[Sequence[EndpointTarget]] = None,
+) -> Dict[str, Any]:
+    """Convert a `scan_codebase()` result into a JSON-safe payload for REST API & CLI output."""
+    traces: Sequence[DiscoveredTrace] = scan_result.get("traces") or []
+    artifacts: Sequence[DiscoveredArtifact] = scan_result.get("artifacts") or []
+    tasks: Sequence[SynthesizedBenchmarkTask] = scan_result.get("tasks") or []
+    return {
+        "scan_id": scan_result.get("scan_id"),
+        "repo_root": scan_result.get("repo_root"),
+        "repo_name": scan_result.get("repo_name"),
+        "scanned_files_count": int(scan_result.get("scanned_files_count") or 0),
+        "traces": [t.to_dict() for t in traces],
+        "artifacts": [a.to_summary_dict() for a in artifacts],
+        "tasks": [tk.to_summary_dict() for tk in tasks],
+        "cost_estimate": scan_result.get("cost_estimate") or {},
+        "primary": {
+            "label": primary.label,
+            "model": primary.model,
+            "base_url": primary.base_url,
+        }
+        if primary is not None
+        else None,
+        "candidates": [
+            {
+                "label": c.label,
+                "model": c.model,
+                "base_url": c.base_url,
+            }
+            for c in (candidates or [])
+        ],
+    }
+
+
+async def run_codebase_scan_comparison(
+    *,
+    store: Any,
+    config: ShadowConfig,
+    scan_result: Dict[str, Any],
+    trace_ids: Optional[Sequence[str]] = None,
+    task_ids: Optional[Sequence[str]] = None,
+    candidate_labels: Optional[Sequence[str]] = None,
+    extra_candidates: Optional[Sequence[EndpointTarget]] = None,
+    max_rows_per_trace: int = 25,
+    include_self_baseline: bool = False,
+    use_cache: Optional[bool] = None,
+    circuit_breaker: Optional[Any] = None,
+    on_start: Optional[Callable[[List[str]], None]] = None,
+    on_progress: Optional[Callable[[int, int, str, Dict[str, Any]], None]] = None,
+) -> Dict[str, Any]:
+    """Execute selected Mode 1 traces ($0 Primary) and Mode 2 codebase tasks across 1+ candidates.
+
+    Security note: `trace_ids` and `task_ids` are resolved strictly against the server-validated
+    `scan_result` objects; raw client paths are never opened directly.
+    """
+    from quantserve.shadow.replay import call_candidate_once, replay_captures
+    from quantserve.shadow.store import SELF_BASELINE_LABEL
+
+    all_traces: List[DiscoveredTrace] = list(scan_result.get("traces") or [])
+    all_tasks: List[SynthesizedBenchmarkTask] = list(scan_result.get("tasks") or [])
+    trace_map = {t.id: t for t in all_traces}
+    task_map = {tk.id: tk for tk in all_tasks}
+
+    selected_traces: List[DiscoveredTrace] = (
+        [trace_map[tid] for tid in trace_ids if tid in trace_map]
+        if trace_ids is not None
+        else []
+    )
+    selected_tasks: List[SynthesizedBenchmarkTask] = (
+        [task_map[tid] for tid in task_ids if tid in task_map]
+        if task_ids is not None
+        else []
+    )
+
+    if not selected_traces and not selected_tasks:
+        raise ValueError("Select at least one trace file or codebase benchmark task to run.")
+
+    # Resolve target candidates (configured + any extra ad-hoc candidates)
+    pool: List[EndpointTarget] = list(config.candidates)
+    existing_labels = {c.label for c in pool}
+    for ec in (extra_candidates or []):
+        if ec.label not in existing_labels:
+            pool.append(ec)
+            existing_labels.add(ec.label)
+
+    if candidate_labels is not None:
+        want_labels = [str(lbl).strip() for lbl in candidate_labels if str(lbl).strip()]
+        if not want_labels or want_labels == ["all"]:
+            target_candidates = list(pool)
+        else:
+            want_set = set(want_labels)
+            target_candidates = [c for c in pool if c.label in want_set or c.model in want_set]
+    else:
+        target_candidates = list(pool)
+
+    if include_self_baseline:
+        self_cand = config.primary.model_copy(update={"label": SELF_BASELINE_LABEL})
+        if all(c.label != SELF_BASELINE_LABEL for c in target_candidates):
+            target_candidates.append(self_cand)
+
+    eff_use_cache = config.use_cache if use_cache is None else bool(use_cache)
+    capture_ids: List[str] = []
+    imported_trace_files = 0
+    imported_trace_rows = 0
+    trace_warnings: List[str] = []
+
+    # --- Mode 1: Import selected traces / agent sessions ($0 Primary cost) ---
+    for tr in selected_traces:
+        tr_path = Path(tr.path)
+        if not tr_path.is_file():
+            trace_warnings.append(f"Skipped missing trace file: {tr.rel_path}")
+            continue
+        try:
+            raw_text = tr_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError as exc:
+            trace_warnings.append(f"Failed reading {tr.rel_path}: {exc}")
+            continue
+        rows, _warns = parse_uploaded_logs_universal(raw_text, filename=tr_path.name)
+        if not rows:
+            continue
+        if max_rows_per_trace > 0 and len(rows) > max_rows_per_trace:
+            rows = rows[:max_rows_per_trace]
+        imported_trace_files += 1
+        for idx, row in enumerate(rows, start=1):
+            p_tok = int(row.get("primary_prompt_tokens") or 0)
+            c_tok = int(row.get("primary_completion_tokens") or 0)
+            if row.get("primary_cost_usd") is not None:
+                p_cost = float(row["primary_cost_usd"])
+            elif p_tok > 0 or c_tok > 0:
+                p_cost = estimate_cost_usd(row["primary_model"], "https://api.openai.com/v1", p_tok, c_tok)
+            else:
+                p_cost = 0.0
+            raw_id = row.get("id")
+            cap_id = str(raw_id) if raw_id else f"{tr.id}_{idx}"
+            cid = store.insert_capture(
+                capture_id=cap_id,
+                session_tag="repo_scan_trace",
+                session_id=row.get("session_id"),
+                primary_label=row["primary_model"],
+                primary_url=f"scan://{tr.source}/{tr.rel_path}",
+                primary_model=row["primary_model"],
+                messages=redact_payload(row["messages"]) if config.redact_pii else row["messages"],
+                tools=row.get("tools"),
+                temperature=row.get("temperature"),
+                extra_params=row.get("extra_params"),
+                primary_content=redact_payload(row["expected_content"]) if config.redact_pii else row["expected_content"],
+                primary_tool_calls=(
+                    redact_payload(row.get("expected_tool_calls"))
+                    if config.redact_pii
+                    else row.get("expected_tool_calls")
+                ),
+                primary_e2e_ms=row.get("primary_e2e_ms"),
+                primary_prompt_tokens=p_tok,
+                primary_completion_tokens=c_tok,
+                primary_cost_usd=p_cost,
+            )
+            capture_ids.append(cid)
+            imported_trace_rows += 1
+
+    # --- Mode 2: Run Primary once on each selected full-scale codebase task ---
+    primary_captured = 0
+    primary_errors: List[Dict[str, str]] = []
+    if selected_tasks:
+        p_sem = asyncio.Semaphore(config.primary.resolved_max_concurrency())
+
+        async def _capture_task_primary(task: SynthesizedBenchmarkTask) -> Optional[str]:
+            async with p_sem:
+                res = await call_candidate_once(
+                    target=config.primary,
+                    messages=task.messages,
+                    store=store,
+                    tools=task.tools,
+                    temperature=0.0,
+                    max_tokens=task.max_tokens,
+                    use_cache=eff_use_cache,
+                    max_daily_spend_usd=1e9,  # User-confirmed primary baseline capture
+                    timeout_s=config.candidate_timeout_s,
+                    redact_pii=config.redact_pii,
+                    extra_params=task.extra_params,
+                )
+            if not res.get("ok"):
+                primary_errors.append(
+                    {
+                        "task_id": task.id,
+                        "title": task.title,
+                        "error": str(res.get("error") or f"HTTP {res.get('status')}"),
+                    }
+                )
+                return None
+            cid = store.insert_capture(
+                capture_id=f"scan_{task.id}",
+                session_tag="repo_scan_code",
+                primary_label=config.primary.label,
+                primary_url=normalize_v1_url(config.primary.base_url),
+                primary_model=config.primary.model,
+                messages=redact_payload(task.messages) if config.redact_pii else task.messages,
+                tools=task.tools,
+                temperature=0.0,
+                extra_params=task.extra_params,
+                primary_content=redact_payload(res["content"]) if config.redact_pii else res["content"],
+                primary_tool_calls=redact_payload(res["tool_calls"]) if config.redact_pii else res["tool_calls"],
+                primary_ttft_ms=res.get("ttft_ms"),
+                primary_e2e_ms=res.get("e2e_ms"),
+                primary_prompt_tokens=int(res.get("prompt_tokens") or 0),
+                primary_completion_tokens=int(res.get("completion_tokens") or 0),
+                primary_cost_usd=float(res.get("cost_usd") or 0.0),
+                streamed=False,
+            )
+            return cid
+
+        primary_cids = await asyncio.gather(*(_capture_task_primary(tk) for tk in selected_tasks))
+        for cid in primary_cids:
+            if cid:
+                capture_ids.append(cid)
+                primary_captured += 1
+
+    # --- Replay ALL captured items across ALL selected Candidate models in parallel ---
+    comparisons: List[Dict[str, Any]] = []
+    if capture_ids and target_candidates:
+        async def _run_candidate(cand: EndpointTarget) -> Dict[str, Any]:
+            is_self = cand.label == SELF_BASELINE_LABEL
+            rep = await replay_captures(
+                store=store,
+                config=config,
+                candidate=cand,
+                only_diverged=False,
+                use_cache=False if is_self else eff_use_cache,
+                on_start=on_start,
+                on_progress=on_progress,
+                circuit_breaker=circuit_breaker,
+                capture_ids=capture_ids,
+            )
+            summ = rep.get("summary") or {}
+            wf = store.get_workflow_breakdown(
+                candidate_label=cand.label,
+                monthly_volume=config.monthly_request_volume,
+                split_config=config.workflow_split,
+            )
+            return {
+                "candidate": cand.label,
+                "model": cand.model,
+                "base_url": cand.base_url,
+                "is_self_baseline": is_self,
+                "replayed": int(rep.get("replayed") or 0),
+                "cache_hits": int(rep.get("cache_hits") or 0),
+                "verdict": summ.get("verdict", "NO_DATA"),
+                "parity_pct": float(summ.get("parity_pct") or 0.0),
+                "matched": int(summ.get("matched") or 0),
+                "compared": int(summ.get("compared") or 0),
+                "diverged": int(summ.get("diverged") or 0),
+                "needs_review": int(summ.get("needs_review") or 0),
+                "errors": int(summ.get("errors") or 0),
+                "incompatible": int(summ.get("incompatible") or 0),
+                "primary_p95_ms": summ.get("primary_p95_ms"),
+                "candidate_p95_ms": summ.get("candidate_p95_ms"),
+                "est_monthly_savings_usd": float(summ.get("est_monthly_savings_usd") or 0.0),
+                "savings_pct": float(summ.get("savings_pct") or 0.0),
+                "ready_workflows": int(wf.get("ready_count") or 0),
+                "ready_monthly_savings_usd": float(wf.get("ready_monthly_savings_usd") or 0.0),
+            }
+
+        comparisons = list(await asyncio.gather(*(_run_candidate(c) for c in target_candidates)))
+        comparisons.sort(
+            key=lambda item: (item["is_self_baseline"], -item["parity_pct"], -item["est_monthly_savings_usd"])
+        )
+
+    best_cand = next((c["candidate"] for c in comparisons if not c["is_self_baseline"]), None)
+    if best_cand is None and comparisons:
+        best_cand = comparisons[0]["candidate"]
+
+    workflows = (
+        store.get_workflow_breakdown(
+            candidate_label=best_cand,
+            monthly_volume=config.monthly_request_volume,
+            split_config=config.workflow_split,
+        )
+        if best_cand
+        else None
+    )
+
+    return {
+        "ok": True,
+        "repo_root": scan_result.get("repo_root"),
+        "repo_name": scan_result.get("repo_name"),
+        "imported_trace_files": imported_trace_files,
+        "imported_trace_rows": imported_trace_rows,
+        "executed_tasks": len(selected_tasks),
+        "primary_captured": primary_captured,
+        "primary_errors": primary_errors,
+        "trace_warnings": trace_warnings,
+        "total_captures_added": len(capture_ids),
+        "capture_ids": capture_ids,
+        "active_candidate": best_cand,
+        "comparisons": comparisons,
+        "workflows": workflows,
     }

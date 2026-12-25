@@ -64,6 +64,11 @@ from quantserve.shadow.replay import (
     parse_uploaded_logs_with_errors,
     replay_captures,
 )
+from quantserve.shadow.repo_scanner import (
+    run_codebase_scan_comparison,
+    scan_codebase,
+    serialize_scan_result,
+)
 from quantserve.shadow.store import CaptureStore, extract_forwarded_request_params, make_cache_key
 from quantserve.shadow.token_saver import (
     LoopGuard,
@@ -312,6 +317,7 @@ class ShadowServerState:
         self.sse_clients: Set[asyncio.Queue[Optional[str]]] = set()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._queued_captures: List[str] = []
+        self._scan_cache: Dict[str, Dict[str, Any]] = {}
         self.store.clear_stale_shadow_queue()
 
     def spawn_shadow(self, capture_id: str, coro: Any) -> asyncio.Task[Any]:
@@ -2658,6 +2664,7 @@ def create_shadow_app(
                 "config": state.config.model_dump(mode="json"),
                 "presets": PROVIDER_PRESETS,
                 "pricing_catalog": {k: [v[0], v[1]] for k, v in MODEL_PRICING_PER_1M.items()},
+                "cwd": str(Path.cwd().resolve()),
             }
         )
 
@@ -3174,6 +3181,175 @@ def create_shadow_app(
             }
         )
 
+    async def api_scan(request: web.Request) -> web.Response:
+        """Read-only Codebase Auto-Scan: discovers Mode 1 traces/sessions & Mode 2 full-scale repo tasks ($0 LLM calls)."""
+        try:
+            body = await request.json() if request.can_read_body else {}
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "Scan payload must be a JSON object"}, status=400)
+
+        raw_path = str(body.get("path") or "").strip() or str(Path.cwd().resolve())
+        include_traces = bool(body.get("include_traces", True))
+        include_agent_sessions = bool(body.get("include_agent_sessions", True))
+        include_code = bool(body.get("include_code", True))
+        max_files = min(60, max(1, int(body.get("max_files", 24))))
+        max_git_commits = min(20, max(0, int(body.get("max_git_commits", 6))))
+        max_rows_per_trace = max(0, int(body.get("max_rows_per_trace", 25)))
+
+        try:
+            scan_res = await asyncio.to_thread(
+                scan_codebase,
+                raw_path,
+                primary=state.config.primary,
+                candidates=state.config.candidates,
+                include_traces=include_traces,
+                include_agent_sessions=include_agent_sessions,
+                include_code=include_code,
+                max_files=max_files,
+                max_git_commits=max_git_commits,
+                max_rows_per_trace=max_rows_per_trace or None,
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        except Exception as exc:
+            return web.json_response({"error": f"Codebase scan failed: {exc}"}, status=500)
+
+        scan_id = str(scan_res["scan_id"])
+        state._scan_cache[scan_id] = scan_res
+        while len(state._scan_cache) > 8:
+            oldest_key = next(iter(state._scan_cache))
+            state._scan_cache.pop(oldest_key, None)
+
+        payload = serialize_scan_result(
+            scan_res,
+            primary=state.config.primary,
+            candidates=state.config.candidates,
+        )
+        return web.json_response({"ok": True, "default_cwd": str(Path.cwd().resolve()), **payload})
+
+    async def api_scan_run(request: web.Request) -> web.Response:
+        """Import selected Mode 1 traces ($0 Primary) and/or run Mode 2 full-scale repo tasks across 1+ candidates."""
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "Scan run payload must be a JSON object"}, status=400)
+
+        scan_id = str(body.get("scan_id") or "").strip()
+        scan_res = state._scan_cache.get(scan_id) if scan_id else None
+        if scan_res is None:
+            raw_path = str(body.get("repo_path") or body.get("path") or "").strip()
+            if not raw_path:
+                return web.json_response({"error": "scan_id (or repo_path) is required"}, status=400)
+            try:
+                scan_res = await asyncio.to_thread(
+                    scan_codebase,
+                    raw_path,
+                    primary=state.config.primary,
+                    candidates=state.config.candidates,
+                    include_traces=bool(body.get("include_traces", True)),
+                    include_agent_sessions=bool(body.get("include_agent_sessions", True)),
+                    include_code=bool(body.get("include_code", True)),
+                    max_files=min(60, max(1, int(body.get("max_files", 24)))),
+                    max_git_commits=min(20, max(0, int(body.get("max_git_commits", 6)))),
+                )
+            except ValueError as exc:
+                return web.json_response({"error": str(exc)}, status=400)
+
+        trace_ids = body.get("trace_ids")
+        task_ids = body.get("task_ids")
+        if trace_ids is not None and not isinstance(trace_ids, list):
+            return web.json_response({"error": "trace_ids must be a list of trace IDs"}, status=400)
+        if task_ids is not None and not isinstance(task_ids, list):
+            return web.json_response({"error": "task_ids must be a list of task IDs"}, status=400)
+
+        candidate_labels = body.get("candidate_labels")
+        if candidate_labels is not None and not isinstance(candidate_labels, list):
+            return web.json_response({"error": "candidate_labels must be a list"}, status=400)
+
+        extra_candidates: List[EndpointTarget] = []
+        raw_extra = body.get("ad_hoc_candidates") or []
+        if isinstance(raw_extra, list):
+            for item in raw_extra[:8]:
+                if not isinstance(item, dict):
+                    continue
+                b_url = str(item.get("base_url") or "").strip()
+                mdl = str(item.get("model") or "").strip()
+                if not b_url or not mdl:
+                    continue
+                parsed = urlparse(b_url)
+                if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+                    return web.json_response({"error": f"Invalid candidate base_url: {b_url}"}, status=400)
+                env_name = str(item.get("api_key_env") or "").strip()
+                env_err = _validate_api_key_env_name(env_name)
+                if env_err:
+                    return web.json_response({"error": env_err}, status=400)
+                extra_candidates.append(
+                    EndpointTarget(
+                        label=str(item.get("label") or mdl).strip(),
+                        base_url=b_url,
+                        model=mdl,
+                        api_key_env=env_name,
+                        api_key=item.get("api_key"),
+                    )
+                )
+
+        max_rows_per_trace = max(0, int(body.get("max_rows_per_trace", 25)))
+        include_self_baseline = bool(body.get("include_self_baseline", False))
+        use_cache = body.get("use_cache")
+
+        tracked_ids: List[str] = []
+
+        def _track_start(cids: List[str]) -> None:
+            for qid in cids:
+                if qid not in tracked_ids:
+                    tracked_ids.append(qid)
+                if qid not in state._queued_captures:
+                    state._queued_captures.append(qid)
+                state.store.enqueue_shadow(qid)
+            state.notify_ui("queue")
+
+        def _track_done(_done: int, _total: int, qid: str, _outcome: Dict[str, Any]) -> None:
+            try:
+                state._queued_captures.remove(qid)
+            except ValueError:
+                pass
+            state.store.dequeue_shadow(qid)
+            state.notify_ui("queue")
+
+        try:
+            res = await run_codebase_scan_comparison(
+                store=state.store,
+                config=state.config,
+                scan_result=scan_res,
+                trace_ids=[str(x) for x in trace_ids] if trace_ids is not None else [],
+                task_ids=[str(x) for x in task_ids] if task_ids is not None else [],
+                candidate_labels=[str(x) for x in candidate_labels] if candidate_labels is not None else None,
+                extra_candidates=extra_candidates,
+                max_rows_per_trace=max_rows_per_trace,
+                include_self_baseline=include_self_baseline,
+                use_cache=use_cache,
+                circuit_breaker=state.circuit_breaker,
+                on_start=_track_start,
+                on_progress=_track_done,
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        finally:
+            for qid in tracked_ids:
+                if qid in state._queued_captures:
+                    try:
+                        state._queued_captures.remove(qid)
+                    except ValueError:
+                        pass
+                state.store.dequeue_shadow(qid)
+            state.notify_ui("summary")
+
+        return web.json_response(res)
+
     async def api_demo(_request: web.Request) -> web.Response:
         info = load_demo_dataset(state.store)
         return web.json_response({"ok": True, **info})
@@ -3257,6 +3433,8 @@ def create_shadow_app(
     app.router.add_get("/api/discover", api_discover)
     app.router.add_post("/api/playground", api_playground)
     app.router.add_post("/api/upload", api_upload)
+    app.router.add_post("/api/scan", api_scan)
+    app.router.add_post("/api/scan/run", api_scan_run)
     app.router.add_post("/api/replay", api_replay)
     app.router.add_post("/api/baseline", api_baseline)
     app.router.add_post("/api/judge", api_judge)

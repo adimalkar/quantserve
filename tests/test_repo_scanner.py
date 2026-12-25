@@ -635,3 +635,259 @@ def test_real_quantserve_repo_scan_smoke() -> None:
     assert any(t.char_count >= 2000 for t in non_agent_tasks)
     # No secrets ever included
     assert all(".env" not in a.rel_path for a in result["artifacts"])
+
+
+@pytest.mark.asyncio
+async def test_api_scan_and_multi_candidate_run_end_to_end(tmp_path: Path) -> None:
+    """End-to-end HTTP test: POST /api/scan -> POST /api/scan/run with Mode 1 trace + Mode 2 tasks + 2 Candidates."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from quantserve.shadow.config import ShadowConfig
+    from quantserve.shadow.proxy import create_shadow_app
+    from quantserve.shadow.store import CaptureStore
+
+    repo = tmp_path / "acme-live"
+    _init_sample_git_repo(repo)
+
+    primary_calls: list[dict] = []
+    cand_a_calls: list[dict] = []
+    cand_b_calls: list[dict] = []
+
+    async def _mock_primary(request: web.Request) -> web.Response:
+        body = await request.json()
+        primary_calls.append(body)
+        if body.get("tools"):
+            return web.json_response(
+                {
+                    "id": "chatcmpl-p",
+                    "model": "gpt-4o",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_p1",
+                                        "type": "function",
+                                        "function": {"name": "search_code", "arguments": '{"pattern":"PaymentRouter"}'},
+                                    }
+                                ],
+                            },
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 220, "completion_tokens": 45},
+                }
+            )
+        return web.json_response(
+            {
+                "id": "chatcmpl-p",
+                "model": "gpt-4o",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": json.dumps(
+                                {
+                                    "summary": "Audited artifact",
+                                    "verdict": "approve",
+                                    "risk_level": "low",
+                                    "findings": [],
+                                }
+                            ),
+                        },
+                    }
+                ],
+                "usage": {"prompt_tokens": 400, "completion_tokens": 90},
+            }
+        )
+
+    async def _mock_cand_a(request: web.Request) -> web.Response:
+        """Candidate A matches Primary cleanly on both Mode 1 trace rows and Mode 2 repo tasks."""
+        body = await request.json()
+        cand_a_calls.append(body)
+        user_txt = str((body.get("messages") or [{}])[-1].get("content") or "")
+        if "refund request #9012" in user_txt:
+            content = '{"status":"approved","risk":"low"}'
+        elif "refund request #9013" in user_txt:
+            content = '{"status":"review","risk":"high"}'
+        elif body.get("tools"):
+            return web.json_response(
+                {
+                    "id": "chatcmpl-a",
+                    "model": "deepseek-chat",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "tool_calls",
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_a1",
+                                        "type": "function",
+                                        "function": {"name": "search_code", "arguments": '{"pattern":"PaymentRouter"}'},
+                                    }
+                                ],
+                            },
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 220, "completion_tokens": 40},
+                }
+            )
+        else:
+            content = json.dumps({"summary": "Audited artifact", "verdict": "approve", "risk_level": "low", "findings": []})
+        return web.json_response(
+            {
+                "id": "chatcmpl-a",
+                "model": "deepseek-chat",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": content}}],
+                "usage": {"prompt_tokens": 390, "completion_tokens": 85},
+            }
+        )
+
+    async def _mock_cand_b(request: web.Request) -> web.Response:
+        """Candidate B emits broken JSON so we verify clear multi-model ranking differentiation."""
+        body = await request.json()
+        cand_b_calls.append(body)
+        return web.json_response(
+            {
+                "id": "chatcmpl-b",
+                "model": "weak-local",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "{not valid json"}}],
+                "usage": {"prompt_tokens": 390, "completion_tokens": 18},
+            }
+        )
+
+    p_app = web.Application()
+    p_app.router.add_post("/v1/chat/completions", _mock_primary)
+    a_app = web.Application()
+    a_app.router.add_post("/v1/chat/completions", _mock_cand_a)
+    b_app = web.Application()
+    b_app.router.add_post("/v1/chat/completions", _mock_cand_b)
+
+    async with TestServer(p_app) as p_srv, TestServer(a_app) as a_srv, TestServer(b_app) as b_srv:
+        p_url = f"http://{p_srv.host}:{p_srv.port}/v1"
+        a_url = f"http://{a_srv.host}:{a_srv.port}/v1"
+        b_url = f"http://{b_srv.host}:{b_srv.port}/v1"
+
+        cfg = ShadowConfig(
+            primary=EndpointTarget(label="Primary (GPT-4o)", base_url=p_url, model="gpt-4o", input_price_per_1m=2.5, output_price_per_1m=10.0),
+            candidates=[
+                EndpointTarget(label="Cand A (DeepSeek)", base_url=a_url, model="deepseek-chat", input_price_per_1m=0.27, output_price_per_1m=1.10),
+                EndpointTarget(label="Cand B (Weak)", base_url=b_url, model="weak-local", input_price_per_1m=0.0, output_price_per_1m=0.0),
+            ],
+            db_path=str(tmp_path / "scan_test.db"),
+        )
+        store = CaptureStore(cfg.db_path)
+        app = create_shadow_app(cfg, store)
+
+        try:
+            async with TestClient(TestServer(app)) as client:
+                # 1. Security guardrail: invalid/protected path must return 400
+                bad_resp = await client.post("/api/scan", json={"path": "/"})
+                assert bad_resp.status == 400
+
+                # 2. Read-only scan (0 upstream calls)
+                scan_resp = await client.post(
+                    "/api/scan",
+                    json={"path": str(repo), "include_agent_sessions": False},
+                )
+                assert scan_resp.status == 200
+                scan_data = await scan_resp.json()
+                assert scan_data["ok"] is True
+                assert scan_data["scan_id"].startswith("scan_")
+                assert len(scan_data["traces"]) == 3
+                assert len(scan_data["tasks"]) >= 7
+                assert len(primary_calls) == 0
+                assert len(cand_a_calls) == 0
+                assert len(cand_b_calls) == 0
+
+                # Pick 1 Mode 1 trace (2 rows) + 2 Mode 2 tasks (1 JSON schema audit + 1 coding-agent tool task)
+                trace_jsonl = next(t for t in scan_data["traces"] if t["rel_path"] == "evals/prod_traces.jsonl")
+                schema_task = next(tk for tk in scan_data["tasks"] if tk["category"] == "schema_audit")
+                agent_task = next(tk for tk in scan_data["tasks"] if tk["category"] == "agent_tool")
+
+                # 3. Execute BOTH modes across BOTH candidates simultaneously
+                run_resp = await client.post(
+                    "/api/scan/run",
+                    json={
+                        "scan_id": scan_data["scan_id"],
+                        "trace_ids": [trace_jsonl["id"]],
+                        "task_ids": [schema_task["id"], agent_task["id"]],
+                        "candidate_labels": ["Cand A (DeepSeek)", "Cand B (Weak)"],
+                    },
+                )
+                assert run_resp.status == 200
+                run_data = await run_resp.json()
+                assert run_data["ok"] is True
+                assert run_data["imported_trace_files"] == 1
+                assert run_data["imported_trace_rows"] == 2
+                assert run_data["primary_captured"] == 2
+                assert run_data["total_captures_added"] == 4
+                # Primary was ONLY called for the 2 Mode 2 tasks (NEVER for Mode 1 trace rows!)
+                assert len(primary_calls) == 2
+                # Both candidates replayed all 4 captures
+                assert len(cand_a_calls) == 4
+                assert len(cand_b_calls) == 4
+
+                # Comparisons ranked best-parity-first: Cand A (100%) beats Cand B (0%)
+                cmps = run_data["comparisons"]
+                assert len(cmps) == 2
+                assert cmps[0]["candidate"] == "Cand A (DeepSeek)"
+                assert cmps[0]["parity_pct"] == 100.0
+                assert cmps[1]["candidate"] == "Cand B (Weak)"
+                assert cmps[1]["parity_pct"] < 100.0
+
+                # Verify persisted in /api/summary and /api/workflows
+                summ_resp = await client.get("/api/summary?candidate=Cand%20A%20(DeepSeek)")
+                assert summ_resp.status == 200
+                summ = await summ_resp.json()
+                assert summ["compared"] == 4
+                assert summ["parity_pct"] == 100.0
+
+                # Reject unsafe api_key_env in ad_hoc_candidates
+                bad_env = await client.post(
+                    "/api/scan/run",
+                    json={
+                        "scan_id": scan_data["scan_id"],
+                        "trace_ids": [trace_jsonl["id"]],
+                        "ad_hoc_candidates": [{"base_url": a_url, "model": "m", "api_key_env": "PATH"}],
+                    },
+                )
+                assert bad_env.status == 400
+        finally:
+            store.close()
+
+
+def test_cli_scan_help_and_dry_run_json(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Verify `quantserve scan --help` (no unescaped % crash) and dry-run `--json` & `--agent` output."""
+    from quantserve.cli.main import build_parser, main
+
+    # Smoke-test full CLI help & scan subcommand help
+    parser = build_parser()
+    assert "scan" in parser.format_help()
+
+    repo = tmp_path / "cli_repo"
+    _init_sample_git_repo(repo)
+    cfg_file = tmp_path / "quantserve.yaml"
+
+    rc = main(["scan", str(repo), "--no-agent-sessions", "--config", str(cfg_file), "--json"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["repo_name"] == "cli_repo"
+    assert len(out["traces"]) == 3
+    assert len(out["tasks"]) >= 7
+    assert out["cost_estimate"]["primary"]["traces_cost_usd"] == 0.0
+
+    rc2 = main(["scan", str(repo), "--no-agent-sessions", "--config", str(cfg_file), "--agent"])
+    assert rc2 == 0
+    compact = json.loads(capsys.readouterr().out)
+    assert compact["repo"] == "cli_repo"
+    assert compact["tasks_count"] >= 7
+

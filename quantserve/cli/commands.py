@@ -59,6 +59,11 @@ from quantserve.shadow.demo_data import load_demo_dataset
 from quantserve.shadow.judge import run_judge_on_ambiguous
 from quantserve.shadow.proxy import create_shadow_app
 from quantserve.shadow.replay import parse_uploaded_logs, replay_captures
+from quantserve.shadow.repo_scanner import (
+    run_codebase_scan_comparison,
+    scan_codebase,
+    serialize_scan_result,
+)
 from quantserve.shadow.store import CaptureStore
 from quantserve.workload.drift import WorkloadDriftDetector
 from quantserve.workload.fingerprint import WorkloadFingerprinter
@@ -613,6 +618,250 @@ def cmd_replay(args: Any) -> int:
         f"({cache_note}) → "
         f"[bold]{s['verdict']}[/bold] ({s['parity_pct']}% parity, est. savings ${s['est_monthly_savings_usd']:,.2f}/mo)"
     )
+    return 0
+
+
+def cmd_scan(args: Any) -> int:
+    """Auto-scan a codebase for Mode 1 LLM traces/sessions ($0 Primary) & Mode 2 full-scale repo benchmarks."""
+    cfg_path = Path(args.config) if getattr(args, "config", None) else DEFAULT_CONFIG_PATH
+    cfg = load_shadow_config(cfg_path)
+    db_path = getattr(args, "db", None) or cfg.db_path
+
+    # Optional ad-hoc candidate override
+    extra_candidates: List[EndpointTarget] = []
+    if getattr(args, "candidate_url", None) and getattr(args, "candidate_model", None):
+        ad_hoc = EndpointTarget(
+            label=str(getattr(args, "label", None) or args.candidate_model),
+            base_url=str(args.candidate_url),
+            model=str(args.candidate_model),
+            api_key=getattr(args, "api_key", None),
+        )
+        extra_candidates.append(ad_hoc)
+
+    raw_cands = getattr(args, "candidates", None)
+    selected_cand_labels: List[str] | None = None
+    if raw_cands and str(raw_cands).strip().lower() != "all":
+        selected_cand_labels = [x.strip() for x in str(raw_cands).split(",") if x.strip()]
+    elif extra_candidates:
+        selected_cand_labels = [c.label for c in extra_candidates]
+
+    preview_candidates = list(cfg.candidates)
+    existing_lbls = {c.label for c in preview_candidates}
+    for ec in extra_candidates:
+        if ec.label not in existing_lbls:
+            preview_candidates.append(ec)
+            existing_lbls.add(ec.label)
+    if selected_cand_labels is not None:
+        want = set(selected_cand_labels)
+        preview_candidates = [c for c in preview_candidates if c.label in want or c.model in want]
+
+    max_rows_per_trace = max(0, int(getattr(args, "max_rows_per_trace", 25)))
+    scan_res = scan_codebase(
+        getattr(args, "path", "."),
+        primary=cfg.primary,
+        candidates=preview_candidates,
+        include_traces=not bool(getattr(args, "no_traces", False)),
+        include_agent_sessions=not bool(getattr(args, "no_agent_sessions", False)),
+        include_code=not bool(getattr(args, "no_code", False)),
+        max_files=max(1, int(getattr(args, "max_files", 24))),
+        max_git_commits=max(0, int(getattr(args, "max_commits", 6))),
+        max_rows_per_trace=max_rows_per_trace or None,
+    )
+
+    do_run = bool(getattr(args, "run", False))
+    do_import_traces = bool(getattr(args, "import_traces", False))
+    serialized = serialize_scan_result(scan_res, primary=cfg.primary, candidates=preview_candidates)
+
+    # Dry-run mode (default): zero LLM calls, show full inventory + cost estimate
+    if not do_run and not do_import_traces:
+        if getattr(args, "agent", False):
+            est = serialized["cost_estimate"]
+            compact = {
+                "repo": serialized["repo_name"],
+                "repo_root": serialized["repo_root"],
+                "scanned_files": serialized["scanned_files_count"],
+                "traces": [
+                    {"id": t["id"], "source": t["source"], "path": t["rel_path"], "rows": t["row_count"], "kb": round(t["size_bytes"] / 1024, 1)}
+                    for t in serialized["traces"]
+                ],
+                "tasks_count": len(serialized["tasks"]),
+                "task_categories": sorted({tk["category"] for tk in serialized["tasks"]}),
+                "est_primary_usd": est.get("primary", {}).get("total_cost_usd", 0.0),
+                "est_total_usd": est.get("total_estimated_usd", 0.0),
+            }
+            print(json.dumps(compact, separators=(",", ":")))
+            return 0
+        if getattr(args, "json", False):
+            print(json.dumps(serialized, indent=2))
+            return 0
+
+        console.print(
+            Panel(
+                f"[bold]{serialized['repo_name']}[/bold] ({serialized['repo_root']})\n"
+                f"Scanned [cyan]{serialized['scanned_files_count']}[/cyan] repo files · "
+                f"Mode 1 traces/sessions: [green]{len(serialized['traces'])}[/green] ($0 Primary) · "
+                f"Mode 2 full-scale repo tasks: [cyan]{len(serialized['tasks'])}[/cyan]",
+                title="QuantServe Codebase Auto-Scan (Dry Run — 0 API Calls Made)",
+                border_style="cyan",
+            )
+        )
+
+        if serialized["traces"]:
+            t_tbl = Table(title="Mode 1 · Discovered Traces & Coding-Agent Sessions ($0 Primary Cost)")
+            t_tbl.add_column("Source", style="bold green")
+            t_tbl.add_column("File / Session")
+            t_tbl.add_column("Rows", justify="right")
+            t_tbl.add_column("Size", justify="right")
+            t_tbl.add_column("Models")
+            for t in serialized["traces"][:20]:
+                t_tbl.add_row(
+                    t["source"],
+                    t["rel_path"],
+                    str(t["row_count"]),
+                    f"{t['size_bytes'] / 1024:.1f} KB",
+                    ", ".join(t["models"][:2]) or "—",
+                )
+            console.print(t_tbl)
+
+        if serialized["tasks"]:
+            k_tbl = Table(title="Mode 2 · Synthesized Full-Scale Codebase Tasks")
+            k_tbl.add_column("Category", style="bold cyan")
+            k_tbl.add_column("Source File / Commit")
+            k_tbl.add_column("Payload", justify="right")
+            k_tbl.add_column("Workflow")
+            for tk in serialized["tasks"][:25]:
+                k_tbl.add_row(
+                    tk["category"],
+                    tk["rel_path"],
+                    f"{tk['char_count']:,} chars (~{tk['estimated_prompt_tokens']:,} tok)",
+                    tk["workflow_name"],
+                )
+            console.print(k_tbl)
+
+        est = serialized["cost_estimate"]
+        c_tbl = Table(title="Estimated Pre-Run Cost (Before Calling Any Model)")
+        c_tbl.add_column("Role / Model", style="bold")
+        c_tbl.add_column("Pricing")
+        c_tbl.add_column("Traces Cost", justify="right")
+        c_tbl.add_column("Codebase Tasks", justify="right")
+        c_tbl.add_column("Total Est.", justify="right", style="bold green")
+        p_est = est.get("primary") or {}
+        c_tbl.add_row(
+            f"Primary · {p_est.get('model', cfg.primary.model)}",
+            str(p_est.get("pricing_source", "—")),
+            "$0.0000",
+            f"${float(p_est.get('tasks_cost_usd', 0.0)):.4f}",
+            f"${float(p_est.get('total_cost_usd', 0.0)):.4f}",
+        )
+        for ce in est.get("candidates") or []:
+            c_tbl.add_row(
+                f"Candidate · {ce['label']} ({ce['model']})",
+                str(ce.get("pricing_source", "—")),
+                f"${float(ce.get('traces_cost_usd', 0.0)):.4f}",
+                f"${float(ce.get('tasks_cost_usd', 0.0)):.4f}",
+                f"${float(ce.get('total_cost_usd', 0.0)):.4f}",
+            )
+        console.print(c_tbl)
+        console.print(
+            "[dim]Next steps:[/dim]\n"
+            "  • [bold]quantserve scan --import-traces[/bold]   → Import Mode 1 traces/sessions & replay ($0 Primary)\n"
+            "  • [bold]quantserve scan --run[/bold]             → Run full Mode 1 + Mode 2 multi-model comparison"
+        )
+        return 0
+
+    # Execution mode (--import-traces or --run)
+    sel_trace_ids = [t.id for t in scan_res["traces"]] if scan_res["traces"] else []
+    sel_task_ids = [tk.id for tk in scan_res["tasks"]] if (do_run and scan_res["tasks"]) else []
+
+    if not sel_trace_ids and not sel_task_ids:
+        msg = "No matching traces or codebase benchmark tasks found to execute."
+        if getattr(args, "json", False) or getattr(args, "agent", False):
+            print(json.dumps({"ok": False, "error": msg}))
+        else:
+            console.print(f"[yellow]{msg}[/yellow]")
+        return 1
+
+    est_primary_usd = float((serialized["cost_estimate"].get("primary") or {}).get("tasks_cost_usd", 0.0))
+    if do_run and sel_task_ids and est_primary_usd > 0 and not getattr(args, "yes", False):
+        if os.sys.stdin.isatty() and not (getattr(args, "json", False) or getattr(args, "agent", False)):
+            ans = input(
+                f"Estimated Primary spend for {len(sel_task_ids)} full-scale repo task(s) is ~${est_primary_usd:.4f}. Continue? [y/N]: "
+            ).strip().lower()
+            if ans not in {"y", "yes"}:
+                console.print("[yellow]Aborted before calling any upstream model.[/yellow]")
+                return 0
+
+    store = CaptureStore(db_path)
+    try:
+        run_res = asyncio.run(
+            run_codebase_scan_comparison(
+                store=store,
+                config=cfg,
+                scan_result=scan_res,
+                trace_ids=sel_trace_ids,
+                task_ids=sel_task_ids,
+                candidate_labels=selected_cand_labels,
+                extra_candidates=extra_candidates,
+                max_rows_per_trace=max_rows_per_trace,
+                include_self_baseline=bool(getattr(args, "self_baseline", False)),
+                use_cache=False if getattr(args, "no_cache", False) else None,
+            )
+        )
+    finally:
+        store.close()
+
+    if getattr(args, "agent", False):
+        compact = {
+            "ok": True,
+            "repo": run_res["repo_name"],
+            "trace_rows": run_res["imported_trace_rows"],
+            "tasks_captured": run_res["primary_captured"],
+            "primary_errors": len(run_res["primary_errors"]),
+            "comparisons": [
+                {
+                    "candidate": c["candidate"],
+                    "model": c["model"],
+                    "verdict": c["verdict"],
+                    "parity_pct": c["parity_pct"],
+                    "matched": c["matched"],
+                    "compared": c["compared"],
+                    "savings_usd": c["est_monthly_savings_usd"],
+                    "ready_workflows": c["ready_workflows"],
+                }
+                for c in run_res["comparisons"]
+            ],
+        }
+        print(json.dumps(compact, separators=(",", ":")))
+        return 0
+    if getattr(args, "json", False):
+        print(json.dumps(run_res, indent=2))
+        return 0
+
+    console.print(
+        f"[bold green]Codebase scan comparison complete[/bold green] ({run_res['repo_name']}): "
+        f"{run_res['imported_trace_rows']} trace row(s) imported · "
+        f"{run_res['primary_captured']}/{run_res['executed_tasks']} codebase task(s) captured."
+    )
+    if run_res["primary_errors"]:
+        console.print(f"[yellow]Primary errors ({len(run_res['primary_errors'])}): {run_res['primary_errors'][0]['error']}[/yellow]")
+    if run_res["comparisons"]:
+        cmp_tbl = Table(title="Multi-Model Comparison Results")
+        cmp_tbl.add_column("Candidate", style="bold cyan")
+        cmp_tbl.add_column("Model")
+        cmp_tbl.add_column("Parity", justify="right")
+        cmp_tbl.add_column("Verdict")
+        cmp_tbl.add_column("Est. Savings", justify="right", style="green")
+        cmp_tbl.add_column("Split Ready", justify="right")
+        for c in run_res["comparisons"]:
+            cmp_tbl.add_row(
+                c["candidate"],
+                c["model"],
+                f"{c['parity_pct']:.1f}% ({c['matched']}/{c['compared']})",
+                c["verdict"],
+                f"${c['est_monthly_savings_usd']:.2f}/mo",
+                str(c["ready_workflows"]),
+            )
+        console.print(cmp_tbl)
     return 0
 
 

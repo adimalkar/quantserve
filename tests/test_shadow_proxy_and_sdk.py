@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import asyncio
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import csv
+import io
 import json
 from pathlib import Path
 import threading
@@ -1461,3 +1463,44 @@ def test_upload_parser_extracts_transcript_assistant_baseline_and_rejects_empty_
     assert rows[1]["expected_tool_calls"][0]["function"]["name"] == "get_weather"
     assert len(warnings) == 1
     assert "Line 3" in warnings[0] and "missing baseline response" in warnings[0]
+
+
+@pytest.mark.asyncio
+async def test_studio_filtered_downloads_and_cleanup(tmp_path, seed_export_captures):
+    store = CaptureStore(tmp_path / "studio.db")
+    cfg = ShadowConfig(
+        primary=EndpointTarget(label="Primary", base_url="http://127.0.0.1:1/v1", model="primary"),
+        candidates=[EndpointTarget(label="Local", base_url="http://127.0.0.1:1/v1", model="local")],
+        db_path=str(tmp_path / "studio.db"),
+    )
+    try:
+        seed_export_captures(store)
+        app = create_shadow_app(config=cfg, store=store)
+        async with TestClient(TestServer(app)) as client:
+            params = {"candidate": "Local", "failure_type": "missing_json_key"}
+            data = await client.get("/api/export/jsonl", params=params)
+            assert json.loads(await data.text())["id"] == "missing"
+            data = await client.get("/api/export/csv", params=params)
+            assert data.content_type == "text/csv"
+            assert [r["id"] for r in csv.DictReader(io.StringIO(await data.text()))] == ["missing"]
+            for body in ([True], {"clear_cache": "false"}, {"clear_savings": 1},
+                         {"session_tag": "demo", "clear_cache": True}):
+                assert (await client.post("/api/clear", json=body)).status == 400
+            done = asyncio.Event()
+            task = app[STATE_KEY].spawn_shadow("missing", done.wait())
+            try:
+                assert (await client.delete("/api/captures/missing")).status == 409
+            finally:
+                done.set()
+                await task
+            assert (await client.delete("/api/captures/missing")).status == 200
+            assert (await client.delete("/api/captures/missing")).status == 404
+            assert (await client.get("/api/captures/matched")).status == 200
+            store.put_cached_response("key", {"answer": 42})
+            store.record_savings_event("primary_cache_hit", tokens_saved=17)
+            cleared = await client.post("/api/clear", json={"clear_cache": True, "clear_savings": True})
+            assert (await cleared.json())["deleted"] == 1
+            assert store.get_cached_response("key") is None
+            assert store.get_savings_summary()["total_tokens_saved"] == 0
+    finally:
+        store.close()

@@ -392,6 +392,7 @@
   }
 
   function renderDetail(detail) {
+    if (detail.id !== state.selectedId) return;
     state.selectedDetail = detail;
     $("diff-placeholder").classList.add("hidden");
     $("diff-content").classList.remove("hidden");
@@ -755,7 +756,10 @@
     if (isWf) refreshWorkflows();
   }
 
+  let captureRevision = 0;
+
   async function refreshCaptures() {
+    const revision = captureRevision;
     const params = new URLSearchParams();
     if (state.candidate) params.set("candidate", state.candidate);
     if (state.statusFilter) params.set("status", state.statusFilter);
@@ -764,7 +768,7 @@
     if (state.query) params.set("q", state.query);
     params.set("limit", "80");
     const data = await api(`/api/captures?${params.toString()}`);
-    renderCaptureList(data.items || []);
+    if (revision === captureRevision) renderCaptureList(data.items || []);
   }
 
   let _refreshInFlight = false;
@@ -1915,18 +1919,62 @@
         window.open("/api/export/jsonl", "_blank");
       } else if (kind === "jsonl-diverged") {
         window.open("/api/export/jsonl?only_diverged=true", "_blank");
+      } else if (kind === "filtered-jsonl" || kind === "filtered-csv") {
+        const params = new URLSearchParams();
+        if (state.candidate) params.set("candidate", state.candidate);
+        if (state.failureType) params.set("failure_type", state.failureType);
+        const format = kind === "filtered-csv" ? "csv" : "jsonl";
+        window.open(`/api/export/${format}?${params}`, "_blank");
       }
     });
   });
 
-  $("btn-clear-all").addEventListener("click", async () => {
-    if (!window.confirm("Permanently delete ALL captured requests and shadow results from SQLite?")) return;
-    await api("/api/clear", { method: "POST", body: "{}" });
-    state.candidate = "";
+  function resetInspector() {
     state.selectedId = null;
     state.selectedDetail = null;
-    showToast("Cleared all captured traffic");
-    await refreshAll();
+    $("diff-placeholder").classList.remove("hidden");
+    $("diff-content").classList.add("hidden");
+    $("inspector-empty").classList.remove("hidden");
+    $("inspector-body").classList.add("hidden");
+  }
+
+  $("btn-delete-capture").addEventListener("click", async () => {
+    const id = state.selectedDetail?.id;
+    if (!id || id !== state.selectedId) return;
+    if (!window.confirm(`Permanently delete capture ${id} and its shadow results?`)) return;
+    try {
+      await api(`/api/captures/${encodeURIComponent(id)}`, { method: "DELETE" });
+      captureRevision++;
+      if (state.selectedId === id) resetInspector();
+      showToast("Deleted capture");
+      await refreshAll();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  const clearDialog = $("clear-dialog");
+  $("btn-clear-all").addEventListener("click", () => {
+    clearDialog.querySelector("form").reset();
+    clearDialog.returnValue = "cancel";
+    clearDialog.showModal();
+  });
+  clearDialog.addEventListener("close", async () => {
+    if (clearDialog.returnValue !== "clear") return;
+    const body = JSON.stringify({
+      clear_cache: $("clear-cache").checked,
+      clear_savings: $("clear-savings").checked,
+    });
+    try {
+      await api("/api/clear", { method: "POST", body });
+      state.candidate = "";
+      captureRevision++;
+      resetInspector();
+      showToast("Cleared all captured traffic");
+      await refreshAll();
+    } catch (err) {
+      showToast(err.message);
+    }
   });
 
   // Modal Close + Keyboard Shortcuts
@@ -1935,6 +1983,7 @@
   });
 
   document.addEventListener("keydown", (e) => {
+    if (clearDialog.open) return;
     if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
     if (e.key === "/") { e.preventDefault(); $("search-input").focus(); }
     else if (e.key === "a") setVerdict("acceptable");

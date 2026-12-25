@@ -384,12 +384,24 @@ class WorkflowSplitRule(BaseModel):
     workflow_id: str
     name: str = ""
     candidate_label: str
+    candidate_model: str = ""
+    candidate_url: str = ""
     enabled: bool = True
     verified_parity_pct: float = 100.0
     verified_samples: int = 0
     enabled_at: Optional[str] = None
     auto_reverted_at: Optional[str] = None
     auto_revert_reason: Optional[str] = None
+
+    def matches_candidate(self, cand: EndpointTarget) -> bool:
+        """Verify rule still matches the exact candidate label, model, and base URL it was proven on (QA-59)."""
+        if self.candidate_label != cand.label:
+            return False
+        if self.candidate_model and self.candidate_model != cand.model:
+            return False
+        if self.candidate_url and normalize_v1_url(self.candidate_url) != normalize_v1_url(cand.base_url):
+            return False
+        return True
 
 
 class WorkflowSplitConfig(BaseModel):
@@ -404,13 +416,65 @@ class WorkflowSplitConfig(BaseModel):
     auto_revert_min_parity_pct: float = Field(default=95.0, ge=50.0, le=100.0)
     rules: Dict[str, WorkflowSplitRule] = Field(default_factory=dict)
 
-    def active_rule_for(self, workflow_id: str) -> Optional[WorkflowSplitRule]:
+    def active_rule_for(
+        self,
+        workflow_id: str,
+        candidate: Optional[EndpointTarget] = None,
+    ) -> Optional[WorkflowSplitRule]:
         if not self.enabled or not workflow_id:
             return None
         rule = self.rules.get(workflow_id)
         if rule is None or not rule.enabled or rule.auto_reverted_at:
             return None
+        if candidate is not None and not rule.matches_candidate(candidate):
+            return None
         return rule
+
+    def revoke_rules_for_changed_candidates(
+        self,
+        prev_candidates: List[EndpointTarget],
+        new_candidates: List[EndpointTarget],
+    ) -> List[str]:
+        """Disable any offloaded workflow rules whose candidate model or base_url changed or disappeared (QA-59)."""
+        from datetime import datetime, timezone
+
+        prev_by_label = {c.label: c for c in prev_candidates}
+        new_by_label = {c.label: c for c in new_candidates}
+        now_iso = datetime.now(timezone.utc).isoformat()
+        revoked: List[str] = []
+
+        for wf_id, rule in self.rules.items():
+            if not rule.enabled:
+                continue
+            new_c = new_by_label.get(rule.candidate_label)
+            prev_c = prev_by_label.get(rule.candidate_label)
+            changed = False
+            if new_c is None:
+                if prev_c is not None:
+                    changed = True
+            elif not rule.matches_candidate(new_c):
+                changed = True
+            elif (
+                not rule.candidate_model
+                and not rule.candidate_url
+                and prev_c is not None
+                and (
+                    prev_c.model != new_c.model
+                    or normalize_v1_url(prev_c.base_url) != normalize_v1_url(new_c.base_url)
+                )
+            ):
+                changed = True
+            if changed:
+                rule.enabled = False
+                rule.auto_reverted_at = now_iso
+                rule.auto_revert_reason = (
+                    f"Revoked approval: candidate '{rule.candidate_label}' model or base URL changed; re-prove before offloading."
+                )
+                revoked.append(wf_id)
+
+        if revoked:
+            self.enabled = any(r.enabled for r in self.rules.values())
+        return revoked
 
 
 class ShadowConfig(BaseModel):
@@ -481,8 +545,21 @@ def save_shadow_config(config: ShadowConfig, path: Optional[str | Path] = None) 
     """Persist ShadowConfig to YAML (API keys are automatically excluded by Pydantic)."""
     cfg_path = Path(path) if path else DEFAULT_CONFIG_PATH
     cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    header_lines: List[str] = []
+    if cfg_path.is_file():
+        try:
+            for line in cfg_path.read_text(encoding="utf-8").splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    header_lines.append(line)
+                else:
+                    break
+        except OSError:
+            header_lines = []
     data = config.model_dump(mode="json")
-    cfg_path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    body = yaml.safe_dump(data, sort_keys=False)
+    prefix = ("\n".join(header_lines).rstrip() + "\n") if any(l.strip() for l in header_lines) else ""
+    cfg_path.write_text(prefix + body, encoding="utf-8")
     return cfg_path
 
 

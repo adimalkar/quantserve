@@ -1014,13 +1014,27 @@ def cmd_judge(args: Any) -> int:
 def cmd_split(args: Any) -> int:
     """Inspect or enable Verified Workflow Split (`quantserve split [--apply|--disable|--workflow wf_...]`)."""
     from datetime import datetime, timezone
-    from quantserve.shadow.config import WorkflowSplitRule
+    from quantserve.shadow.config import WorkflowSplitRule, normalize_v1_url
 
     cfg_path = Path(args.config) if getattr(args, "config", None) else DEFAULT_CONFIG_PATH
     cfg = load_shadow_config(cfg_path)
     db_path = getattr(args, "db", None) or cfg.db_path
     vol = getattr(args, "monthly_volume", None) or cfg.monthly_request_volume
     ws_cfg = cfg.workflow_split
+
+    is_demo = bool(getattr(args, "demo", False))
+    wants_mutation = bool(
+        getattr(args, "apply", False)
+        or getattr(args, "disable", False)
+        or getattr(args, "workflow", None)
+    )
+    # QA-60: Never write --demo workflow rules into a real project's quantserve.yaml
+    if is_demo and wants_mutation:
+        print(
+            "Error: Refusing to save --demo workflow rules into quantserve.yaml; --demo is preview-only.",
+            file=os.sys.stderr,
+        )
+        return 1
 
     if getattr(args, "min_samples", None) is not None:
         ws_cfg.min_samples = max(1, int(args.min_samples))
@@ -1029,30 +1043,54 @@ def cmd_split(args: Any) -> int:
     if getattr(args, "shadow_rate", None) is not None:
         ws_cfg.shadow_sample_rate = max(0.0, min(1.0, float(args.shadow_rate)))
 
+    def _save_with_backup() -> None:
+        if cfg_path.is_file():
+            shutil.copy2(cfg_path, cfg_path.with_suffix(cfg_path.suffix + ".bak"))
+        save_shadow_config(cfg, cfg_path)
+
     store = CaptureStore(db_path)
     try:
-        if getattr(args, "demo", False) and store.get_summary()["total_captures"] == 0:
+        if is_demo and store.get_summary()["total_captures"] == 0:
             load_demo_dataset(store)
+        ws_cfg.revoke_rules_for_changed_candidates(cfg.candidates, cfg.candidates)
         cand_arg = getattr(args, "candidate", None)
+        if cand_arg:
+            eff_cand_lbl = cand_arg
+        else:
+            from quantserve.shadow.store import SELF_BASELINE_LABEL
+
+            db_labels = store.list_candidate_labels()
+            non_base = [lbl for lbl in db_labels if lbl != SELF_BASELINE_LABEL]
+            eff_cand_lbl = non_base[0] if non_base else (db_labels[0] if db_labels else (cfg.candidates[0].label if cfg.candidates else None))
+        cfg_cand_pre = next((c for c in cfg.candidates if eff_cand_lbl and c.label == eff_cand_lbl), None)
         breakdown = store.get_workflow_breakdown(
             candidate_label=cand_arg,
             monthly_volume=vol,
             split_config=ws_cfg,
+            candidate_model=cfg_cand_pre.model if cfg_cand_pre else None,
+            candidate_url=cfg_cand_pre.base_url if cfg_cand_pre else None,
         )
         target_cand = breakdown.get("active_candidate") or (cfg.candidates[0].label if cfg.candidates else None)
+        target_cand_obj = next((c for c in cfg.candidates if c.label == target_cand), None)
+        target_model = target_cand_obj.model if target_cand_obj else ""
+        target_url = normalize_v1_url(target_cand_obj.base_url) if target_cand_obj else ""
         applied = False
         now_iso = datetime.now(timezone.utc).isoformat()
+        force_flag = bool(getattr(args, "force", False))
 
         if getattr(args, "disable", False) and not getattr(args, "workflow", None):
             ws_cfg.enabled = False
             for r in ws_cfg.rules.values():
                 r.enabled = False
-            save_shadow_config(cfg, cfg_path)
+            _save_with_backup()
             applied = True
         elif getattr(args, "workflow", None):
             wf_id = str(args.workflow).strip()
             wf_match = next((w for w in breakdown["workflows"] if w["workflow_id"] == wf_id), None)
             if getattr(args, "disable", False):
+                if wf_id not in ws_cfg.rules and wf_match is None:
+                    print(f"Error: Workflow '{wf_id}' not found.", file=os.sys.stderr)
+                    return 1
                 if wf_id in ws_cfg.rules:
                     ws_cfg.rules[wf_id].enabled = False
                     ws_cfg.rules[wf_id].auto_reverted_at = None
@@ -1061,19 +1099,38 @@ def cmd_split(args: Any) -> int:
                 if not target_cand:
                     print("Error: No candidate available to offload workflow to.", file=os.sys.stderr)
                     return 1
+                # QA-60: Reject unknown workflow IDs and enforce Studio's eligibility gate unless --force
+                if wf_match is None:
+                    print(
+                        f"Error: Workflow '{wf_id}' not found in capture database. Run `quantserve split` to list known workflow IDs.",
+                        file=os.sys.stderr,
+                    )
+                    return 1
+                if not wf_match["eligible"] and not force_flag:
+                    reason = (
+                        wf_match.get("ineligible_reason")
+                        or f"status={wf_match['status']}, parity={wf_match['parity_pct']}% ({wf_match['matched']}/{wf_match['compared']})"
+                    )
+                    print(
+                        f"Error: Refusing to offload ineligible workflow '{wf_id}' ({reason}). Pass --force to override.",
+                        file=os.sys.stderr,
+                    )
+                    return 1
                 ws_cfg.rules[wf_id] = WorkflowSplitRule(
                     workflow_id=wf_id,
-                    name=wf_match["name"] if wf_match else wf_id,
+                    name=wf_match["name"],
                     candidate_label=target_cand,
+                    candidate_model=target_model,
+                    candidate_url=target_url,
                     enabled=True,
-                    verified_parity_pct=float(wf_match["parity_pct"]) if wf_match else 100.0,
-                    verified_samples=int(wf_match["compared"]) if wf_match else 0,
+                    verified_parity_pct=float(wf_match["parity_pct"]),
+                    verified_samples=int(wf_match["compared"]),
                     enabled_at=now_iso,
                     auto_reverted_at=None,
                     auto_revert_reason=None,
                 )
             ws_cfg.enabled = any(r.enabled for r in ws_cfg.rules.values())
-            save_shadow_config(cfg, cfg_path)
+            _save_with_backup()
             applied = True
         elif getattr(args, "apply", False):
             if not target_cand:
@@ -1085,6 +1142,8 @@ def cmd_split(args: Any) -> int:
                         workflow_id=wf["workflow_id"],
                         name=wf["name"],
                         candidate_label=target_cand,
+                        candidate_model=target_model,
+                        candidate_url=target_url,
                         enabled=True,
                         verified_parity_pct=float(wf["parity_pct"]),
                         verified_samples=int(wf["compared"]),
@@ -1093,7 +1152,7 @@ def cmd_split(args: Any) -> int:
                         auto_revert_reason=None,
                     )
             ws_cfg.enabled = any(r.enabled for r in ws_cfg.rules.values())
-            save_shadow_config(cfg, cfg_path)
+            _save_with_backup()
             applied = True
 
         if applied:
@@ -1101,6 +1160,8 @@ def cmd_split(args: Any) -> int:
                 candidate_label=target_cand,
                 monthly_volume=vol,
                 split_config=ws_cfg,
+                candidate_model=target_model or None,
+                candidate_url=target_url or None,
             )
     finally:
         store.close()

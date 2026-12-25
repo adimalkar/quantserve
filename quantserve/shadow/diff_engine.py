@@ -7,6 +7,10 @@ import json
 import re
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+# Increment whenever deterministic diff grading rules tighten (QA-61).
+# Older shadow_results rows with `grader_version < DIFF_ENGINE_VERSION` are automatically regraded locally ($0).
+DIFF_ENGINE_VERSION: int = 3
+
 _MARKUP_LEAK_RE = re.compile(
     r"(<tool_call>|</tool_call>|\[TOOL_CALLS\]|<\|python_tag\|>|<function=|"
     r"<\|tool_call\|>|<\|tool_calls_section_begin\|>|<invoke\s+name=|"

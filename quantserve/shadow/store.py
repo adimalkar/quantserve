@@ -1332,13 +1332,10 @@ class CaptureStore:
                 primary_urls_seen.append(p_url)
             if c_url:
                 candidate_urls_seen.append(c_url)
-            if (
-                float(r["primary_cost_usd"] or 0.0) == 0.0
-                and p_url
-                and not is_private_or_local_url(p_url)
-                and not p_url.startswith("uploaded://")
-            ):
-                primary_zero_cost_remote_tokens += int(r["primary_prompt_tokens"] or 0) + int(r["primary_completion_tokens"] or 0)
+            if float(r["primary_cost_usd"] or 0.0) == 0.0 and p_url and not is_private_or_local_url(p_url):
+                p_toks_total = int(r["primary_prompt_tokens"] or 0) + int(r["primary_completion_tokens"] or 0)
+                if not p_url.startswith("uploaded://") or p_toks_total > 0:
+                    primary_zero_cost_remote_tokens += p_toks_total
 
             if ft in {"broken_json", "missing_json_key", "json_type_mismatch", "json_value_mismatch", "json_decision_flip"}:
                 json_total += 1
@@ -1393,18 +1390,24 @@ class CaptureStore:
             else 0.0
         )
 
-        # Detect when a non-local primary model had unknown pricing (never show misleading green "$0.00 saved")
+        # Detect when a non-local primary model had unknown pricing (QA-77: never show negative savings!)
         observed_p_model = primary_models_seen[0] if primary_models_seen else None
         observed_p_url = primary_urls_seen[0] if primary_urls_seen else ""
         observed_c_url = candidate_urls_seen[0] if candidate_urls_seen else ""
         candidate_is_local = bool(observed_c_url and is_private_or_local_url(observed_c_url))
         primary_pricing_unknown = False
         pricing_note: Optional[str] = None
-        if compared > 0 and est_primary_monthly == 0.0 and observed_p_url and not is_private_or_local_url(observed_p_url) and not observed_p_url.startswith("uploaded://"):
-            _rates, p_src = lookup_model_pricing(observed_p_model or "", observed_p_url)
-            if p_src == "unknown" or primary_zero_cost_remote_tokens > 0:
+        if compared > 0 and est_primary_monthly == 0.0 and observed_p_url and not is_private_or_local_url(observed_p_url):
+            probe_url = "https://api.openai.com/v1" if observed_p_url.startswith(("uploaded://", "scan://")) else observed_p_url
+            _rates, p_src = lookup_model_pricing(observed_p_model or "", probe_url)
+            if p_src == "unknown" and (not observed_p_url.startswith("uploaded://") or primary_zero_cost_remote_tokens > 0 or bool(observed_p_model)):
                 primary_pricing_unknown = True
-                pricing_note = f"Pricing unknown for {observed_p_model or 'primary model'} — set price in Configure or quantserve.yaml"
+            elif not observed_p_url.startswith("uploaded://") and primary_zero_cost_remote_tokens > 0:
+                primary_pricing_unknown = True
+            if primary_pricing_unknown:
+                est_monthly_savings = 0.0
+                savings_pct = 0.0
+                pricing_note = f"Savings unknown: set a price for {observed_p_model or 'primary model'}"
 
         p_p95 = round(percentile(p_e2es, 95), 1) if p_e2es else None
         c_p95 = round(percentile(c_e2es, 95), 1) if c_e2es else None
@@ -1605,6 +1608,76 @@ class CaptureStore:
             "structural_issues": {"json_failures": json_total, "tool_failures": tool_total},
             "quota_saved": self.get_savings_summary(),
             "sessions": self.get_session_summary(),
+        }
+
+    def get_leaderboard_capture_comparison(
+        self,
+        candidate_labels: List[str],
+    ) -> Dict[str, Any]:
+        """Return per-candidate compared capture maps and ungraded plain-text counts for fair Leaderboard ranking (QA-75)."""
+        per_cand: Dict[str, Dict[str, str]] = {lbl: {} for lbl in candidate_labels}
+        ungraded_text: Dict[str, int] = {lbl: 0 for lbl in candidate_labels}
+        with self._lock:
+            cap_rows = self._conn.execute(
+                "SELECT id FROM captures ORDER BY created_at DESC"
+            ).fetchall()
+            all_capture_ids = [str(r["id"]) for r in cap_rows]
+            if candidate_labels:
+                placeholders = ",".join("?" for _ in candidate_labels)
+                s_rows = self._conn.execute(
+                    f"""
+                    SELECT
+                        s.capture_id, s.candidate_label, s.diff_status, s.failure_type,
+                        s.human_verdict, s.status AS cand_http_status,
+                        s.error AS cand_error, s.content AS cand_content,
+                        s.tool_calls_json AS cand_tool_calls_json, s.diff_details_json,
+                        c.primary_tool_calls_json, c.primary_content, c.tools_json
+                    FROM shadow_results s
+                    JOIN captures c ON c.id = s.capture_id
+                    WHERE s.candidate_label IN ({placeholders})
+                    """,
+                    tuple(candidate_labels),
+                ).fetchall()
+            else:
+                s_rows = []
+
+        for r in s_rows:
+            lbl = str(r["candidate_label"])
+            if lbl not in per_cand:
+                continue
+            eff, _ft = _effective_diff(r)
+            if eff in {"untested", "incompatible", "pending", "queued"}:
+                continue
+            per_cand[lbl][str(r["capture_id"])] = eff
+            has_judge = False
+            if r["diff_details_json"]:
+                try:
+                    dd = json.loads(r["diff_details_json"])
+                    if isinstance(dd, dict) and (dd.get("judge_verdict") or dd.get("judge_score") is not None):
+                        has_judge = True
+                except Exception:
+                    pass
+            if eff == "match" and not r["human_verdict"] and not has_judge:
+                # Detect ungraded free-form plain-text matches (no tools and not JSON)
+                has_tools = bool(r["tools_json"] and r["tools_json"] not in ("[]", "null")) or bool(
+                    r["primary_tool_calls_json"] and r["primary_tool_calls_json"] not in ("[]", "null")
+                )
+                if not has_tools:
+                    p_txt = (r["primary_content"] or "").strip()
+                    is_json = False
+                    if p_txt.startswith(("{", "[")):
+                        try:
+                            json.loads(p_txt)
+                            is_json = True
+                        except Exception:
+                            is_json = False
+                    if not is_json:
+                        ungraded_text[lbl] = ungraded_text.get(lbl, 0) + 1
+
+        return {
+            "all_capture_ids": all_capture_ids,
+            "per_candidate": per_cand,
+            "ungraded_text": ungraded_text,
         }
 
     # --- Verified Workflow Split Breakdown & Live Verification Stats (Feature 2) ---

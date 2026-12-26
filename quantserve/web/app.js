@@ -214,12 +214,12 @@
     $("volume-label").textContent = fmtVol(state.monthlyVolume);
     const priceActionEl = $("kpi-pricing-action");
     if (s.compared > 0 && s.primary_pricing_unknown) {
-      $("kpi-savings").textContent = "Pricing unknown";
+      $("kpi-savings").textContent = "Savings unknown";
       $("kpi-savings").className = "kpi-value accent-amber";
       $("kpi-savings-pct").textContent = "";
       if (priceActionEl) {
         const pName = s.observed_primary_model || s.primary_model || "primary";
-        priceActionEl.innerHTML = `No catalog rate for <code>${esc(pName)}</code> — <button type="button" class="link-btn" id="btn-set-price-inline">Set price</button>`;
+        priceActionEl.innerHTML = `Set a price for <code>${esc(pName)}</code> — <button type="button" class="link-btn" id="btn-set-price-inline">Set price</button>`;
         priceActionEl.classList.remove("hidden");
         const btn = $("btn-set-price-inline");
         if (btn) btn.addEventListener("click", openConfigModal);
@@ -1039,7 +1039,8 @@
     }
   }
 
-  // Multi-Candidate Config Editor State
+  // Multi-Candidate Config Editor State (QA-74: preserve full Primary & Candidate objects)
+  let _cfgPrimary = {};
   let _cfgCandidates = [];
   let _cfgActiveCandIdx = 0;
 
@@ -1066,6 +1067,22 @@
   function _syncActiveCandFromForm() {
     if (_cfgCandidates.length && _cfgActiveCandIdx >= 0 && _cfgActiveCandIdx < _cfgCandidates.length) {
       _cfgCandidates[_cfgActiveCandIdx] = _readCandidateForm();
+    }
+  }
+
+  function _updateCanaryHint() {
+    const hintEl = $("cfg-canary-hint");
+    if (!hintEl) return;
+    const w = Math.max(0, Math.min(1, Number($("cfg-canary")?.value || 0)));
+    const pct = Math.round(w * 100);
+    const first = _cfgCandidates[0] || {};
+    const firstName = (first.label || first.model || "Model 1").trim();
+    if (w > 0) {
+      hintEl.className = "cfg-canary-hint live";
+      hintEl.textContent = `Live Canary traffic (${pct}%) routes ONLY to Model #1 (${firstName}). Removing or replacing Model #1 resets Canary to 0% for safety.`;
+    } else {
+      hintEl.className = "cfg-canary-hint";
+      hintEl.textContent = `Model #1 (${firstName}) is the Live Canary target (currently 0%). All models run in Shadow mode.`;
     }
   }
 
@@ -1096,10 +1113,17 @@
     const delBtn = $("btn-cfg-del-cand");
     if (delBtn) delBtn.disabled = _cfgCandidates.length <= 1;
     if (!tabsEl) return;
+    const canaryW = Math.max(0, Math.min(1, Number($("cfg-canary")?.value || 0)));
+    const canaryPct = Math.round(canaryW * 100);
     tabsEl.innerHTML = _cfgCandidates.map((c, idx) => {
       const name = (c.label || c.model || `Model ${idx + 1}`).trim();
-      const shortName = name.length > 22 ? `${name.slice(0, 20)}…` : name;
-      return `<button type="button" class="cand-tab-chip${idx === _cfgActiveCandIdx ? " active" : ""}" data-cand-idx="${idx}" title="${esc(name)}">${idx + 1}. ${esc(shortName)}</button>`;
+      const shortName = name.length > 20 ? `${name.slice(0, 18)}…` : name;
+      const badge = idx === 0
+        ? (canaryW > 0
+          ? ` <span class="cand-live-badge">LIVE CANARY ${canaryPct}%</span>`
+          : ` <span class="cand-live-badge idle">CANARY #1</span>`)
+        : "";
+      return `<button type="button" class="cand-tab-chip${idx === _cfgActiveCandIdx ? " active" : ""}" data-cand-idx="${idx}" title="${esc(name)}">${idx + 1}. ${esc(shortName)}${badge}</button>`;
     }).join("");
     tabsEl.querySelectorAll("[data-cand-idx]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -1109,6 +1133,7 @@
         _loadCandidateIntoForm(nextIdx);
       });
     });
+    _updateCanaryHint();
   }
 
   async function openConfigModal() {
@@ -1121,6 +1146,7 @@
       const { config, presets, pricing_catalog } = await api("/api/config");
       state.pricingCatalog = pricing_catalog || {};
       populatePresetSelects(presets || []);
+      _cfgPrimary = { ...(config.primary || {}) };
       $("cfg-p-label").value = config.primary.label || "";
       $("cfg-p-url").value = config.primary.base_url || "";
       $("cfg-p-model").value = config.primary.model || "";
@@ -1132,13 +1158,14 @@
       $("cfg-p-label").dataset.providerPrefix = (config.primary.label || "Primary").replace(/\s*\([^)]*\)\s*$/, "").trim();
       $("cfg-p-in-price").dataset.autoPrice = config.primary.input_price_per_1m == null ? "1" : "0";
       $("cfg-p-out-price").dataset.autoPrice = config.primary.output_price_per_1m == null ? "1" : "0";
+      // Set canary value BEFORE rendering candidate tabs so LIVE CANARY badge renders accurately
+      $("cfg-canary").value = config.canary_weight ?? 0;
       _cfgCandidates = (config.candidates && config.candidates.length)
-        ? config.candidates.map((c) => ({ ...c }))
+        ? config.candidates.map((c) => ({ ...c, _orig_label: c.label }))
         : [{ label: "Candidate (Local Ollama)", base_url: "http://127.0.0.1:11434/v1", model: "qwen2.5:14b", api_key_env: "" }];
       _loadCandidateIntoForm(0);
       $("cfg-sample").value = config.sample_rate;
       if ($("cfg-timeout")) $("cfg-timeout").value = config.candidate_timeout_s ?? 120;
-      $("cfg-canary").value = config.canary_weight ?? 0;
       if ($("cfg-canary-sticky")) $("cfg-canary-sticky").checked = config.canary_sticky_sessions !== false;
       if ($("cfg-canary-compare")) $("cfg-canary-compare").value = config.canary_comparison_sample_rate ?? 0;
       $("cfg-spend").value = config.max_daily_spend_usd;
@@ -1387,10 +1414,22 @@
   if ($("btn-cfg-del-cand")) {
     $("btn-cfg-del-cand").addEventListener("click", () => {
       if (_cfgCandidates.length <= 1) return;
+      const removed = _cfgCandidates[_cfgActiveCandIdx] || {};
+      const wasLiveCanary = _cfgActiveCandIdx === 0 && Number($("cfg-canary")?.value || 0) > 0;
       _cfgCandidates.splice(_cfgActiveCandIdx, 1);
+      if (wasLiveCanary && $("cfg-canary")) {
+        $("cfg-canary").value = 0;
+      }
       _loadCandidateIntoForm(Math.max(0, _cfgActiveCandIdx - 1));
-      showToast("Removed candidate");
+      showToast(
+        wasLiveCanary
+          ? `Removed live canary model '${removed.label || "Model 1"}' — Canary Live Split reset to 0% for safety`
+          : `Removed candidate '${removed.label || "Model"}'`
+      );
     });
+  }
+  if ($("cfg-canary")) {
+    $("cfg-canary").addEventListener("input", () => _renderCfgCandidateTabs());
   }
   if ($("cfg-c-label")) {
     $("cfg-c-label").addEventListener("input", () => {
@@ -1407,23 +1446,38 @@
       const pLabel = $("cfg-p-label").value.trim() || "Primary";
       const validCands = _cfgCandidates
         .filter((c) => (c.base_url || "").trim() && (c.model || "").trim())
-        .map((c, idx) => ({
-          label: (c.label || "").trim() || `Candidate ${idx + 1}`,
-          base_url: (c.base_url || "").trim(),
-          model: (c.model || "").trim(),
-          api_key_env: (c.api_key_env || "").trim(),
-          input_price_per_1m: c.input_price_per_1m,
-          output_price_per_1m: c.output_price_per_1m,
-          max_concurrency: c.max_concurrency,
-        }));
+        .map((c, idx) => {
+          const { bridge: _omitBridge, ...rest } = c;
+          return {
+            ...rest,
+            label: (c.label || "").trim() || `Candidate ${idx + 1}`,
+            base_url: (c.base_url || "").trim(),
+            model: (c.model || "").trim(),
+            api_key_env: (c.api_key_env || "").trim(),
+            input_price_per_1m: c.input_price_per_1m,
+            output_price_per_1m: c.output_price_per_1m,
+            max_concurrency: c.max_concurrency,
+          };
+        });
       if (!validCands.length) {
         showToast("Configure at least one candidate with a Base URL and Model ID.");
         return;
       }
-      await api("/api/config", {
+      // QA-74: Reject duplicate candidate labels before saving
+      const seenLabels = new Set();
+      for (const vc of validCands) {
+        const key = vc.label.toLowerCase();
+        if (seenLabels.has(key)) {
+          showToast(`Duplicate candidate label "${vc.label}" — give each candidate a unique label.`);
+          return;
+        }
+        seenLabels.add(key);
+      }
+      const saveRes = await api("/api/config", {
         method: "POST",
         body: JSON.stringify({
           primary: {
+            ..._cfgPrimary,
             label: pLabel,
             base_url: $("cfg-p-url").value.trim(),
             model: $("cfg-p-model").value.trim(),
@@ -1450,25 +1504,41 @@
         }),
       });
       $("modal-config").classList.add("hidden");
-      showToast(`Saved: ${pLabel} → ${validCands.length} candidate${validCands.length === 1 ? "" : "s"}`);
+      showToast(
+        saveRes && saveRes.canary_reset_reason
+          ? saveRes.canary_reset_reason
+          : `Saved: ${pLabel} → ${validCands.length} candidate${validCands.length === 1 ? "" : "s"}`
+      );
       await refreshAll();
     } catch (e) {
       showToast(e.message);
     }
   });
 
-  // Model Leaderboard Modal
+  // Model Leaderboard Modal (QA-75 fair ranking & overlap + QA-77 unknown pricing)
   async function loadLeaderboard() {
     const tbody = $("lb-tbody");
     const metaEl = $("lb-meta");
     const emptyEl = $("lb-empty");
+    const overlapEl = $("lb-overlap-banner");
     if (!tbody) return;
     tbody.innerHTML = `<tr><td colspan="8" class="mono-muted" style="text-align:center; padding:18px;">Loading model leaderboard…</td></tr>`;
+    if (overlapEl) overlapEl.classList.add("hidden");
     try {
       const res = await api(`/api/leaderboard?monthly_volume=${state.monthlyVolume}`);
       const models = res.models || [];
       if (metaEl) {
         metaEl.textContent = `Primary: ${res.primary_label || res.primary_model} · ${models.length} model(s) · ${res.total_captures || 0} capture(s) · ${fmtVol(res.monthly_request_volume || state.monthlyVolume)}`;
+      }
+      if (overlapEl) {
+        if (res.different_request_sets) {
+          overlapEl.textContent = res.common_captures_count > 0
+            ? `Models were tested on different request sets (${res.common_captures_count} shared request(s) out of ${res.union_captures_count}). Ranked by 95% confidence lower bound — click "Test on same" to run an apples-to-apples comparison.`
+            : `Models were tested on different, non-overlapping requests (${res.union_captures_count} total). Low-sample models are ranked lower — click "Test on same" to evaluate on the same requests.`;
+          overlapEl.classList.remove("hidden");
+        } else {
+          overlapEl.classList.add("hidden");
+        }
       }
       if (!models.length) {
         tbody.innerHTML = "";
@@ -1481,27 +1551,53 @@
         const vCls = m.verdict === "READY_TO_SWITCH" ? "ok" : (m.verdict === "DO_NOT_SWITCH" ? "bad" : (m.verdict === "NO_DATA" ? "neutral" : "warn"));
         const tags = [];
         if (m.is_self_baseline) tags.push(`<span class="lb-tag aa">A/A CEILING</span>`);
+        if (m.low_sample && !m.is_self_baseline) tags.push(`<span class="lb-tag warn">LOW SAMPLE</span>`);
+        if (!m.is_self_baseline && m.ungraded_text > 0 && m.ungraded_text === m.matched) tags.push(`<span class="lb-tag warn">UNGRADED TEXT</span>`);
         if (m.is_local) tags.push(`<span class="lb-tag local">LOCAL $0</span>`);
         if (m.bridge_enabled) tags.push(`<span class="lb-tag bridge">BRIDGE ON</span>`);
+
+        let extraParityNote = "";
+        if (!m.is_self_baseline && m.compared > 0) {
+          if (m.wilson_low_pct != null) {
+            extraParityNote += `<div class="mono-muted" style="font-size:10.5px;">95% CI ≥ ${Number(m.wilson_low_pct).toFixed(1)}%${m.low_sample ? ` · need ${m.min_reliable_samples || 15}+` : ""}</div>`;
+          }
+          if (res.different_request_sets) {
+            if (m.common_compared > 0 && m.common_parity_pct != null) {
+              extraParityNote += `<div class="mono-muted" style="font-size:10.5px;">Shared: <strong>${Number(m.common_parity_pct).toFixed(1)}%</strong> (${m.common_matched}/${m.common_compared})</div>`;
+            } else {
+              extraParityNote += `<div class="accent-amber" style="font-size:10.5px;">0 shared requests</div>`;
+            }
+          }
+          if (m.relative_to_aa_pct != null) {
+            extraParityNote += `<div class="mono-muted" style="font-size:10.5px;">${Math.round(m.relative_to_aa_pct)}% of A/A ceiling</div>`;
+          }
+        }
         const parityStr = m.compared > 0
           ? `<div class="lb-parity-val"><strong>${Number(m.parity_pct).toFixed(1)}%</strong> <span class="mono-muted">(${m.matched}/${m.compared})</span></div>`
             + `<div class="lb-bar"><div class="lb-bar-fill ${vCls}" style="width:${Math.min(100, Math.max(2, m.parity_pct))}%"></div></div>`
-            + (m.relative_to_aa_pct != null && !m.is_self_baseline ? `<div class="mono-muted" style="font-size:10.5px;">${Math.round(m.relative_to_aa_pct)}% of A/A ceiling</div>` : "")
+            + extraParityNote
           : `<span class="mono-muted">Not tested</span>`;
         const latStr = m.candidate_p95_ms
           ? `<div>${Math.round(m.candidate_p95_ms)} ms</div><div class="mono-muted" style="font-size:10.5px;">${esc(m.latency_summary || "")}</div>`
           : `<span class="mono-muted">—</span>`;
-        const savStr = m.compared > 0 && !m.primary_pricing_unknown
-          ? `<div class="${m.est_monthly_savings_usd > 0 ? "accent-green" : ""}"><strong>${m.est_monthly_savings_usd >= 0 ? "Save " : "+"}${fmtUsd(Math.abs(m.est_monthly_savings_usd))}/mo</strong></div>`
-            + (m.savings_pct ? `<div class="mono-muted" style="font-size:10.5px;">${Math.abs(m.savings_pct)}% ${m.savings_pct > 0 ? "cheaper" : "more"}</div>` : "")
-          : `<span class="mono-muted">—</span>`;
+        let savStr = `<span class="mono-muted">—</span>`;
+        if (m.compared > 0 && m.primary_pricing_unknown) {
+          const pMod = m.observed_primary_model || res.primary_model || "primary";
+          savStr = `<div class="accent-amber" style="font-size:11.5px;"><strong>Savings unknown</strong></div><div class="mono-muted" style="font-size:10.5px;">set a price for ${esc(pMod)}</div>`;
+        } else if (m.compared > 0) {
+          savStr = `<div class="${m.est_monthly_savings_usd > 0 ? "accent-green" : ""}"><strong>${m.est_monthly_savings_usd >= 0 ? "Save " : "+"}${fmtUsd(Math.abs(m.est_monthly_savings_usd))}/mo</strong></div>`
+            + (m.savings_pct ? `<div class="mono-muted" style="font-size:10.5px;">${Math.abs(m.savings_pct)}% ${m.savings_pct > 0 ? "cheaper" : "more"}</div>` : "");
+        }
         const si = m.structural_issues || { json_failures: 0, tool_failures: 0 };
         const structStr = m.compared > 0
           ? `<span class="${si.json_failures > 0 ? "accent-red" : "accent-green"}">JSON:${si.json_failures}</span> · <span class="${si.tool_failures > 0 ? "accent-red" : "accent-green"}">Tools:${si.tool_failures}</span>`
           : `<span class="mono-muted">—</span>`;
         const wfStr = m.ready_workflows > 0 || m.offloaded_workflows > 0
-          ? `<div class="accent-green"><strong>${m.offloaded_workflows > 0 ? `${m.offloaded_workflows} offloaded` : `${m.ready_workflows} ready`}</strong></div><div class="mono-muted" style="font-size:10.5px;">${fmtUsd(m.ready_monthly_savings_usd)}/mo</div>`
+          ? `<div class="accent-green"><strong>${m.offloaded_workflows > 0 ? `${m.offloaded_workflows} offloaded` : `${m.ready_workflows} ready`}</strong></div><div class="mono-muted" style="font-size:10.5px;">${m.primary_pricing_unknown ? "pricing unknown" : `${fmtUsd(m.ready_monthly_savings_usd)}/mo`}</div>`
           : `<span class="mono-muted">0 ready</span>`;
+        const replaySameBtn = (!m.is_self_baseline && m.is_configured && m.missing_captures_count > 0)
+          ? `<button type="button" class="btn btn-sm btn-ghost lb-replay-same-btn" data-lb-cand="${esc(m.label)}" data-lb-local="${m.is_local ? "1" : "0"}" data-lb-missing="${esc((m.missing_capture_ids || []).join(","))}" title="Replay ${m.missing_captures_count} missing request(s) on ${esc(m.label)} for an apples-to-apples comparison">Test on same ${Math.min(m.missing_captures_count, 200)}</button>`
+          : "";
         return `
           <tr class="${isActive ? "lb-row-active" : ""}${m.is_self_baseline ? " lb-row-aa" : ""}">
             <td>
@@ -1514,7 +1610,7 @@
             <td>${savStr}</td>
             <td style="font-family:var(--mono); font-size:11.5px;">${structStr}</td>
             <td>${wfStr}</td>
-            <td><button type="button" class="btn btn-sm ${isActive ? "btn-primary" : "btn-secondary"} lb-inspect-btn" data-lb-cand="${esc(m.label)}">${isActive ? "Active" : "Inspect →"}</button></td>
+            <td><div class="lb-actions-cell">${replaySameBtn}<button type="button" class="btn btn-sm ${isActive ? "btn-primary" : "btn-secondary"} lb-inspect-btn" data-lb-cand="${esc(m.label)}">${isActive ? "Active" : "Inspect →"}</button></div></td>
           </tr>`;
       }).join("");
       tbody.querySelectorAll(".lb-inspect-btn").forEach((btn) => {
@@ -1523,6 +1619,33 @@
           state.failureType = "";
           $("modal-leaderboard").classList.add("hidden");
           await refreshAll();
+        });
+      });
+      tbody.querySelectorAll(".lb-replay-same-btn").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const candLabel = btn.dataset.lbCand;
+          const isLocal = btn.dataset.lbLocal === "1";
+          const ids = (btn.dataset.lbMissing || "").split(",").filter(Boolean);
+          if (!ids.length) return;
+          if (!isLocal) {
+            if (!window.confirm(`Replay ${ids.length} request(s) on cloud candidate "${candLabel}" ($0 Primary)?`)) return;
+          }
+          const orig = btn.textContent;
+          btn.disabled = true;
+          btn.textContent = "Testing…";
+          try {
+            await api("/api/replay", {
+              method: "POST",
+              body: JSON.stringify({ candidate: candLabel, capture_ids: ids }),
+            });
+            showToast(`Replayed ${ids.length} request(s) on ${candLabel}`);
+            await loadLeaderboard();
+            await refreshAll();
+          } catch (e) {
+            showToast(`Replay error: ${e.message}`);
+            btn.disabled = false;
+            btn.textContent = orig;
+          }
         });
       });
     } catch (e) {
@@ -1633,7 +1756,9 @@
             </div>
             <div class="scan-cmp-metrics">
               <span>Parity: <strong>${Number(c.parity_pct || 0).toFixed(1)}%</strong> (${c.matched}/${c.compared})${c.status_note ? ` <span class="mono-muted">· ${esc(c.status_note)}</span>` : ""}</span>
-              <span>Savings: <strong class="accent-green">${fmtUsd(c.est_monthly_savings_usd)}/mo</strong></span>
+              <span>Savings: ${c.primary_pricing_unknown
+                ? `<strong class="accent-amber">${esc(c.pricing_note || `Savings unknown: set a price for ${c.observed_primary_model || "primary"}`)}</strong>`
+                : `<strong class="accent-green">${fmtUsd(c.est_monthly_savings_usd)}/mo</strong>`}</span>
               <span>Split Ready: <strong>${c.ready_workflows || 0}</strong></span>
             </div>
             <button type="button" class="btn btn-sm btn-secondary scan-inspect-cand-btn" data-cand="${esc(c.candidate)}">Inspect Side-by-Side Diffs →</button>

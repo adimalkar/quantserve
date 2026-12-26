@@ -60,6 +60,8 @@ from quantserve.shadow.judge import run_judge_on_ambiguous
 from quantserve.shadow.proxy import create_shadow_app
 from quantserve.shadow.replay import parse_uploaded_logs, replay_captures
 from quantserve.shadow.repo_scanner import (
+    clone_or_update_repo_url,
+    is_repo_url_like,
     run_codebase_scan_comparison,
     scan_codebase,
     serialize_scan_result,
@@ -656,17 +658,34 @@ def cmd_scan(args: Any) -> int:
         preview_candidates = [c for c in preview_candidates if c.label in want or c.model in want]
 
     max_rows_per_trace = max(0, int(getattr(args, "max_rows_per_trace", 25)))
+    raw_target = str(getattr(args, "path", ".") or ".").strip()
+    remote_meta: dict[str, Any] = {}
+    include_agent_sessions = not bool(getattr(args, "no_agent_sessions", False))
+    if not Path(raw_target).expanduser().is_dir() and is_repo_url_like(raw_target):
+        cloned_dir, remote_meta = clone_or_update_repo_url(raw_target, ref=getattr(args, "ref", None))
+        scan_target: str | Path = cloned_dir
+        include_agent_sessions = False
+    else:
+        scan_target = raw_target
+
     scan_res = scan_codebase(
-        getattr(args, "path", "."),
+        scan_target,
         primary=cfg.primary,
         candidates=preview_candidates,
         include_traces=not bool(getattr(args, "no_traces", False)),
-        include_agent_sessions=not bool(getattr(args, "no_agent_sessions", False)),
+        include_agent_sessions=include_agent_sessions,
         include_code=not bool(getattr(args, "no_code", False)),
         max_files=max(1, int(getattr(args, "max_files", 24))),
         max_git_commits=max(0, int(getattr(args, "max_commits", 6))),
         max_rows_per_trace=max_rows_per_trace or None,
     )
+    if remote_meta.get("repo_slug"):
+        scan_res["repo_name"] = remote_meta["repo_slug"]
+    if remote_meta.get("source_type") == "remote_url" and int(scan_res.get("scanned_files_count") or 0) == 0:
+        console.print(
+            f"[bold red]Cloned {scan_res['repo_name']} but found 0 scannable files.[/bold red]"
+        )
+        return 1
 
     do_run = bool(getattr(args, "run", False))
     do_import_traces = bool(getattr(args, "import_traces", False))
@@ -837,6 +856,19 @@ def cmd_scan(args: Any) -> int:
         print(json.dumps(run_res, indent=2))
         return 0
 
+    all_primary_failed = bool(
+        run_res.get("executed_tasks", 0) > 0
+        and run_res.get("primary_captured", 0) == 0
+        and run_res.get("imported_trace_rows", 0) == 0
+        and run_res.get("primary_errors")
+    )
+    if all_primary_failed:
+        err_detail = run_res["primary_errors"][0]["error"]
+        console.print(
+            f"[bold red]Primary failed on all {run_res['executed_tasks']} task(s)[/bold red] ({run_res['repo_name']}): {err_detail}"
+        )
+        return 1
+
     console.print(
         f"[bold green]Codebase scan comparison complete[/bold green] ({run_res['repo_name']}): "
         f"{run_res['imported_trace_rows']} trace row(s) imported · "
@@ -853,11 +885,14 @@ def cmd_scan(args: Any) -> int:
         cmp_tbl.add_column("Est. Savings", justify="right", style="green")
         cmp_tbl.add_column("Split Ready", justify="right")
         for c in run_res["comparisons"]:
+            v_str = str(c["verdict"])
+            if c.get("status_note"):
+                v_str = f"{v_str} ({c['status_note']})"
             cmp_tbl.add_row(
                 c["candidate"],
                 c["model"],
                 f"{c['parity_pct']:.1f}% ({c['matched']}/{c['compared']})",
-                c["verdict"],
+                v_str,
                 f"${c['est_monthly_savings_usd']:.2f}/mo",
                 str(c["ready_workflows"]),
             )

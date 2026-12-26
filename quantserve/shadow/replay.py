@@ -125,6 +125,7 @@ async def call_candidate_once(
     bridge_override: Optional[BridgeProfile] = None,
     expected_json_schema: Optional[Dict[str, Any]] = None,
     expect_json: bool = False,
+    role_label: str = "Candidate",
 ) -> Dict[str, Any]:
     """Invoke a candidate OpenAI-compatible or Anthropic endpoint with SQLite caching, 429 retry, and spend guard."""
     effective_timeout_s = target.resolved_timeout_s(timeout_s)
@@ -370,7 +371,7 @@ async def call_candidate_once(
             "completion_tokens": 0,
             "cost_usd": 0.0,
             "error": (
-                f"Candidate timed out after {effective_timeout_s:g}s ({type(exc).__name__} — "
+                f"{role_label} timed out after {effective_timeout_s:g}s ({type(exc).__name__} — "
                 f"increase candidate_timeout_s in quantserve.yaml or Configure)"
             ),
             "untested_reason": "candidate_timeout",
@@ -388,7 +389,7 @@ async def call_candidate_once(
             "prompt_tokens": 0,
             "completion_tokens": 0,
             "cost_usd": 0.0,
-            "error": f"Candidate unreachable ({type(exc).__name__}: {exc or target_url})",
+            "error": f"{role_label} unreachable ({type(exc).__name__}: {exc or target_url})",
             "untested_reason": "candidate_unreachable",
             "from_cache": False,
         }
@@ -405,7 +406,7 @@ async def call_candidate_once(
             "prompt_tokens": 0,
             "completion_tokens": 0,
             "cost_usd": 0.0,
-            "error": f"Candidate unreachable ({type(exc).__name__}, {e2e_ms:.0f} ms): {detail_msg} — is the server running?",
+            "error": f"{role_label} unreachable ({type(exc).__name__}, {e2e_ms:.0f} ms): {detail_msg} — is the server running?",
             "untested_reason": "candidate_unavailable",
             "from_cache": False,
         }

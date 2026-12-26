@@ -65,6 +65,11 @@ from quantserve.shadow.replay import (
     replay_captures,
 )
 from quantserve.shadow.repo_scanner import (
+    DiscoveredTrace,
+    browse_local_directory,
+    clone_or_update_repo_url,
+    discover_recent_agent_sessions,
+    is_repo_url_like,
     run_codebase_scan_comparison,
     scan_codebase,
     serialize_scan_result,
@@ -318,6 +323,7 @@ class ShadowServerState:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._queued_captures: List[str] = []
         self._scan_cache: Dict[str, Dict[str, Any]] = {}
+        self._recent_sessions_cache: Dict[str, Dict[str, Any]] = {}
         self.store.clear_stale_shadow_queue()
 
     def spawn_shadow(self, capture_id: str, coro: Any) -> asyncio.Task[Any]:
@@ -3181,8 +3187,143 @@ def create_shadow_app(
             }
         )
 
+    async def api_fs_browse(request: web.Request) -> web.Response:
+        """Safe local directory browser for the Studio folder picker (blocks OS/credential roots)."""
+        raw_path = request.query.get("path") or None
+        try:
+            listing = await asyncio.to_thread(browse_local_directory, raw_path)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        return web.json_response({"ok": True, **listing})
+
+    async def api_scan_recent_sessions(request: web.Request) -> web.Response:
+        """List recent local Claude Code & Codex sessions for 1-click $0 Primary testing."""
+        limit = min(20, max(1, int(request.query.get("limit", "8"))))
+        sessions = await asyncio.to_thread(discover_recent_agent_sessions, limit=limit)
+        state._recent_sessions_cache = {s["id"]: s for s in sessions}
+        public_sessions = []
+        for s in sessions:
+            pub = {k: v for k, v in s.items() if k != "path"}
+            # QA-72: Rough candidate replay cost estimate for recent session (based on file size & max_rows cap)
+            est_in = min(int(s.get("size_bytes") or 0) // 4, 250_000)
+            est_out = max(500, est_in // 12)
+            cand_usd = 0.0
+            has_unknown_cloud = False
+            for c in state.config.candidates:
+                rates, src = lookup_model_pricing(c.model, c.base_url, c.input_price_per_1m, c.output_price_per_1m)
+                if rates is not None:
+                    cand_usd += estimate_cost_usd(c.model, c.base_url, est_in, est_out, c.input_price_per_1m, c.output_price_per_1m)
+                elif src == "unknown":
+                    has_unknown_cloud = True
+            pub["est_candidate_cost_usd"] = round(cand_usd, 4)
+            pub["candidate_pricing_unknown"] = has_unknown_cloud
+            public_sessions.append(pub)
+        return web.json_response(
+            {
+                "ok": True,
+                "sessions": public_sessions,
+                "candidates": [
+                    {"label": c.label, "model": c.model, "base_url": c.base_url}
+                    for c in state.config.candidates
+                ],
+            }
+        )
+
+    async def api_scan_import_session(request: web.Request) -> web.Response:
+        """Import a server-discovered Claude Code or Codex session at $0 Primary cost and compare candidates."""
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"error": "Payload must be a JSON object"}, status=400)
+
+        sid = str(body.get("session_id") or "").strip()
+        if not sid:
+            return web.json_response({"error": "session_id is required"}, status=400)
+        if sid not in state._recent_sessions_cache:
+            refreshed = await asyncio.to_thread(discover_recent_agent_sessions, limit=20)
+            state._recent_sessions_cache = {s["id"]: s for s in refreshed}
+        sess = state._recent_sessions_cache.get(sid)
+        if sess is None:
+            return web.json_response({"error": f"Recent session '{sid}' not found; refresh recent sessions first."}, status=404)
+
+        max_rows = max(0, int(body.get("max_rows_per_trace", 25)))
+        cand_labels = body.get("candidate_labels")
+        if cand_labels is not None and not isinstance(cand_labels, list):
+            return web.json_response({"error": "candidate_labels must be a list"}, status=400)
+
+        tr = DiscoveredTrace(
+            id=sess["id"],
+            path=sess["path"],
+            rel_path=sess["rel_path"],
+            source=sess["source"],
+            format=sess["source"],
+            row_count=0,
+            size_bytes=int(sess.get("size_bytes") or 0),
+            estimated_prompt_tokens=0,
+            estimated_completion_tokens=0,
+            has_tools=True,
+            models=[],
+            preview=str(sess.get("preview") or ""),
+            modified_at=str(sess.get("modified_at") or ""),
+        )
+        synthetic_scan = {
+            "scan_id": f"sess_{sid}",
+            "repo_root": sess.get("cwd") or sess["project_name"],
+            "repo_name": sess["project_name"],
+            "traces": [tr],
+            "tasks": [],
+        }
+        tracked_ids: List[str] = []
+
+        def _track_start(cids: List[str]) -> None:
+            for qid in cids:
+                if qid not in tracked_ids:
+                    tracked_ids.append(qid)
+                if qid not in state._queued_captures:
+                    state._queued_captures.append(qid)
+                state.store.enqueue_shadow(qid)
+            state.notify_ui("queue")
+
+        def _track_done(_done: int, _total: int, qid: str, _outcome: Dict[str, Any]) -> None:
+            try:
+                state._queued_captures.remove(qid)
+            except ValueError:
+                pass
+            state.store.dequeue_shadow(qid)
+            state.notify_ui("queue")
+
+        try:
+            res = await run_codebase_scan_comparison(
+                store=state.store,
+                config=state.config,
+                scan_result=synthetic_scan,
+                trace_ids=[tr.id],
+                task_ids=[],
+                candidate_labels=[str(x) for x in cand_labels] if cand_labels is not None else None,
+                max_rows_per_trace=max_rows,
+                include_self_baseline=bool(body.get("include_self_baseline", False)),
+                circuit_breaker=state.circuit_breaker,
+                on_start=_track_start,
+                on_progress=_track_done,
+            )
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        finally:
+            for qid in tracked_ids:
+                if qid in state._queued_captures:
+                    try:
+                        state._queued_captures.remove(qid)
+                    except ValueError:
+                        pass
+                state.store.dequeue_shadow(qid)
+            state.notify_ui("summary")
+
+        return web.json_response(res)
+
     async def api_scan(request: web.Request) -> web.Response:
-        """Read-only Codebase Auto-Scan: discovers Mode 1 traces/sessions & Mode 2 full-scale repo tasks ($0 LLM calls)."""
+        """Read-only Codebase Auto-Scan: supports local paths AND public GitHub/Git URLs ($0 LLM calls)."""
         try:
             body = await request.json() if request.can_read_body else {}
         except Exception:
@@ -3190,7 +3331,13 @@ def create_shadow_app(
         if not isinstance(body, dict):
             return web.json_response({"error": "Scan payload must be a JSON object"}, status=400)
 
-        raw_path = str(body.get("path") or "").strip() or str(Path.cwd().resolve())
+        raw_repo_url = str(body.get("repo_url") or "").strip()
+        raw_ref = str(body.get("ref") or "").strip() or None
+        raw_path = str(body.get("path") or "").strip()
+        if not raw_repo_url and raw_path and is_repo_url_like(raw_path):
+            raw_repo_url = raw_path
+            raw_path = ""
+
         include_traces = bool(body.get("include_traces", True))
         include_agent_sessions = bool(body.get("include_agent_sessions", True))
         include_code = bool(body.get("include_code", True))
@@ -3198,10 +3345,23 @@ def create_shadow_app(
         max_git_commits = min(20, max(0, int(body.get("max_git_commits", 6))))
         max_rows_per_trace = max(0, int(body.get("max_rows_per_trace", 25)))
 
+        remote_meta: Dict[str, Any] = {"source_type": "local"}
         try:
+            if raw_repo_url:
+                cloned_dir, remote_meta = await asyncio.to_thread(
+                    clone_or_update_repo_url,
+                    raw_repo_url,
+                    ref=raw_ref,
+                )
+                target_path: str | Path = cloned_dir
+                # Remote clones do not match local Claude/Codex session cwds
+                include_agent_sessions = False
+            else:
+                target_path = raw_path or str(Path.cwd().resolve())
+
             scan_res = await asyncio.to_thread(
                 scan_codebase,
-                raw_path,
+                target_path,
                 primary=state.config.primary,
                 candidates=state.config.candidates,
                 include_traces=include_traces,
@@ -3216,6 +3376,14 @@ def create_shadow_app(
         except Exception as exc:
             return web.json_response({"error": f"Codebase scan failed: {exc}"}, status=500)
 
+        if remote_meta.get("source_type") == "remote_url" and int(scan_res.get("scanned_files_count") or 0) == 0:
+            return web.json_response(
+                {"error": f"Cloned {remote_meta.get('repo_slug') or 'repository'} but found 0 scannable files."},
+                status=400,
+            )
+        if remote_meta.get("repo_slug"):
+            scan_res["repo_name"] = remote_meta["repo_slug"]
+
         scan_id = str(scan_res["scan_id"])
         state._scan_cache[scan_id] = scan_res
         while len(state._scan_cache) > 8:
@@ -3227,7 +3395,7 @@ def create_shadow_app(
             primary=state.config.primary,
             candidates=state.config.candidates,
         )
-        return web.json_response({"ok": True, "default_cwd": str(Path.cwd().resolve()), **payload})
+        return web.json_response({"ok": True, "default_cwd": str(Path.cwd().resolve()), **remote_meta, **payload})
 
     async def api_scan_run(request: web.Request) -> web.Response:
         """Import selected Mode 1 traces ($0 Primary) and/or run Mode 2 full-scale repo tasks across 1+ candidates."""
@@ -3433,6 +3601,9 @@ def create_shadow_app(
     app.router.add_get("/api/discover", api_discover)
     app.router.add_post("/api/playground", api_playground)
     app.router.add_post("/api/upload", api_upload)
+    app.router.add_get("/api/fs/browse", api_fs_browse)
+    app.router.add_get("/api/scan/recent-sessions", api_scan_recent_sessions)
+    app.router.add_post("/api/scan/import-session", api_scan_import_session)
     app.router.add_post("/api/scan", api_scan)
     app.router.add_post("/api/scan/run", api_scan_run)
     app.router.add_post("/api/replay", api_replay)

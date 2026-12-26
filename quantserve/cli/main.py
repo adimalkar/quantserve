@@ -123,7 +123,8 @@ def build_parser() -> argparse.ArgumentParser:
         "scan",
         help="Auto-scan a codebase for LLM traces/agent sessions ($0 Primary) & full-scale repo benchmarks across models",
     )
-    p_scan.add_argument("path", nargs="?", default=".", help="Path to local repository directory (default: current directory)")
+    p_scan.add_argument("path", nargs="?", default=".", help="Local repository directory OR public GitHub/Git URL (e.g. fastapi/fastapi or https://github.com/owner/repo)")
+    p_scan.add_argument("--ref", type=str, default=None, help="Optional branch or tag when scanning a remote Git URL")
     p_scan.add_argument(
         "--import-traces",
         action="store_true",

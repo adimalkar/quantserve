@@ -32,7 +32,7 @@
 
       <div class="topbar-actions">
         <button id="btn-playground" class="btn btn-secondary">Playground</button>
-        <button id="btn-scan-repo" class="btn btn-secondary">Scan Repo</button>
+        <button id="btn-scan-repo" class="btn btn-secondary">Codebase</button>
         <button id="btn-upload" class="btn btn-secondary">Upload Logs</button>
         <button id="btn-config" class="btn btn-secondary">Configure</button>
         <button id="btn-demo" class="btn btn-primary">Load Demo</button>
@@ -129,12 +129,16 @@
 
         <div class="empty-card">
           <div class="step-num">2</div>
-          <h3>Scan a Codebase or Drop Logs</h3>
-          <p>Point QuantServe at any local repo to auto-fetch traces, Claude Code / Codex sessions, and full-scale repo files—or drop <code>.jsonl</code> / <code>.csv</code> logs.</p>
+          <h3>Scan a Codebase (Local or GitHub Link)</h3>
+          <p>Point QuantServe at a local folder, paste any public GitHub / Git repo URL, or 1-click import recent Claude Code / Codex sessions.</p>
           <div class="btn-group-col">
-            <button id="empty-open-scan" class="btn btn-secondary btn-full">Auto-Scan Local Codebase</button>
-            <button id="empty-open-playground" class="btn btn-ghost btn-full">Open Side-by-Side Playground</button>
-            <button id="empty-open-upload" class="btn btn-ghost btn-full">Drag &amp; Drop JSONL / CSV Logs</button>
+            <button id="empty-open-scan" class="btn btn-secondary btn-full">📁 Scan Local Folder (Browse…)</button>
+            <button id="empty-open-scan-url" class="btn btn-secondary btn-full">🔗 Scan GitHub / Git Repository Link</button>
+            <button id="empty-open-scan-sessions" class="btn btn-ghost btn-full">⚡ Test Recent Agent Session ($0 Primary)</button>
+            <div class="empty-mini-row">
+              <button id="empty-open-playground" class="btn btn-ghost btn-sm">Playground</button>
+              <button id="empty-open-upload" class="btn btn-ghost btn-sm">Drop JSONL / CSV</button>
+            </div>
           </div>
         </div>
 
@@ -431,30 +435,90 @@
     </div>
   </div>
 
-  <!-- Scan Repo Modal (Codebase Auto-Scan & Multi-Model Compare) -->
+  <!-- Scan Repo Modal (Codebase Auto-Scan: Local Folder, GitHub/Git URL & Recent Agent Sessions) -->
   <div id="modal-scan" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="scan-title">
     <div class="modal-card modal-scan-card">
       <div class="modal-head">
-        <h2 id="scan-title">Scan Codebase — Auto-Fetch Traces &amp; Full-Scale Benchmarks</h2>
+        <h2 id="scan-title">Codebase Scanner — Local Folder, GitHub Link &amp; Agent Sessions</h2>
         <button class="modal-close" data-close="modal-scan" aria-label="Close">✕</button>
       </div>
       <div class="modal-body">
-        <div class="scan-path-bar">
-          <input id="scan-path-input" type="text" placeholder="/path/to/your/repository" aria-label="Local repository path" />
-          <button id="btn-scan-discover" type="button" class="btn btn-primary">Scan Codebase</button>
+        <div class="scan-source-tabs" role="tablist" aria-label="Codebase source type">
+          <button type="button" class="scan-tab active" data-scan-tab="local">📁 Local Folder</button>
+          <button type="button" class="scan-tab" data-scan-tab="url">🔗 GitHub / Git URL</button>
+          <button type="button" class="scan-tab" data-scan-tab="sessions">⚡ Recent Agent Sessions ($0)</button>
         </div>
-        <div class="scan-options-row">
+
+        <!-- Tab 1: Local Folder + Visual Browser -->
+        <div id="scan-panel-local" class="scan-tab-panel">
+          <div class="scan-path-bar">
+            <input id="scan-path-input" type="text" placeholder="/path/to/your/repository" aria-label="Local repository path" />
+            <button id="btn-scan-browse-toggle" type="button" class="btn btn-secondary">Browse…</button>
+            <button id="btn-scan-discover" type="button" class="btn btn-primary">Scan Codebase</button>
+          </div>
+          <div id="scan-folder-browser" class="folder-browser hidden">
+            <div class="folder-browser-head">
+              <button id="btn-browse-up" type="button" class="btn btn-sm btn-ghost">↑ Up</button>
+              <span id="browse-current-path" class="folder-current-path"></span>
+              <button id="btn-browse-select" type="button" class="btn btn-sm btn-primary">Use Folder</button>
+            </div>
+            <div id="browse-sibling-repos" class="browse-siblings hidden"></div>
+            <div id="browse-dir-list" class="browse-dir-grid"></div>
+          </div>
+        </div>
+
+        <!-- Tab 2: GitHub / Git Repository URL -->
+        <div id="scan-panel-url" class="scan-tab-panel hidden">
+          <div class="scan-url-bar">
+            <input id="scan-url-input" type="text" placeholder="https://github.com/owner/repo  or  owner/repo" aria-label="GitHub or Git repository URL" />
+            <input id="scan-ref-input" type="text" class="scan-ref-input" placeholder="branch / tag (optional)" aria-label="Git branch or tag" />
+            <button id="btn-scan-discover-url" type="button" class="btn btn-primary">Clone &amp; Scan</button>
+          </div>
+          <div class="scan-url-examples">
+            <span class="mono-muted">Quick try:</span>
+            <button type="button" class="scan-example-chip" data-repo-url="fastapi/fastapi">fastapi/fastapi</button>
+            <button type="button" class="scan-example-chip" data-repo-url="pydantic/pydantic">pydantic/pydantic</button>
+            <button type="button" class="scan-example-chip" data-repo-url="adimalkar/quantserve">adimalkar/quantserve</button>
+          </div>
+        </div>
+
+        <!-- Tab 3: Recent Coding-Agent Sessions ($0 Primary) -->
+        <div id="scan-panel-sessions" class="scan-tab-panel hidden">
+          <div class="scan-section">
+            <div class="scan-section-head">
+              <div>
+                <strong>Recent Claude Code &amp; Codex Sessions</strong>
+                <span class="scan-pill ok">$0 Primary Cost</span>
+              </div>
+              <button id="btn-scan-refresh-sessions" type="button" class="btn btn-sm btn-secondary">Refresh</button>
+            </div>
+            <div id="scan-recent-sessions-list" class="scan-checklist">
+              <div class="scan-empty-row">Loading recent local Claude Code &amp; Codex sessions…</div>
+            </div>
+          </div>
+        </div>
+
+        <div id="scan-options-bar" class="scan-options-row">
           <label class="checkbox-row"><input id="scan-opt-agent" type="checkbox" checked /> Claude Code &amp; Codex sessions ($0 Primary)</label>
           <label class="checkbox-row"><input id="scan-opt-code" type="checkbox" checked /> Full codebase files, schemas &amp; git diffs</label>
           <label class="scan-inline-num">Max rows/trace <input id="scan-opt-max-rows" type="number" min="0" max="500" step="5" value="25" /></label>
         </div>
 
         <div id="scan-empty-hint" class="scan-empty-hint">
-          Click <strong>Scan Codebase</strong> to inspect files locally (<strong>0 API calls</strong>). QuantServe respects <code>.gitignore</code> and automatically skips <code>.env*</code>, credentials, lockfiles, and binaries.
+          Point to a <strong>Local Folder</strong> or paste a public <strong>GitHub / Git URL</strong> to discover traces, schemas, manifests, source modules, and recent git diffs (<strong>0 LLM API calls</strong>). Automatically respects <code>.gitignore</code> and skips <code>.env*</code>, credentials, lockfiles, and binaries.
         </div>
 
         <div id="scan-results" class="scan-results hidden">
           <div id="scan-summary-bar" class="scan-summary-bar"></div>
+
+          <div id="scan-presets-bar" class="scan-presets-bar">
+            <span class="mono-muted" style="font-size:11.5px;">Presets:</span>
+            <button type="button" class="scan-preset-btn" data-scan-preset="quick">⚡ Quick Check (5 files)</button>
+            <button type="button" class="scan-preset-btn active" data-scan-preset="all">📦 Everything</button>
+            <button type="button" class="scan-preset-btn" data-scan-preset="full">🧱 Full Codebase Only</button>
+            <button type="button" class="scan-preset-btn" data-scan-preset="traces">💰 Traces Only ($0 Primary)</button>
+            <button type="button" class="scan-preset-btn" data-scan-preset="diffs">🔀 Git Diffs Only</button>
+          </div>
 
           <div class="scan-section">
             <div class="scan-section-head">
@@ -502,9 +566,9 @@
           </div>
 
           <div id="scan-cost-bar" class="scan-cost-bar"></div>
-          <div id="scan-compare-output" class="scan-compare-output hidden"></div>
         </div>
 
+        <div id="scan-compare-output" class="scan-compare-output hidden"></div>
         <div id="scan-status" class="status-msg"></div>
       </div>
       <div class="modal-foot">

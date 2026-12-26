@@ -891,3 +891,405 @@ def test_cli_scan_help_and_dry_run_json(tmp_path: Path, capsys: pytest.CaptureFi
     assert compact["repo"] == "cli_repo"
     assert compact["tasks_count"] >= 7
 
+
+def test_normalize_repo_url_valid_and_security_guardrails() -> None:
+    from quantserve.shadow.repo_scanner import is_repo_url_like, normalize_repo_url
+
+    assert is_repo_url_like("https://github.com/fastapi/fastapi")
+    assert is_repo_url_like("fastapi/fastapi")
+    assert not is_repo_url_like(".")
+
+    url, slug, ref = normalize_repo_url("fastapi/fastapi")
+    assert url == "https://github.com/fastapi/fastapi.git"
+    assert slug == "fastapi/fastapi"
+    assert ref is None
+
+    url2, slug2, ref2 = normalize_repo_url("https://github.com/pydantic/pydantic/tree/v2.9")
+    assert url2 == "https://github.com/pydantic/pydantic.git"
+    assert slug2 == "pydantic/pydantic"
+    assert ref2 == "v2.9"
+
+    # Security rejections: non-HTTPS, credentials, SSRF loopback/private/metadata, option injection, bad ref
+    for bad in [
+        "file:///etc/passwd",
+        "http://github.com/owner/repo",
+        "ssh://git@github.com/owner/repo.git",
+        "ext::sh -c id",
+        "https://user:token@github.com/owner/repo",
+        "https://127.0.0.1/owner/repo",
+        "https://169.254.169.254/owner/repo",
+        "https://10.0.0.5/owner/repo",
+        "https://localhost/owner/repo",
+        "-uhttps://github.com/owner/repo",
+        "https://github.com/only-owner",
+    ]:
+        with pytest.raises(ValueError):
+            normalize_repo_url(bad)
+
+    with pytest.raises(ValueError):
+        normalize_repo_url("fastapi/fastapi", ref="--evil")
+    with pytest.raises(ValueError):
+        normalize_repo_url("fastapi/fastapi", ref="../secret")
+
+
+def test_browse_local_directory_and_recent_agent_sessions(tmp_path: Path) -> None:
+    from quantserve.shadow.repo_scanner import browse_local_directory, discover_recent_agent_sessions
+
+    ws = tmp_path / "workspace"
+    repo_a = ws / "alpha-repo"
+    repo_b = ws / "beta-repo"
+    plain_dir = ws / "notes"
+    hidden_dir = ws / ".secret_dir"
+    _init_sample_git_repo(repo_a)
+    _init_sample_git_repo(repo_b)
+    plain_dir.mkdir()
+    hidden_dir.mkdir()
+
+    listing = browse_local_directory(ws)
+    names = [d["name"] for d in listing["dirs"]]
+    assert ".secret_dir" not in names
+    assert names[:2] == ["alpha-repo", "beta-repo"]  # Git repos sorted first
+    assert listing["dirs"][0]["is_git_repo"] is True
+    assert listing["dirs"][2]["name"] == "notes" and listing["dirs"][2]["is_git_repo"] is False
+
+    # Inside repo_a, sibling_repos lists beta-repo
+    inside = browse_local_directory(repo_a)
+    assert inside["is_git_repo"] is True
+    assert any(r["name"] == "beta-repo" for r in inside["sibling_repos"])
+
+    if Path("/etc").exists():
+        with pytest.raises(ValueError):
+            browse_local_directory("/etc")
+
+    # Hermetic recent agent sessions discovery
+    cc_dir = tmp_path / "cc_proj"
+    (cc_dir / "-tmp-alpha-repo").mkdir(parents=True)
+    (cc_dir / "-tmp-alpha-repo" / "s1.jsonl").write_text(
+        json.dumps(
+            {
+                "type": "user",
+                "cwd": str(repo_a),
+                "message": {"role": "user", "content": "Refactor retry logic in acme/server.py"},
+            }
+        )
+        + "\n"
+        + (" " * 140)
+        + "\n",
+        encoding="utf-8",
+    )
+    cx_dir = tmp_path / "cx_sess" / "2026" / "12"
+    cx_dir.mkdir(parents=True)
+    (cx_dir / "rollout-1.jsonl").write_text(
+        json.dumps({"type": "session_meta", "payload": {"id": "cx-1", "cwd": str(repo_b)}})
+        + "\n"
+        + json.dumps(
+            {
+                "type": "response_item",
+                "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Fix failing test in beta"}]},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    recents = discover_recent_agent_sessions(limit=5, claude_projects_dir=cc_dir, codex_sessions_dir=tmp_path / "cx_sess")
+    assert len(recents) == 2
+    assert {r["source"] for r in recents} == {"claude_code", "codex"}
+    assert any("Refactor retry logic" in r["preview"] for r in recents)
+
+
+@pytest.mark.asyncio
+async def test_api_fs_browse_and_remote_url_guardrails(tmp_path: Path) -> None:
+    from aiohttp.test_utils import TestClient, TestServer
+    from quantserve.shadow.config import ShadowConfig
+    from quantserve.shadow.proxy import create_shadow_app
+    from quantserve.shadow.store import CaptureStore
+
+    repo = tmp_path / "demo_ws" / "my_app"
+    _init_sample_git_repo(repo)
+
+    cfg = ShadowConfig(db_path=str(tmp_path / "browse.db"))
+    store = CaptureStore(cfg.db_path)
+    app = create_shadow_app(cfg, store)
+    try:
+        async with TestClient(TestServer(app)) as client:
+            r1 = await client.get(f"/api/fs/browse?path={tmp_path / 'demo_ws'}")
+            assert r1.status == 200
+            d1 = await r1.json()
+            assert d1["ok"] is True
+            assert any(x["name"] == "my_app" and x["is_git_repo"] for x in d1["dirs"])
+
+            if Path("/etc").exists():
+                r_bad = await client.get("/api/fs/browse?path=/etc")
+                assert r_bad.status == 400
+
+            r_ssrf = await client.post("/api/scan", json={"repo_url": "https://127.0.0.1/a/b"})
+            assert r_ssrf.status == 400
+
+            r_file = await client.post("/api/scan", json={"repo_url": "file:///etc/passwd"})
+            assert r_file.status == 400
+
+            r_sess = await client.get("/api/scan/recent-sessions?limit=4")
+            assert r_sess.status == 200
+            d_sess = await r_sess.json()
+            assert d_sess["ok"] is True and isinstance(d_sess["sessions"], list)
+    finally:
+        store.close()
+
+
+def test_qa76_atomic_clone_timeout_cleanup_and_corrupt_cache_purge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """QA-76: Timed-out clones clean up temp dirs; corrupt empty cache dirs are purged; empty checkouts error."""
+    import hashlib
+    import subprocess
+    from quantserve.shadow import repo_scanner as rs
+
+    cache_dir = tmp_path / "repo_cache"
+    clone_url, _slug, _ref = rs.normalize_repo_url("https://github.com/example/demo")
+    key_hash = hashlib.sha256(f"{clone_url}@".encode("utf-8")).hexdigest()[:12]
+    corrupt_dest = cache_dir / f"repo_{key_hash}"
+    (corrupt_dest / ".git").mkdir(parents=True)
+    # Note: 0 worktree files inside corrupt_dest (simulating legacy interrupted clone)
+
+    # 1. Timeout during clone into temp dir must clean up .tmp_* and leave no corrupt cache
+    def _fake_timeout(cmd, *args, **kwargs):
+        if cmd[:2] == ["git", "clone"]:
+            tmp_target = Path(cmd[-1])
+            (tmp_target / ".git").mkdir(parents=True, exist_ok=True)
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=1.0)
+        return subprocess.CompletedProcess(cmd, 1, "", "no head")
+
+    monkeypatch.setattr(subprocess, "run", _fake_timeout)
+    with pytest.raises(ValueError, match="Timed out cloning"):
+        rs.clone_or_update_repo_url("https://github.com/example/demo", cache_dir=cache_dir, timeout_s=1.0)
+
+    assert not corrupt_dest.exists(), "Corrupt empty cache folder must be purged before clone"
+    assert not list(cache_dir.glob(".tmp_*")), "Temporary clone folder must be deleted on timeout"
+
+    # 2. Empty checkout (0 files besides .git) must raise ValueError and clean up
+    def _fake_empty_clone(cmd, *args, **kwargs):
+        if cmd[:2] == ["git", "clone"]:
+            tmp_target = Path(cmd[-1])
+            (tmp_target / ".git").mkdir(parents=True, exist_ok=True)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return subprocess.CompletedProcess(cmd, 0, "abc123\n", "")
+
+    monkeypatch.setattr(subprocess, "run", _fake_empty_clone)
+    with pytest.raises(ValueError, match="0 files"):
+        rs.clone_or_update_repo_url("https://github.com/example/demo", cache_dir=cache_dir, timeout_s=5.0)
+    assert not corrupt_dest.exists()
+    assert not list(cache_dir.glob(".tmp_*"))
+
+    # 3. Retry succeeds: atomic rename populates final repo_<hash> with real files
+    def _fake_good_clone(cmd, *args, **kwargs):
+        if cmd[:2] == ["git", "clone"]:
+            tmp_target = Path(cmd[-1])
+            (tmp_target / ".git").mkdir(parents=True, exist_ok=True)
+            (tmp_target / "app.py").write_text("def hello():\n    return 'world'\n", encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        if "rev-parse" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, "deadbeef\n", "")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", _fake_good_clone)
+    dest, meta = rs.clone_or_update_repo_url("https://github.com/example/demo", cache_dir=cache_dir, timeout_s=5.0)
+    assert dest == corrupt_dest.resolve()
+    assert (dest / "app.py").is_file()
+    assert meta["cached"] is False
+    assert not list(cache_dir.glob(".tmp_*"))
+
+
+def test_qa78_recent_sessions_env_vars_boilerplate_filter_and_size_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """QA-78: Honor CLAUDE_CONFIG_DIR & CODEX_HOME, skip AGENTS.md/environment_context boilerplate, allow >25 MB."""
+    from quantserve.shadow import repo_scanner as rs
+
+    assert rs._MAX_SESSION_DISCOVERY_BYTES >= 200 * 1024 * 1024
+
+    cc_home = tmp_path / "custom_claude"
+    cc_proj = cc_home / "projects" / "-tmp-my-service"
+    cc_proj.mkdir(parents=True)
+    (cc_proj / "sess1.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "user",
+                        "cwd": str(tmp_path / "my-service"),
+                        "message": {"role": "user", "content": "# AGENTS.md instructions for /tmp/my-service\nFollow rules."},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "user",
+                        "cwd": str(tmp_path / "my-service"),
+                        "message": {"role": "user", "content": "<environment_context><cwd>/tmp</cwd></environment_context>"},
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "user",
+                        "cwd": str(tmp_path / "my-service"),
+                        "message": {"role": "user", "content": "Investigate OOM spike in billing worker"},
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    cx_home = tmp_path / "custom_codex"
+    cx_sess = cx_home / "sessions" / "2026" / "12"
+    cx_sess.mkdir(parents=True)
+    (cx_sess / "rollout-demo.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps({"type": "session_meta", "payload": {"id": "cx-42", "cwd": str(tmp_path / "codex-app")}}),
+                json.dumps(
+                    {
+                        "type": "response_item",
+                        "payload": {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "# AGENTS.md instructions\nUse uv run."}],
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "response_item",
+                        "payload": {
+                            "type": "message",
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "Add pagination to /api/orders endpoint"}],
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(cc_home))
+    monkeypatch.setenv("CODEX_HOME", str(cx_home))
+
+    recents = rs.discover_recent_agent_sessions(limit=10)
+    by_src = {r["source"]: r for r in recents}
+    assert set(by_src.keys()) == {"claude_code", "codex"}
+    assert "Investigate OOM spike in billing worker" in by_src["claude_code"]["preview"]
+    assert "AGENTS.md" not in by_src["claude_code"]["preview"]
+    assert by_src["claude_code"]["modified_at"]
+    assert "Add pagination to /api/orders endpoint" in by_src["codex"]["preview"]
+    assert "AGENTS.md" not in by_src["codex"]["preview"]
+    assert by_src["codex"]["modified_at"]
+
+
+@pytest.mark.asyncio
+async def test_qa79_url_normalization_and_primary_candidate_error_labels(tmp_path: Path) -> None:
+    """QA-79: Accept schemeless github.com/owner/repo, parse /blob/main/file cleanly, label Primary vs Candidate errors."""
+    import socket
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+    from quantserve.shadow.config import ShadowConfig
+    from quantserve.shadow.repo_scanner import (
+        is_repo_url_like,
+        normalize_repo_url,
+        run_codebase_scan_comparison,
+    )
+    from quantserve.shadow.store import CaptureStore
+
+    # 1. URL parsing
+    assert is_repo_url_like("github.com/pallets/click")
+    url1, slug1, ref1 = normalize_repo_url("github.com/pallets/click")
+    assert url1 == "https://github.com/pallets/click.git"
+    assert slug1 == "pallets/click"
+    assert ref1 is None
+
+    url2, slug2, ref2 = normalize_repo_url("https://github.com/pallets/click/blob/main/README.md")
+    assert url2 == "https://github.com/pallets/click.git"
+    assert slug2 == "pallets/click"
+    assert ref2 == "main"
+
+    url3, slug3, ref3 = normalize_repo_url("https://github.com/pallets/click/tree/v8.1/src/click")
+    assert url3 == "https://github.com/pallets/click.git"
+    assert slug3 == "pallets/click"
+    assert ref3 == "v8.1"
+
+    # Find a closed local port for unreachable tests
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        dead_port = s.getsockname()[1]
+    dead_url = f"http://127.0.0.1:{dead_port}/v1"
+
+    repo = tmp_path / "qa79_repo"
+    _init_sample_git_repo(repo)
+    scan_res = scan_codebase(repo, include_agent_sessions=False)
+    one_task = scan_res["tasks"][0]
+
+    # 2. Primary unreachable -> error message MUST say "Primary" (not "Candidate")
+    cfg_dead_primary = ShadowConfig(
+        primary=EndpointTarget(label="Primary", base_url=dead_url, model="gpt-4o", timeout_s=2.0),
+        candidates=[EndpointTarget(label="Cand", base_url=dead_url, model="qwen", timeout_s=2.0)],
+        db_path=str(tmp_path / "qa79_p.db"),
+    )
+    store1 = CaptureStore(cfg_dead_primary.db_path)
+    try:
+        res1 = await run_codebase_scan_comparison(
+            store=store1,
+            config=cfg_dead_primary,
+            scan_result=scan_res,
+            trace_ids=[],
+            task_ids=[one_task.id],
+            use_cache=False,
+        )
+        assert res1["primary_captured"] == 0
+        assert res1["primary_errors"]
+        err_msg = res1["primary_errors"][0]["error"]
+        assert "Primary" in err_msg
+        assert "Candidate unreachable" not in err_msg
+    finally:
+        store1.close()
+
+    # 3. Primary works, Candidate unreachable -> status_note explains why NO_DATA 0/0 happened
+    async def _ok_primary(request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "id": "chatcmpl-p79",
+                "model": "gpt-4o",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": '{"ok":true}'}}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 10},
+            }
+        )
+
+    p_app = web.Application()
+    p_app.router.add_post("/v1/chat/completions", _ok_primary)
+    async with TestServer(p_app) as p_srv:
+        cfg_dead_cand = ShadowConfig(
+            primary=EndpointTarget(label="Primary", base_url=f"http://{p_srv.host}:{p_srv.port}/v1", model="gpt-4o"),
+            candidates=[EndpointTarget(label="DeadCand", base_url=dead_url, model="qwen", timeout_s=2.0)],
+            db_path=str(tmp_path / "qa79_c.db"),
+        )
+        store2 = CaptureStore(cfg_dead_cand.db_path)
+        try:
+            res2 = await run_codebase_scan_comparison(
+                store=store2,
+                config=cfg_dead_cand,
+                scan_result=scan_res,
+                trace_ids=[],
+                task_ids=[one_task.id],
+                use_cache=False,
+            )
+            assert res2["primary_captured"] == 1
+            assert len(res2["comparisons"]) == 1
+            cmp0 = res2["comparisons"][0]
+            assert cmp0["compared"] == 0
+            assert cmp0["untested"] >= 1
+            assert cmp0["status_note"] and "untested" in cmp0["status_note"].lower()
+        finally:
+            store2.close()
+
+
+

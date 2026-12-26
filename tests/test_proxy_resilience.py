@@ -206,6 +206,24 @@ async def test_anthropic_count_tokens_forwards_and_falls_back_locally(tmp_path: 
             assert r_fb.status_code == 200
             assert r_fb.headers["X-QuantServe-Route"] == "local-count-tokens"
             assert r_fb.json()["input_tokens"] > 0
+            assert "X-QuantServe-Count-Note" not in r_up.headers
+            assert r_fb.headers["X-QuantServe-Count-Note"] == "heuristic-estimate"
+
+            url = f"{proxy_url}/v1/messages/count_tokens"
+            for invalid in ({}, {"messages": []}, {"messages": "hello"}, {"messages": [None]}):
+                response = await client.post(url, json=invalid)
+                assert response.status_code == 400
+                assert response.json()["error"]["type"] == "invalid_request_error"
+
+            text = {"type": "text", "text": "Describe"}
+            image = {"type": "image", "source": {"type": "url", "url": "https://example.org/a.png"}}
+            counts = []
+            for n in (0, 1, 4):
+                payload = {"messages": [{"role": "user", "content": [text] + [image] * n}]}
+                response = await client.post(url, json=payload)
+                counts.append(response.json()["input_tokens"])
+            assert counts[0] < counts[1] < counts[2]
+            assert counts[2] - counts[0] == 4 * (counts[1] - counts[0])
     finally:
         await proxy_runner.cleanup()
         await anth_runner.cleanup()

@@ -467,6 +467,8 @@ Auto-Bridge analyzes your captured shadow divergences and automatically generate
 ### Can QuantServe shadow-test Anthropic `/v1/messages` against OpenAI-compatible or local Ollama/vLLM models?
 Yes. QuantServe natively proxies Anthropic `/v1/messages` (including SSE streaming and tool calls) and translates `system`, `tool_use`, `tool_result`, and `input_schema` bidirectionally so you can compare Claude directly against DeepSeek, OpenAI, OpenRouter, Ollama, vLLM, or another Claude model.
 
+When the primary cannot supply a count for `/v1/messages/count_tokens`, the local fallback sets `X-QuantServe-Count-Note: heuristic-estimate`. It estimates one token per four serialized characters of normalized messages and tools, plus 1,000 tokens per top-level image block regardless of size. Reserve room for output and extra headroom for images and tool schemas. Near the context limit, check with the target model's tokenizer.
+
 ### How is QuantServe different from LiteLLM Proxy or Promptfoo?
 LiteLLM is an API gateway focused on routing across providers (requiring Postgres/Redis for full UI/logging), and Promptfoo focuses on offline YAML test suites. QuantServe requires zero external infrastructure (single Python + SQLite install) and combines live OpenAI + Anthropic shadow mirroring, a 3-pane visual diff & savings UI, `$0` deterministic JSON/tool regression checks, **1-Click Auto-Bridge** self-healing adapters, 5 third-party token & quota savers, gradual `0% → 100%` canary routing, and a thin 3-tool MCP server.
 

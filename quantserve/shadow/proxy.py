@@ -2341,6 +2341,14 @@ def create_shadow_app(
                 status=400,
             )
 
+        messages = body.get("messages")
+        if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
+            return web.json_response(
+                {"type": "error", "error": {"type": "invalid_request_error",
+                                            "message": "messages must be a non-empty list of objects"}},
+                status=400,
+            )
+
         cfg = state.config
         primary = cfg.primary
         # Forward to Anthropic Primary when Primary speaks Anthropic; fall back cleanly to local estimation otherwise.
@@ -2370,10 +2378,19 @@ def create_shadow_app(
                 logger.debug("Anthropic count_tokens upstream fallback (%s): %s", count_url, exc)
 
         normalized = anthropic_request_to_openai(body)
-        est_tokens = estimate_prompt_tokens(normalized["messages"], normalized["tools"])
+        # The text translation drops top-level images. Use a fixed allowance
+        # without tokenizing base64 data or fetching remote URLs.
+        images = sum(
+            1 for msg in messages if isinstance(msg.get("content"), list)
+            for block in msg["content"] if isinstance(block, dict) and block.get("type") == "image"
+        )
+        est_tokens = estimate_prompt_tokens(normalized["messages"], normalized["tools"]) + 1000 * images
         return web.json_response(
             {"input_tokens": max(1, int(est_tokens))},
-            headers={"X-QuantServe-Route": "local-count-tokens"},
+            headers={
+                "X-QuantServe-Route": "local-count-tokens",
+                "X-QuantServe-Count-Note": "heuristic-estimate",
+            },
         )
 
     # =========================================================================

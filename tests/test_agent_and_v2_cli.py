@@ -291,3 +291,199 @@ def test_reinit_preserves_previously_configured_candidate_model_as_default(tmp_p
     assert any("default 2" in p for p in prompts_seen)
     assert load_shadow_config(cfg_path).candidates[0].model == "qwen4-35b"
     assert cfg_path.with_name("quantserve.yaml.bak").is_file()
+
+
+def test_readonly_cli_does_not_create_missing_db_and_reports_path(tmp_path: Path, monkeypatch, capsys):
+    """Regression for #124: read-only CLI commands in an empty folder report DB path/flags without creating a DB."""
+    studio_dir = tmp_path / "studio"
+    project_dir = tmp_path / "project"
+    studio_dir.mkdir()
+    project_dir.mkdir()
+
+    # Seed Studio's capture store and config in studio_dir
+    studio_db = studio_dir / ".quantserve" / "captures.db"
+    studio_store = CaptureStore(studio_db)
+    try:
+        load_demo_dataset(studio_store)
+    finally:
+        studio_store.close()
+    studio_cfg = studio_dir / "quantserve.yaml"
+    studio_cfg.write_text("db_path: .quantserve/captures.db\n", encoding="utf-8")
+
+    monkeypatch.chdir(project_dir)
+    expected_missing_db = (project_dir / ".quantserve" / "captures.db").resolve()
+
+    # 1. status --agent reports NO_DATA, resolved path, and --db/--config hint without creating .quantserve/
+    assert cli_main(["status", "--agent"]) == 0
+    agent_raw = capsys.readouterr().out.strip()
+    assert len(agent_raw) < 900
+    agent_data = json.loads(agent_raw)
+    assert agent_data["verdict"] == "NO_DATA"
+    assert agent_data["db_path"] == str(expected_missing_db)
+    assert agent_data["db_exists"] is False
+    assert "--db" in agent_data["hint"] and "--config" in agent_data["hint"]
+    assert str(expected_missing_db) in agent_data["verdict_summary"]
+    assert not (project_dir / ".quantserve").exists()
+
+    # 2. human status output also names the full path (never truncated) and flags without creating a DB
+    assert cli_main(["status"]) == 0
+    human_out = capsys.readouterr().out
+    assert "NO_DATA" in human_out
+    assert str(expected_missing_db) in re.sub(r"[│\s]+", "", human_out)
+    assert "--db" in human_out and "--config" in human_out
+    assert not (project_dir / ".quantserve").exists()
+
+    # 3. inspect fails cleanly with path and flags, and creates no DB
+    assert cli_main(["inspect", "vllm-agent-t2-edit"]) == 1
+    inspect_err = capsys.readouterr().err
+    assert str(expected_missing_db) in inspect_err
+    assert "--db" in inspect_err and "--config" in inspect_err
+    assert not (project_dir / ".quantserve").exists()
+
+    # 4. task list is also read-only and creates no DB
+    assert cli_main(["task", "list"]) == 0
+    task_out = capsys.readouterr().out
+    assert str(expected_missing_db) in task_out
+    assert not (project_dir / ".quantserve").exists()
+
+    # 5. Pointing to Studio via --db or --config reads the 36 captures and still creates nothing in project_dir
+    assert cli_main(["status", "--db", str(studio_db), "--agent"]) == 0
+    by_db = json.loads(capsys.readouterr().out)
+    assert by_db["compared"] == 36
+    assert "db_path" not in by_db  # compact digest stays unchanged when data exists
+
+    assert cli_main(["status", "--config", str(studio_cfg), "--agent"]) == 0
+    by_cfg = json.loads(capsys.readouterr().out)
+    assert by_cfg["compared"] == 36
+    assert not (project_dir / ".quantserve").exists()
+
+
+def test_mcp_stdio_from_empty_folder_does_not_create_db_and_reports_path(tmp_path: Path):
+    """Regression for #124: stdio MCP summary/inspect in an empty folder report DB path/flags without creating a DB."""
+    import subprocess
+    import sys
+
+    studio_dir = tmp_path / "studio"
+    project_dir = tmp_path / "project"
+    studio_dir.mkdir()
+    project_dir.mkdir()
+
+    studio_db = studio_dir / ".quantserve" / "captures.db"
+    studio_store = CaptureStore(studio_db)
+    try:
+        load_demo_dataset(studio_store)
+    finally:
+        studio_store.close()
+    studio_cfg = studio_dir / "quantserve.yaml"
+    studio_cfg.write_text("db_path: .quantserve/captures.db\n", encoding="utf-8")
+
+    stdin_lines = "\n".join(
+        [
+            json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}}),
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "quantserve_summary", "arguments": {}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "quantserve_inspect", "arguments": {"capture_id": "vllm-agent-t2-edit"}}}),
+        ]
+    ) + "\n"
+
+    # Run from project_dir with no database
+    proc = subprocess.run(
+        [sys.executable, "-m", "quantserve", "mcp"],
+        cwd=str(project_dir),
+        input=stdin_lines,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    frames = [json.loads(ln) for ln in proc.stdout.splitlines() if ln.strip()]
+    assert len(frames) == 3
+
+    expected_missing_db = (project_dir / ".quantserve" / "captures.db").resolve()
+    sum_res = frames[1]["result"]
+    assert sum_res["isError"] is False
+    sum_data = sum_res["structuredContent"]
+    assert sum_data["verdict"] == "NO_DATA"
+    assert sum_data["db_path"] == str(expected_missing_db)
+    assert sum_data["db_exists"] is False
+    assert "--db" in sum_data["hint"] and "--config" in sum_data["hint"]
+    assert str(expected_missing_db) in sum_data["verdict_summary"]
+
+    insp_res = frames[2]["result"]
+    assert insp_res["isError"] is True
+    insp_err = json.loads(insp_res["content"][0]["text"])["error"]
+    assert str(expected_missing_db) in insp_err
+    assert "--db" in insp_err and "--config" in insp_err
+
+    # Crucially: no .quantserve directory or database file was created in project_dir
+    assert not (project_dir / ".quantserve").exists()
+
+    # Running MCP from project_dir with --config pointing to studio_dir reads Studio's DB cleanly
+    proc_cfg = subprocess.run(
+        [sys.executable, "-m", "quantserve", "mcp", "--config", str(studio_cfg)],
+        cwd=str(project_dir),
+        input=stdin_lines,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert proc_cfg.returncode == 0, proc_cfg.stderr
+    cfg_frames = [json.loads(ln) for ln in proc_cfg.stdout.splitlines() if ln.strip()]
+    assert cfg_frames[1]["result"]["structuredContent"]["compared"] == 36
+    assert cfg_frames[2]["result"]["isError"] is False
+    assert cfg_frames[2]["result"]["structuredContent"]["id"] == "vllm-agent-t2-edit"
+    assert not (project_dir / ".quantserve").exists()
+
+
+@pytest.mark.asyncio
+async def test_mcp_server_observes_database_created_after_startup(tmp_path: Path):
+    """A read-only MCP server started before Studio creates the DB sees captures once the DB appears."""
+    db_path = tmp_path / ".quantserve" / "captures.db"
+    server = QuantServeMCPServer(config=ShadowConfig(db_path=str(db_path)))
+    try:
+        r1 = await server.handle_request(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "quantserve_summary", "arguments": {}}}
+        )
+        assert r1["result"]["structuredContent"]["verdict"] == "NO_DATA"
+        assert r1["result"]["structuredContent"]["db_exists"] is False
+        assert not db_path.parent.exists()
+
+        # Studio later creates and populates the DB
+        writer = CaptureStore(db_path)
+        try:
+            load_demo_dataset(writer)
+        finally:
+            writer.close()
+
+        r2 = await server.handle_request(
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "quantserve_summary", "arguments": {}}}
+        )
+        assert r2["result"]["structuredContent"]["compared"] == 36
+    finally:
+        server.store.close()
+
+
+def test_status_on_existing_empty_db_reports_path_and_db_exists_true(tmp_path: Path, capsys):
+    empty_db = tmp_path / "empty.db"
+    store = CaptureStore(empty_db)
+    store.close()
+
+    assert cli_main(["status", "--db", str(empty_db), "--agent"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["verdict"] == "NO_DATA"
+    assert data["db_path"] == str(empty_db.resolve())
+    assert data["db_exists"] is True
+    assert "--db" in data["hint"] and "--config" in data["hint"]
+    assert str(empty_db.resolve()) in data["verdict_summary"]
+
+
+def test_workflow_reads_leave_a_missing_database_absent(tmp_path: Path):
+    db_path = tmp_path / "missing" / "captures.db"
+    store = CaptureStore(db_path, create=False)
+    try:
+        assert store.get_workflow_breakdown()["total_workflows"] == 0
+        assert store.get_workflow_live_verify_stats("workflow", "candidate")["compared"] == 0
+        assert not db_path.parent.exists()
+    finally:
+        store.close()

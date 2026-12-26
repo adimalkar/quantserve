@@ -161,14 +161,47 @@ def _effective_diff(row: sqlite3.Row) -> tuple[str, str]:
 class CaptureStore:
     """Thread-safe local SQLite store for shadow captures, diffs, response cache, and spend limits."""
 
-    def __init__(self, db_path: str | Path = ".quantserve/captures.db"):
+    def __init__(self, db_path: str | Path = ".quantserve/captures.db", *, create: bool = True):
+        self._is_memory = str(db_path) == ":memory:"
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._listeners: List[Callable[[str], None]] = []
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._init_schema()
+        self._conn: Optional[sqlite3.Connection] = None
+        if create or self._is_memory or self.db_path.is_file():
+            self._open(create=create)
+
+    @property
+    def resolved_db_path(self) -> str:
+        return ":memory:" if self._is_memory else str(self.db_path.resolve())
+
+    @property
+    def exists(self) -> bool:
+        return self._is_memory or self._conn is not None or self.db_path.is_file()
+
+    def _open(self, *, create: bool = True) -> sqlite3.Connection:
+        with self._lock:
+            if self._conn is not None:
+                return self._conn
+            if not self._is_memory:
+                if create:
+                    self.db_path.parent.mkdir(parents=True, exist_ok=True)
+                elif not self.db_path.is_file():
+                    raise FileNotFoundError(f"Capture database not found: {self.resolved_db_path}")
+            self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+            self._conn.row_factory = sqlite3.Row
+            self._init_schema()
+            return self._conn
+
+    def _ensure_read_conn(self) -> Optional[sqlite3.Connection]:
+        with self._lock:
+            if self._conn is not None:
+                return self._conn
+            if self._is_memory or self.db_path.is_file():
+                return self._open(create=False)
+            return None
+
+    def _ensure_write_conn(self) -> sqlite3.Connection:
+        return self._open(create=True)
 
     def add_change_listener(self, callback: Callable[[str], None]) -> None:
         with self._lock:
@@ -190,7 +223,9 @@ class CaptureStore:
 
     def close(self) -> None:
         with self._lock:
-            self._conn.close()
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -325,7 +360,10 @@ class CaptureStore:
     # --- Content-Addressed Cache ---
     def get_cached_response(self, cache_key: str, max_age_s: Optional[float] = None) -> Optional[Dict[str, Any]]:
         with self._lock:
-            row = self._conn.execute(
+            conn = self._ensure_read_conn()
+            if conn is None:
+                return None
+            row = conn.execute(
                 "SELECT created_at, response_json FROM response_cache WHERE cache_key = ?",
                 (cache_key,),
             ).fetchone()
@@ -345,22 +383,29 @@ class CaptureStore:
 
     def put_cached_response(self, cache_key: str, response: Dict[str, Any]) -> None:
         with self._lock:
-            self._conn.execute(
+            conn = self._ensure_write_conn()
+            conn.execute(
                 "INSERT OR REPLACE INTO response_cache (cache_key, created_at, response_json) VALUES (?, ?, ?)",
                 (cache_key, _utc_now_iso(), json.dumps(response)),
             )
-            self._conn.commit()
+            conn.commit()
 
     def clear_cache(self) -> int:
         with self._lock:
-            cur = self._conn.execute("DELETE FROM response_cache")
-            self._conn.commit()
+            conn = self._ensure_read_conn()
+            if conn is None:
+                return 0
+            cur = conn.execute("DELETE FROM response_cache")
+            conn.commit()
             return cur.rowcount
 
     # --- Spend Guard ---
     def get_today_spend_usd(self) -> float:
         with self._lock:
-            row = self._conn.execute(
+            conn = self._ensure_read_conn()
+            if conn is None:
+                return 0.0
+            row = conn.execute(
                 "SELECT spend_usd FROM spend_ledger WHERE day = ?",
                 (_utc_today(),),
             ).fetchone()
@@ -371,14 +416,15 @@ class CaptureStore:
             return self.get_today_spend_usd()
         day = _utc_today()
         with self._lock:
-            self._conn.execute(
+            conn = self._ensure_write_conn()
+            conn.execute(
                 """
                 INSERT INTO spend_ledger (day, spend_usd) VALUES (?, ?)
                 ON CONFLICT(day) DO UPDATE SET spend_usd = spend_usd + excluded.spend_usd
                 """,
                 (day, float(delta_usd)),
             )
-            self._conn.commit()
+            conn.commit()
             return self.get_today_spend_usd()
 
     # --- Token & Quota Savings Ledger ---
@@ -391,7 +437,8 @@ class CaptureStore:
         detail: str = "",
     ) -> None:
         with self._lock:
-            self._conn.execute(
+            conn = self._ensure_write_conn()
+            conn.execute(
                 """
                 INSERT INTO savings_ledger (created_at, day, event_type, tokens_saved, cost_saved_usd, model, detail)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -406,32 +453,49 @@ class CaptureStore:
                     str(detail or "")[:240],
                 ),
             )
-            self._conn.commit()
+            conn.commit()
 
     def get_savings_summary(self) -> Dict[str, Any]:
         today = _utc_today()
         with self._lock:
+            conn = self._ensure_read_conn()
+            if conn is None:
+                return {
+                    "total_tokens_saved": 0,
+                    "total_cost_saved_usd": 0.0,
+                    "today_tokens_saved": 0,
+                    "today_cost_saved_usd": 0.0,
+                    "provider_cached_tokens": 0,
+                    "primary_cache_hits": 0,
+                    "loops_blocked": 0,
+                    "auxiliary_offloads": 0,
+                    "prompt_cache_injections": 0,
+                    "prompt_cache_read_events": 0,
+                    "quota_fallbacks": 0,
+                    "prefix_bust_warnings": 0,
+                    "last_prefix_bust_detail": None,
+                }
             # Exclude passive provider-native cache reads (`provider_cache_read`) so DeepSeek/OpenAI
             # automatic cache hits are never inflated into QuantServe-attributed savings.
-            totals = self._conn.execute(
+            totals = conn.execute(
                 "SELECT COALESCE(SUM(tokens_saved), 0) AS t, COALESCE(SUM(cost_saved_usd), 0.0) AS c "
                 "FROM savings_ledger WHERE event_type != 'provider_cache_read'"
             ).fetchone()
-            today_row = self._conn.execute(
+            today_row = conn.execute(
                 "SELECT COALESCE(SUM(tokens_saved), 0) AS t, COALESCE(SUM(cost_saved_usd), 0.0) AS c "
                 "FROM savings_ledger WHERE day = ? AND event_type != 'provider_cache_read'",
                 (today,),
             ).fetchone()
-            prov_row = self._conn.execute(
+            prov_row = conn.execute(
                 "SELECT COALESCE(SUM(tokens_saved), 0) AS t FROM savings_ledger WHERE event_type = 'provider_cache_read'"
             ).fetchone()
             counts = {
                 str(r["event_type"]): int(r["cnt"])
-                for r in self._conn.execute(
+                for r in conn.execute(
                     "SELECT event_type, COUNT(*) AS cnt FROM savings_ledger GROUP BY event_type"
                 ).fetchall()
             }
-            last_bust = self._conn.execute(
+            last_bust = conn.execute(
                 "SELECT detail FROM savings_ledger WHERE event_type = 'prefix_bust_warning' ORDER BY id DESC LIMIT 1"
             ).fetchone()
 
@@ -484,7 +548,8 @@ class CaptureStore:
 
         wf_fp = fingerprint_workflow(messages, tools=tools, extra_params=clean_extra)
         with self._lock:
-            self._conn.execute(
+            conn = self._ensure_write_conn()
+            conn.execute(
                 """
                 INSERT INTO captures (
                     id, created_at, session_tag, primary_label, primary_url, primary_model,
@@ -546,7 +611,7 @@ class CaptureStore:
                     wf_fp.name,
                 ),
             )
-            self._conn.commit()
+            conn.commit()
         self._notify_change("capture")
         return cid
 
@@ -566,7 +631,8 @@ class CaptureStore:
         now = _utc_now_iso()
         preview = (first_prompt or "").replace("\n", " ").strip()[:180]
         with self._lock:
-            self._conn.execute(
+            conn = self._ensure_write_conn()
+            conn.execute(
                 """
                 INSERT INTO agent_sessions (
                     session_id, created_at, updated_at, route, model, label, first_prompt,
@@ -595,7 +661,7 @@ class CaptureStore:
                     max(0.0, float(e2e_ms or 0.0)),
                 ),
             )
-            self._conn.commit()
+            conn.commit()
         if (route or "") == "canary" and not is_error:
             health_lbl = (label or model or "").strip()
             if health_lbl:
@@ -605,21 +671,28 @@ class CaptureStore:
     # --- Shadow Queue & Candidate Health (shared across Proxy, Studio, CLI, MCP) ---
     def enqueue_shadow(self, capture_id: str) -> None:
         with self._lock:
-            self._conn.execute(
+            conn = self._ensure_write_conn()
+            conn.execute(
                 "INSERT OR REPLACE INTO shadow_queue (capture_id, queued_at) VALUES (?, ?)",
                 (capture_id, _utc_now_iso()),
             )
-            self._conn.commit()
+            conn.commit()
 
     def dequeue_shadow(self, capture_id: str) -> None:
         with self._lock:
-            self._conn.execute("DELETE FROM shadow_queue WHERE capture_id = ?", (capture_id,))
-            self._conn.commit()
+            conn = self._ensure_read_conn()
+            if conn is None:
+                return
+            conn.execute("DELETE FROM shadow_queue WHERE capture_id = ?", (capture_id,))
+            conn.commit()
 
     def clear_stale_shadow_queue(self) -> int:
         with self._lock:
-            cur = self._conn.execute("DELETE FROM shadow_queue")
-            self._conn.commit()
+            conn = self._ensure_read_conn()
+            if conn is None:
+                return 0
+            cur = conn.execute("DELETE FROM shadow_queue")
+            conn.commit()
             return int(cur.rowcount)
 
     def list_queued_capture_ids(
@@ -629,8 +702,11 @@ class CaptureStore:
     ) -> List[str]:
         cutoff = (datetime.now(timezone.utc) - timedelta(seconds=max(1.0, float(max_age_s)))).isoformat()
         with self._lock:
+            conn = self._ensure_read_conn()
+            if conn is None:
+                return []
             if candidate_label:
-                rows = self._conn.execute(
+                rows = conn.execute(
                     """
                     SELECT q.capture_id
                     FROM shadow_queue q
@@ -644,7 +720,7 @@ class CaptureStore:
                     (cutoff, candidate_label),
                 ).fetchall()
             else:
-                rows = self._conn.execute(
+                rows = conn.execute(
                     """
                     SELECT q.capture_id
                     FROM shadow_queue q
@@ -663,7 +739,8 @@ class CaptureStore:
         if not candidate_label:
             return
         with self._lock:
-            self._conn.execute(
+            conn = self._ensure_write_conn()
+            conn.execute(
                 """
                 INSERT INTO candidate_health (candidate_label, last_ok_at, last_ok_source)
                 VALUES (?, ?, ?)
@@ -673,7 +750,7 @@ class CaptureStore:
                 """,
                 (candidate_label, _utc_now_iso(), source),
             )
-            self._conn.commit()
+            conn.commit()
 
     def set_session_outcome(
         self,
@@ -684,11 +761,14 @@ class CaptureStore:
         if outcome not in {None, "pass", "fail"}:
             raise ValueError("outcome must be 'pass', 'fail', or None")
         with self._lock:
-            cur = self._conn.execute(
+            conn = self._ensure_read_conn()
+            if conn is None:
+                return False
+            cur = conn.execute(
                 "UPDATE agent_sessions SET outcome = ?, outcome_note = ?, updated_at = ? WHERE session_id = ?",
                 (outcome, note, _utc_now_iso(), session_id),
             )
-            self._conn.commit()
+            conn.commit()
             updated = cur.rowcount > 0
         if updated:
             self._notify_change("session")
@@ -696,13 +776,16 @@ class CaptureStore:
 
     def list_sessions(self, limit: int = 50, route: Optional[str] = None) -> List[Dict[str, Any]]:
         with self._lock:
+            conn = self._ensure_read_conn()
+            if conn is None:
+                return []
             if route:
-                rows = self._conn.execute(
+                rows = conn.execute(
                     "SELECT * FROM agent_sessions WHERE route = ? ORDER BY updated_at DESC LIMIT ?",
                     (route, limit),
                 ).fetchall()
             else:
-                rows = self._conn.execute(
+                rows = conn.execute(
                     "SELECT * FROM agent_sessions ORDER BY updated_at DESC LIMIT ?",
                     (limit,),
                 ).fetchall()
@@ -728,9 +811,13 @@ class CaptureStore:
 
     def get_session_summary(self) -> Dict[str, Any]:
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT route, outcome, COUNT(*) AS cnt FROM agent_sessions GROUP BY route, outcome"
-            ).fetchall()
+            conn = self._ensure_read_conn()
+            if conn is None:
+                rows = []
+            else:
+                rows = conn.execute(
+                    "SELECT route, outcome, COUNT(*) AS cnt FROM agent_sessions GROUP BY route, outcome"
+                ).fetchall()
         total = 0
         canary_total = 0
         canary_pass = 0
@@ -791,7 +878,8 @@ class CaptureStore:
         from_cache: bool = False,
     ) -> str:
         with self._lock:
-            existing = self._conn.execute(
+            conn = self._ensure_write_conn()
+            existing = conn.execute(
                 "SELECT id, human_verdict, human_note FROM shadow_results WHERE capture_id = ? AND candidate_label = ?",
                 (capture_id, candidate_label),
             ).fetchone()
@@ -799,9 +887,9 @@ class CaptureStore:
             human_verdict = existing["human_verdict"] if existing else None
             human_note = existing["human_note"] if existing else None
             if existing:
-                self._conn.execute("DELETE FROM shadow_results WHERE id = ?", (rid,))
+                conn.execute("DELETE FROM shadow_results WHERE id = ?", (rid,))
 
-            self._conn.execute(
+            conn.execute(
                 """
                 INSERT INTO shadow_results (
                     id, capture_id, created_at, candidate_label, candidate_url, candidate_model,
@@ -835,7 +923,7 @@ class CaptureStore:
                     human_note,
                 ),
             )
-            self._conn.commit()
+            conn.commit()
         if diff_status not in {"untested", "error", "incompatible"}:
             self.record_candidate_health(candidate_label, source="shadow")
         self._notify_change("shadow")
@@ -851,14 +939,17 @@ class CaptureStore:
         if verdict not in {None, "acceptable", "regression"}:
             raise ValueError("verdict must be 'acceptable', 'regression', or None")
         with self._lock:
+            conn = self._ensure_read_conn()
+            if conn is None:
+                return False
             if verdict is not None:
                 if candidate_label:
-                    target_rows = self._conn.execute(
+                    target_rows = conn.execute(
                         "SELECT diff_status, failure_type, status, error, content, tool_calls_json FROM shadow_results WHERE capture_id = ? AND candidate_label = ?",
                         (capture_id, candidate_label),
                     ).fetchall()
                 else:
-                    target_rows = self._conn.execute(
+                    target_rows = conn.execute(
                         "SELECT diff_status, failure_type, status, error, content, tool_calls_json FROM shadow_results WHERE capture_id = ?",
                         (capture_id,),
                     ).fetchall()
@@ -869,16 +960,16 @@ class CaptureStore:
                         "Cannot grade an untested, incompatible, or no-output row — there is no candidate answer to mark acceptable or regression."
                     )
             if candidate_label:
-                cur = self._conn.execute(
+                cur = conn.execute(
                     "UPDATE shadow_results SET human_verdict = ?, human_note = ? WHERE capture_id = ? AND candidate_label = ?",
                     (verdict, note, capture_id, candidate_label),
                 )
             else:
-                cur = self._conn.execute(
+                cur = conn.execute(
                     "UPDATE shadow_results SET human_verdict = ?, human_note = ? WHERE capture_id = ?",
                     (verdict, note, capture_id),
                 )
-            self._conn.commit()
+            conn.commit()
             updated = cur.rowcount > 0
         if updated:
             self._notify_change("verdict")
@@ -886,8 +977,11 @@ class CaptureStore:
 
     def clear_captures(self, session_tag: Optional[str] = None) -> int:
         with self._lock:
+            conn = self._ensure_read_conn()
+            if conn is None:
+                return 0
             if session_tag:
-                self._conn.execute(
+                conn.execute(
                     """
                     DELETE FROM agent_sessions
                     WHERE session_id IN (
@@ -897,13 +991,13 @@ class CaptureStore:
                     """,
                     (session_tag,),
                 )
-                cur = self._conn.execute("DELETE FROM captures WHERE session_tag = ?", (session_tag,))
+                cur = conn.execute("DELETE FROM captures WHERE session_tag = ?", (session_tag,))
             else:
-                cur = self._conn.execute("DELETE FROM captures")
-                self._conn.execute("DELETE FROM agent_sessions")
-                self._conn.execute("DELETE FROM shadow_queue")
-                self._conn.execute("DELETE FROM candidate_health")
-            self._conn.commit()
+                cur = conn.execute("DELETE FROM captures")
+                conn.execute("DELETE FROM agent_sessions")
+                conn.execute("DELETE FROM shadow_queue")
+                conn.execute("DELETE FROM candidate_health")
+            conn.commit()
             deleted = cur.rowcount
         self._notify_change("clear")
         return deleted
@@ -916,7 +1010,10 @@ class CaptureStore:
     ) -> List[Dict[str, Any]]:
         """Select plain-text shadow pairs not already failed structurally, judged, or human-reviewed."""
         with self._lock:
-            rows = self._conn.execute(
+            conn = self._ensure_read_conn()
+            if conn is None:
+                return []
+            rows = conn.execute(
                 """
                 SELECT
                     c.id AS capture_id, c.messages_json, c.primary_content, c.primary_tool_calls_json,
@@ -985,7 +1082,10 @@ class CaptureStore:
     ) -> bool:
         """Persist opt-in AI Judge result inside diff_details_json and update diff status if regression."""
         with self._lock:
-            row = self._conn.execute(
+            conn = self._ensure_read_conn()
+            if conn is None:
+                return False
+            row = conn.execute(
                 "SELECT id, diff_status, failure_type, diff_details_json FROM shadow_results WHERE capture_id = ? AND candidate_label = ?",
                 (capture_id, candidate_label),
             ).fetchone()
@@ -1005,7 +1105,7 @@ class CaptureStore:
             new_status = "diverged" if verdict == "regression" else "match"
             new_failure = "judge_regression" if verdict == "regression" else "match"
 
-            self._conn.execute(
+            conn.execute(
                 """
                 UPDATE shadow_results
                 SET diff_status = ?, failure_type = ?, similarity_score = ?, diff_details_json = ?
@@ -1013,7 +1113,7 @@ class CaptureStore:
                 """,
                 (new_status, new_failure, score, json.dumps(details), row["id"]),
             )
-            self._conn.commit()
+            conn.commit()
             return True
 
     # --- Paginated List, Single Detail, and Token-Efficient Digest ---
@@ -1029,7 +1129,10 @@ class CaptureStore:
     ) -> Dict[str, Any]:
         """Return lightweight paginated rows (safe for large DBs; full bodies loaded on demand)."""
         with self._lock:
-            rows = self._conn.execute(
+            conn = self._ensure_read_conn()
+            if conn is None:
+                return {"total": 0, "limit": limit, "offset": offset, "items": []}
+            rows = conn.execute(
                 """
                 SELECT
                     c.id, c.created_at, c.session_tag, c.primary_model, c.messages_json,
@@ -1125,10 +1228,13 @@ class CaptureStore:
 
     def get_capture_detail(self, capture_id: str) -> Optional[Dict[str, Any]]:
         with self._lock:
-            cap = self._conn.execute("SELECT * FROM captures WHERE id = ?", (capture_id,)).fetchone()
+            conn = self._ensure_read_conn()
+            if conn is None:
+                return None
+            cap = conn.execute("SELECT * FROM captures WHERE id = ?", (capture_id,)).fetchone()
             if not cap:
                 return None
-            shadows = self._conn.execute(
+            shadows = conn.execute(
                 "SELECT * FROM shadow_results WHERE capture_id = ? ORDER BY created_at ASC",
                 (capture_id,),
             ).fetchall()
@@ -1186,7 +1292,10 @@ class CaptureStore:
 
     def list_candidate_labels(self) -> List[str]:
         with self._lock:
-            rows = self._conn.execute(
+            conn = self._ensure_read_conn()
+            if conn is None:
+                return []
+            rows = conn.execute(
                 "SELECT DISTINCT candidate_label FROM shadow_results ORDER BY candidate_label ASC"
             ).fetchall()
             return [str(r["candidate_label"]) for r in rows]
@@ -1198,41 +1307,58 @@ class CaptureStore:
         min_ready_samples: int = 5,
     ) -> Dict[str, Any]:
         """Compute KPI verdict, parity %, projected monthly savings, and failure clusters."""
-        labels = self.list_candidate_labels()
-        # An explicit label that has no results stays selected, so the summary reports
-        # NO_DATA instead of silently describing another candidate.
-        # When omitted, prefer real candidates over the Primary (Self A/A) baseline label.
-        non_baseline_labels = [lbl for lbl in labels if lbl != SELF_BASELINE_LABEL]
-        active_label = candidate_label if candidate_label else (non_baseline_labels[0] if non_baseline_labels else (labels[0] if labels else None))
-
+        resolved_db_path = self.resolved_db_path
         with self._lock:
-            total_captures = int(self._conn.execute("SELECT COUNT(*) FROM captures").fetchone()[0])
-            if active_label:
-                rows = self._conn.execute(
-                    """
-                    SELECT
-                        c.id AS capture_id, c.primary_model, c.primary_url, c.primary_e2e_ms,
-                        c.primary_cost_usd, c.primary_prompt_tokens, c.primary_completion_tokens,
-                        s.created_at AS shadow_created_at,
-                        s.candidate_label, s.candidate_model, s.candidate_url, s.e2e_ms AS cand_e2e_ms,
-                        s.cost_usd AS cand_cost_usd, s.diff_status, s.failure_type,
-                        s.diff_details_json, s.human_verdict, s.from_cache,
-                        s.status AS cand_http_status, s.error AS cand_error,
-                        s.content AS cand_content, s.tool_calls_json AS cand_tool_calls_json
-                    FROM shadow_results s
-                    JOIN captures c ON c.id = s.capture_id
-                    WHERE s.candidate_label = ?
-                    ORDER BY c.created_at DESC
-                    """,
-                    (active_label,),
-                ).fetchall()
-                health_row = self._conn.execute(
-                    "SELECT last_ok_at, last_ok_source FROM candidate_health WHERE candidate_label = ?",
-                    (active_label,),
-                ).fetchone()
-            else:
+            conn = self._ensure_read_conn()
+            db_exists = conn is not None
+            if conn is None:
+                labels: List[str] = []
+                active_label = candidate_label if candidate_label else None
+                total_captures = 0
                 rows = []
                 health_row = None
+            else:
+                labels = [
+                    str(r["candidate_label"])
+                    for r in conn.execute(
+                        "SELECT DISTINCT candidate_label FROM shadow_results ORDER BY candidate_label ASC"
+                    ).fetchall()
+                ]
+                # An explicit label that has no results stays selected, so the summary reports
+                # NO_DATA instead of silently describing another candidate.
+                # Prefer a real candidate over the Primary (Self A/A) baseline.
+                default_label = next(
+                    (label for label in labels if label != SELF_BASELINE_LABEL),
+                    labels[0] if labels else None,
+                )
+                active_label = candidate_label or default_label
+                total_captures = int(conn.execute("SELECT COUNT(*) FROM captures").fetchone()[0])
+                if active_label:
+                    rows = conn.execute(
+                        """
+                        SELECT
+                            c.id AS capture_id, c.primary_model, c.primary_url, c.primary_e2e_ms,
+                            c.primary_cost_usd, c.primary_prompt_tokens, c.primary_completion_tokens,
+                            s.created_at AS shadow_created_at,
+                            s.candidate_label, s.candidate_model, s.candidate_url, s.e2e_ms AS cand_e2e_ms,
+                            s.cost_usd AS cand_cost_usd, s.diff_status, s.failure_type,
+                            s.diff_details_json, s.human_verdict, s.from_cache,
+                            s.status AS cand_http_status, s.error AS cand_error,
+                            s.content AS cand_content, s.tool_calls_json AS cand_tool_calls_json
+                        FROM shadow_results s
+                        JOIN captures c ON c.id = s.capture_id
+                        WHERE s.candidate_label = ?
+                        ORDER BY c.created_at DESC
+                        """,
+                        (active_label,),
+                    ).fetchall()
+                    health_row = conn.execute(
+                        "SELECT last_ok_at, last_ok_source FROM candidate_health WHERE candidate_label = ?",
+                        (active_label,),
+                    ).fetchone()
+                else:
+                    rows = []
+                    health_row = None
 
         from quantserve.shadow.config import is_private_or_local_url, lookup_model_pricing
 
@@ -1534,9 +1660,19 @@ class CaptureStore:
             verdict_parts.append(f"Testing ({queued_count} queued)")
         elif incompatible > 0:
             verdict_parts.append(f"{incompatible} request(s) incompatible with candidate")
+        elif not db_exists:
+            verdict_parts.append(f"Database not found at {resolved_db_path}")
+        elif active_label and total_captures > 0:
+            verdict_parts.append(f"No compared captures for '{active_label}' in {resolved_db_path}")
         else:
-            verdict_parts.append("No compared captures yet")
+            verdict_parts.append(f"No compared captures yet in {resolved_db_path}")
         verdict_summary = " · ".join(verdict_parts)
+
+        db_hint = (
+            "Pass --db <path> or --config <path> to point to another capture database."
+            if verdict == "NO_DATA"
+            else None
+        )
 
         sorted_clusters = sorted(clusters.values(), key=lambda x: x["count"], reverse=True)
 
@@ -1557,6 +1693,9 @@ class CaptureStore:
             )
 
         return {
+            "db_path": resolved_db_path,
+            "db_exists": db_exists,
+            "db_hint": db_hint,
             "total_captures": total_captures,
             "active_candidate": active_label,
             "candidate_labels": labels,
@@ -1642,7 +1781,8 @@ class CaptureStore:
         shadow_rate = float(getattr(split_config, "shadow_sample_rate", 0.05)) if split_config is not None else 0.05
 
         with self._lock:
-            cap_rows = self._conn.execute(
+            conn = self._ensure_read_conn()
+            cap_rows = [] if conn is None else conn.execute(
                 """
                 SELECT
                     c.id, c.created_at, c.messages_json, c.tools_json, c.extra_params_json,
@@ -1842,7 +1982,8 @@ class CaptureStore:
     ) -> Dict[str, Any]:
         """Count background `workflow-verify` shadow checks for one offloaded workflow (auto-revert monitor)."""
         with self._lock:
-            rows = self._conn.execute(
+            conn = self._ensure_read_conn()
+            rows = [] if conn is None else conn.execute(
                 """
                 SELECT
                     s.diff_status, s.failure_type, s.human_verdict,
@@ -1889,6 +2030,9 @@ class CaptureStore:
     ) -> List[Dict[str, Any]]:
         """Return capture payloads ready to replay against any candidate model (primary never re-called)."""
         with self._lock:
+            conn = self._ensure_read_conn()
+            if conn is None:
+                return []
             if only_diverged:
                 sql = """
                 SELECT DISTINCT c.*
@@ -1899,9 +2043,9 @@ class CaptureStore:
                   AND (? IS NULL OR s.candidate_label = ?)
                 ORDER BY c.created_at DESC
                 """
-                rows = self._conn.execute(sql, (candidate_label, candidate_label)).fetchall()
+                rows = conn.execute(sql, (candidate_label, candidate_label)).fetchall()
             else:
-                rows = self._conn.execute("SELECT * FROM captures ORDER BY created_at DESC").fetchall()
+                rows = conn.execute("SELECT * FROM captures ORDER BY created_at DESC").fetchall()
 
         if limit is not None and limit > 0:
             rows = rows[:limit]
@@ -1929,7 +2073,10 @@ class CaptureStore:
             cids = [str(r["id"]) for r in rows]
             placeholders = ",".join("?" for _ in cids)
             with self._lock:
-                cap_rows = self._conn.execute(
+                conn = self._ensure_read_conn()
+                if conn is None:
+                    return ""
+                cap_rows = conn.execute(
                     f"SELECT id, primary_model, primary_e2e_ms, primary_prompt_tokens, primary_completion_tokens, primary_cost_usd FROM captures WHERE id IN ({placeholders})",
                     cids,
                 ).fetchall()
@@ -1941,7 +2088,7 @@ class CaptureStore:
                         "completion_tokens": cr["primary_completion_tokens"],
                         "cost_usd": cr["primary_cost_usd"],
                     }
-                sh_rows = self._conn.execute(
+                sh_rows = conn.execute(
                     f"SELECT capture_id, candidate_label, candidate_model, content, tool_calls_json, e2e_ms, prompt_tokens, completion_tokens, diff_status, failure_type, similarity_score, human_verdict FROM shadow_results WHERE capture_id IN ({placeholders}) ORDER BY created_at ASC",
                     cids,
                 ).fetchall()

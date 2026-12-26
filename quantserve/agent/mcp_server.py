@@ -13,7 +13,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, TextIO
 from urllib.parse import urlparse
 
 from quantserve import __version__
-from quantserve.shadow.config import EndpointTarget, ShadowConfig, is_local_url, load_shadow_config
+from quantserve.shadow.config import EndpointTarget, ShadowConfig, is_local_url, load_shadow_config, resolve_db_path
 from quantserve.shadow.replay import replay_captures
 from quantserve.shadow.store import CaptureStore
 
@@ -108,6 +108,9 @@ _SUMMARY_OUTPUT_SCHEMA: Dict[str, Any] = {
         "canary_tasks": {"type": "object"},
         "ready_workflows": {"type": "object"},
         "failure_clusters": {"type": "array", "items": {"type": "object"}},
+        "db_path": {"type": "string"},
+        "db_exists": {"type": "boolean"},
+        "hint": {"type": "string"},
     },
     "required": ["verdict", "compared", "parity_pct", "est_monthly_savings_usd", "failure_clusters"],
 }
@@ -332,6 +335,15 @@ def format_compact_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
             "unreviewed": int(sess.get("canary_unreviewed", 0)),
             "pass_rate_pct": sess.get("canary_pass_rate_pct"),
         }
+    if summary.get("verdict") == "NO_DATA":
+        if summary.get("db_path"):
+            out["db_path"] = summary["db_path"]
+        if "db_exists" in summary:
+            out["db_exists"] = bool(summary["db_exists"])
+        out["hint"] = (
+            summary.get("db_hint")
+            or "Pass --db <path> or --config <path> to point to another capture database."
+        )
     return out
 
 
@@ -399,7 +411,7 @@ class QuantServeMCPServer:
         self.config = config or load_shadow_config()
         self._active: Dict[Any, Optional[asyncio.Task]] = {}
         self._tool_lock = asyncio.Lock()
-        self.store = store or CaptureStore(self.config.db_path)
+        self.store = store if store is not None else CaptureStore(self.config.db_path, create=False)
         self._log_level: Optional[str] = None  # Clients opt in with logging/setLevel.
         self._audit_stream = audit_stream
         self._notify = notify
@@ -662,7 +674,15 @@ class QuantServeMCPServer:
                 raise _InvalidParamsError("Parameter 'candidate' must be a string")
             detail = self.store.get_capture_detail(cid)
             if not detail:
-                raise ValueError(f"Capture '{cid}' not found")
+                if not self.store.exists:
+                    raise ValueError(
+                        f"Capture '{cid}' not found: database does not exist at {self.store.resolved_db_path}. "
+                        "Pass --db <path> or --config <path> when starting the MCP server to point to another database."
+                    )
+                raise ValueError(
+                    f"Capture '{cid}' not found in {self.store.resolved_db_path}. "
+                    "Pass --db <path> or --config <path> to the MCP server if captures live in another database."
+                )
             return format_compact_inspect(detail, candidate_label=cand_label)
 
         if name == "quantserve_replay":
@@ -807,6 +827,5 @@ def mcp_cli_main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--config", type=str, default=None, help="Path to quantserve.yaml")
     args = parser.parse_args(list(argv) if argv is not None else None)
     cfg = load_shadow_config(args.config)
-    if args.db:
-        cfg.db_path = args.db
+    cfg.db_path = resolve_db_path(cfg, db_override=args.db, config_path=args.config)
     return run_stdio_mcp_server(config=cfg)

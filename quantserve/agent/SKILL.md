@@ -13,6 +13,7 @@ Use QuantServe's `--agent` mode for progressive disclosure so you never dump raw
    quantserve status --agent
    ```
    This returns `verdict`, `parity_pct`, `est_monthly_savings_usd`, `quota_saved` (`tokens`, `loops`, `cache_hits`, `prefix_bust` cache-invalidation flag), and grouped `failure_clusters` with up to 3 `sample_ids` per cluster.
+   If `verdict` is `NO_DATA` because QuantServe Studio runs in a different folder, check `db_path` in the output and pass `--db <path/to/.quantserve/captures.db>` or `--config <path/to/quantserve.yaml>` to `status`, `inspect`, and `replay`.
 
 2. **Drill down into ONE failing request at a time (~200 tokens):**
    ```bash

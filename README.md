@@ -275,7 +275,11 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8080
     }
   },
   "mcp": {
-    "quantserve": { "type": "local", "command": ["uvx", "quantserve", "mcp"], "enabled": true }
+    "quantserve": {
+      "type": "local",
+      "command": ["uvx", "quantserve", "mcp", "--db", "/path/to/.quantserve/captures.db"],
+      "enabled": true
+    }
   }
 }
 ```
@@ -294,7 +298,7 @@ model:
 mcp_servers:
   quantserve:
     command: uvx
-    args: ["quantserve", "mcp"]
+    args: ["quantserve", "mcp", "--db", "/path/to/.quantserve/captures.db"]
 ```
 
 </details>
@@ -339,7 +343,8 @@ All captures write to `.quantserve/captures.db` and show up live when you run `q
 quantserve skill install --target opencode   # or: global-opencode | hermes | claude | cursor | gemini | codex | global-claude | global-gemini
 
 # Or add the ultra-thin 3-tool stdio MCP server (~1.3K-token schema, ~150-token digests)
-uvx quantserve mcp
+# Pass --db (or --config /path/to/quantserve.yaml) when the agent runs in a different folder from Studio
+uvx quantserve mcp --db /path/to/.quantserve/captures.db
 ```
 
 ```json
@@ -347,11 +352,13 @@ uvx quantserve mcp
   "mcpServers": {
     "quantserve": {
       "command": "uvx",
-      "args": ["quantserve", "mcp"]
+      "args": ["quantserve", "mcp", "--db", "/path/to/.quantserve/captures.db"]
     }
   }
 }
 ```
+
+> **Tip:** Both `quantserve mcp` and `quantserve-mcp` accept `--db /path/to/.quantserve/captures.db` or `--config /path/to/quantserve.yaml` so your coding agent reads the same SQLite store as QuantServe Studio even from another working directory. Omit those flags if the agent runs in the same folder as Studio.
 
 Browse discovered tools, check quality scores, or test live in [MCP Inspector](https://glama.ai/mcp/inspector) on the [QuantServe Glama listing](https://glama.ai/mcp/servers/adimalkar/quantserve):
 
@@ -435,7 +442,7 @@ quantserve status --min-parity 95.0
 | `quantserve replay --only-diverged` | Re-test only failing prompts using `$0` SQLite cache |
 | `quantserve task list --agent` | List tracked multi-turn agent sessions (`quantserve task mark <id> pass\|fail` to grade) |
 | `quantserve judge --limit 10` | Opt-in semantic AI Judge for ambiguous plain-text diffs |
-| `quantserve mcp` | Run ultra-thin 3-tool stdio MCP server |
+| `quantserve mcp` | Run ultra-thin 3-tool stdio MCP server (`--db` or `--config` to point to Studio's store from another folder) |
 | `quantserve skill install` | Install progressive-disclosure `SKILL.md` for OpenCode/Hermes/Claude/Cursor/Gemini/Codex |
 | `quantserve hardware` | Probe local GPU via `nvidia-smi`/`rocm-smi`/`sysctl` or inspect the GPU catalog |
 | `quantserve plan <hf-model> --gpu l40s` | Analytically size VRAM & export vLLM / SGLang / Docker / K8s configs |

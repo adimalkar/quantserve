@@ -1386,9 +1386,14 @@
     const outEl = $("scan-compare-output");
     if (!outEl) return;
     outEl.classList.remove("hidden");
+    const pErrs = res.primary_errors || [];
+    const primaryBanner = pErrs.length
+      ? `<div class="status-msg accent-red" style="margin-bottom:8px;">Primary failed on ${pErrs.length} task(s): ${esc(pErrs[0].error || "unreachable")}</div>`
+      : "";
     outEl.innerHTML = `
+      ${primaryBanner}
       <div class="scan-compare-head">
-        <strong>Multi-Model Comparison Complete</strong>
+        <strong>${res.primary_captured === 0 && (res.executed_tasks || 0) > 0 && !(res.imported_trace_rows || 0) ? "Primary Failed — No Comparison Data" : "Multi-Model Comparison Complete"}</strong>
         <span class="mono-muted">${res.imported_trace_rows || 0} trace row(s) + ${res.primary_captured || 0} codebase task(s)</span>
       </div>
       <div class="scan-compare-cards">
@@ -1399,7 +1404,7 @@
               <span class="verdict-pill ${c.verdict === "READY_TO_SWITCH" ? "ok" : (c.verdict === "DO_NOT_SWITCH" ? "bad" : "warn")}">${esc(String(c.verdict || "").replace(/_/g, " "))}</span>
             </div>
             <div class="scan-cmp-metrics">
-              <span>Parity: <strong>${Number(c.parity_pct || 0).toFixed(1)}%</strong> (${c.matched}/${c.compared})</span>
+              <span>Parity: <strong>${Number(c.parity_pct || 0).toFixed(1)}%</strong> (${c.matched}/${c.compared})${c.status_note ? ` <span class="mono-muted">· ${esc(c.status_note)}</span>` : ""}</span>
               <span>Savings: <strong class="accent-green">${fmtUsd(c.est_monthly_savings_usd)}/mo</strong></span>
               <span>Split Ready: <strong>${c.ready_workflows || 0}</strong></span>
             </div>
@@ -1512,21 +1517,45 @@
         listEl.innerHTML = `<div class="scan-empty-row">No recent Claude Code or Codex sessions found on this machine.</div>`;
         return;
       }
-      listEl.innerHTML = sessions.map((s) => `
+      const fmtSessionDate = (iso) => {
+        if (!iso) return "";
+        try {
+          const d = new Date(iso);
+          if (isNaN(d.getTime())) return "";
+          return d.toLocaleDateString(undefined, { month: "short", day: "numeric" }) + " " + d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
+        } catch { return ""; }
+      };
+      listEl.innerHTML = sessions.map((s) => {
+        const candEst = Number(s.est_candidate_cost_usd || 0);
+        const btnTxt = candEst > 0
+          ? `$0 Primary · ~${fmtUsd(candEst)} cand`
+          : (s.candidate_pricing_unknown ? "$0 Primary · cloud cand" : "Test ($0 Primary)");
+        const dtStr = fmtSessionDate(s.modified_at);
+        return `
         <div class="scan-session-row">
           <div class="scan-item-main">
             <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
               <span class="scan-badge source-${esc(s.source)}">${esc(s.source.replace(/_/g, " "))}</span>
               <strong style="font-size:12px;">${esc(s.project_name)}</strong>
-              <span class="mono-muted" style="font-size:11px;">${fmtKb(s.size_bytes)}</span>
+              <span class="mono-muted" style="font-size:11px;">${fmtKb(s.size_bytes)}${dtStr ? ` · ${esc(dtStr)}` : ""}</span>
             </div>
             <div class="scan-item-sub">${esc(s.preview || s.rel_path)}</div>
           </div>
-          <button type="button" class="btn btn-sm btn-primary scan-import-sess-btn" data-sid="${esc(s.id)}">Test ($0)</button>
-        </div>`).join("");
+          <button type="button" class="btn btn-sm btn-primary scan-import-sess-btn" data-sid="${esc(s.id)}" data-cand-est="${candEst}" data-cand-unknown="${s.candidate_pricing_unknown ? "1" : "0"}">${esc(btnTxt)}</button>
+        </div>`;
+      }).join("");
       listEl.querySelectorAll(".scan-import-sess-btn").forEach((btn) => {
         btn.addEventListener("click", async () => {
           const sid = btn.dataset.sid;
+          const candEst = Number(btn.dataset.candEst || 0);
+          const candUnknown = btn.dataset.candUnknown === "1";
+          if (candEst > 0 || candUnknown) {
+            const msg = candEst > 0
+              ? `Importing this session costs $0 on Primary, and an estimated ~${fmtUsd(candEst)} to replay across configured cloud candidate(s). Continue?`
+              : `Importing this session costs $0 on Primary, and will send turns to configured cloud candidate(s) with unknown pricing. Continue?`;
+            if (!window.confirm(msg)) return;
+          }
+          const origTxt = btn.textContent;
           btn.disabled = true;
           btn.textContent = "Testing…";
           $("scan-status").className = "status-msg";
@@ -1549,7 +1578,7 @@
             $("scan-status").textContent = `Error: ${e.message}`;
           } finally {
             btn.disabled = false;
-            btn.textContent = "Test ($0)";
+            btn.textContent = origTxt;
           }
         });
       });
@@ -1906,6 +1935,27 @@
         $("btn-scan-discover-url"),
         `Shallow-cloning ${urlVal} and scanning codebase (0 LLM API calls)…`
       );
+    });
+  }
+
+  // QA-79: Pressing Enter in URL, Ref, or local path fields triggers discovery immediately
+  ["scan-url-input", "scan-ref-input"].forEach((id) => {
+    const el = $(id);
+    if (el) {
+      el.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          if ($("btn-scan-discover-url")) $("btn-scan-discover-url").click();
+        }
+      });
+    }
+  });
+  if ($("scan-path-input")) {
+    $("scan-path-input").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        if ($("btn-scan-discover")) $("btn-scan-discover").click();
+      }
     });
   }
 

@@ -681,6 +681,11 @@ def cmd_scan(args: Any) -> int:
     )
     if remote_meta.get("repo_slug"):
         scan_res["repo_name"] = remote_meta["repo_slug"]
+    if remote_meta.get("source_type") == "remote_url" and int(scan_res.get("scanned_files_count") or 0) == 0:
+        console.print(
+            f"[bold red]Cloned {scan_res['repo_name']} but found 0 scannable files.[/bold red]"
+        )
+        return 1
 
     do_run = bool(getattr(args, "run", False))
     do_import_traces = bool(getattr(args, "import_traces", False))
@@ -851,6 +856,19 @@ def cmd_scan(args: Any) -> int:
         print(json.dumps(run_res, indent=2))
         return 0
 
+    all_primary_failed = bool(
+        run_res.get("executed_tasks", 0) > 0
+        and run_res.get("primary_captured", 0) == 0
+        and run_res.get("imported_trace_rows", 0) == 0
+        and run_res.get("primary_errors")
+    )
+    if all_primary_failed:
+        err_detail = run_res["primary_errors"][0]["error"]
+        console.print(
+            f"[bold red]Primary failed on all {run_res['executed_tasks']} task(s)[/bold red] ({run_res['repo_name']}): {err_detail}"
+        )
+        return 1
+
     console.print(
         f"[bold green]Codebase scan comparison complete[/bold green] ({run_res['repo_name']}): "
         f"{run_res['imported_trace_rows']} trace row(s) imported · "
@@ -867,11 +885,14 @@ def cmd_scan(args: Any) -> int:
         cmp_tbl.add_column("Est. Savings", justify="right", style="green")
         cmp_tbl.add_column("Split Ready", justify="right")
         for c in run_res["comparisons"]:
+            v_str = str(c["verdict"])
+            if c.get("status_note"):
+                v_str = f"{v_str} ({c['status_note']})"
             cmp_tbl.add_row(
                 c["candidate"],
                 c["model"],
                 f"{c['parity_pct']:.1f}% ({c['matched']}/{c['compared']})",
-                c["verdict"],
+                v_str,
                 f"${c['est_monthly_savings_usd']:.2f}/mo",
                 str(c["ready_workflows"]),
             )

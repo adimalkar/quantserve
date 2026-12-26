@@ -3201,10 +3201,23 @@ def create_shadow_app(
         limit = min(20, max(1, int(request.query.get("limit", "8"))))
         sessions = await asyncio.to_thread(discover_recent_agent_sessions, limit=limit)
         state._recent_sessions_cache = {s["id"]: s for s in sessions}
-        public_sessions = [
-            {k: v for k, v in s.items() if k != "path"}
-            for s in sessions
-        ]
+        public_sessions = []
+        for s in sessions:
+            pub = {k: v for k, v in s.items() if k != "path"}
+            # QA-72: Rough candidate replay cost estimate for recent session (based on file size & max_rows cap)
+            est_in = min(int(s.get("size_bytes") or 0) // 4, 250_000)
+            est_out = max(500, est_in // 12)
+            cand_usd = 0.0
+            has_unknown_cloud = False
+            for c in state.config.candidates:
+                rates, src = lookup_model_pricing(c.model, c.base_url, c.input_price_per_1m, c.output_price_per_1m)
+                if rates is not None:
+                    cand_usd += estimate_cost_usd(c.model, c.base_url, est_in, est_out, c.input_price_per_1m, c.output_price_per_1m)
+                elif src == "unknown":
+                    has_unknown_cloud = True
+            pub["est_candidate_cost_usd"] = round(cand_usd, 4)
+            pub["candidate_pricing_unknown"] = has_unknown_cloud
+            public_sessions.append(pub)
         return web.json_response(
             {
                 "ok": True,
@@ -3363,6 +3376,11 @@ def create_shadow_app(
         except Exception as exc:
             return web.json_response({"error": f"Codebase scan failed: {exc}"}, status=500)
 
+        if remote_meta.get("source_type") == "remote_url" and int(scan_res.get("scanned_files_count") or 0) == 0:
+            return web.json_response(
+                {"error": f"Cloned {remote_meta.get('repo_slug') or 'repository'} but found 0 scannable files."},
+                status=400,
+            )
         if remote_meta.get("repo_slug"):
             scan_res["repo_name"] = remote_meta["repo_slug"]
 

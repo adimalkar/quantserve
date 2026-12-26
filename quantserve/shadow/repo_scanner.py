@@ -22,6 +22,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
@@ -606,16 +607,37 @@ def _truncate_at_line_boundary(text: str, max_chars: int) -> Tuple[str, bool]:
 
 
 _SHORTHAND_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+_HOST_NO_SCHEME_RE = re.compile(
+    r"^(?:www\.)?(?:github\.com|gitlab\.com|bitbucket\.org|codeberg\.org)/.+",
+    re.IGNORECASE,
+)
 _SAFE_GIT_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$")
+_MAX_SESSION_DISCOVERY_BYTES = 250 * 1024 * 1024  # 250 MB (QA-78: don't silently drop >25 MB sessions)
+
+
+def _default_claude_projects_dir() -> Path:
+    """Resolve Claude Code projects dir honoring CLAUDE_CONFIG_DIR (QA-78)."""
+    env_dir = (os.environ.get("CLAUDE_CONFIG_DIR") or "").strip()
+    base = Path(env_dir).expanduser() if env_dir else (Path.home() / ".claude")
+    return base / "projects"
+
+
+def _default_codex_sessions_dir() -> Path:
+    """Resolve Codex sessions dir honoring CODEX_HOME (QA-78)."""
+    env_dir = (os.environ.get("CODEX_HOME") or "").strip()
+    base = Path(env_dir).expanduser() if env_dir else (Path.home() / ".codex")
+    return base / "sessions"
 
 
 def is_repo_url_like(raw: str) -> bool:
-    """Return True if `raw` looks like a remote Git URL or GitHub `owner/repo` shorthand (pure string check)."""
+    """Return True if `raw` looks like a remote Git URL, schemeless host URL, or `owner/repo` shorthand (QA-79)."""
     s = (raw or "").strip()
     if not s:
         return False
     low = s.lower()
     if low.startswith(("https://", "http://", "git://", "ssh://", "file://", "ext::")):
+        return True
+    if _HOST_NO_SCHEME_RE.match(s):
         return True
     if _SHORTHAND_REPO_RE.match(s):
         owner, repo = s.split("/", 1)
@@ -625,7 +647,7 @@ def is_repo_url_like(raw: str) -> bool:
 
 
 def normalize_repo_url(raw_url: str, ref: Optional[str] = None) -> Tuple[str, str, Optional[str]]:
-    """Validate and normalize a public HTTPS Git URL or `owner/repo` shorthand.
+    """Validate and normalize a public HTTPS Git URL, schemeless `github.com/owner/repo`, or `owner/repo` shorthand (QA-79).
 
     Returns `(clone_url, display_slug, resolved_ref)`. Rejects non-HTTPS schemes,
     embedded credentials, option-injection strings, and private/loopback/metadata hosts.
@@ -635,6 +657,8 @@ def normalize_repo_url(raw_url: str, ref: Optional[str] = None) -> Tuple[str, st
         raise ValueError("Repository URL must not be empty.")
     if raw.startswith("-") or any(ch.isspace() for ch in raw):
         raise ValueError("Invalid repository URL format.")
+    if _HOST_NO_SCHEME_RE.match(raw):
+        raw = f"https://{raw}"
 
     inferred_ref = (ref or "").strip() or None
     if _SHORTHAND_REPO_RE.match(raw):
@@ -670,9 +694,15 @@ def normalize_repo_url(raw_url: str, ref: Optional[str] = None) -> Tuple[str, st
             raise ValueError("Invalid repository path segments in URL.")
 
         owner, repo_seg = segs[0], segs[1]
-        # Handle pasted browser URLs like https://github.com/owner/repo/tree/<branch>
+        # Handle pasted browser URLs like https://github.com/owner/repo/blob/main/README.md or /tree/main/src (QA-79)
         if len(segs) >= 4 and segs[2] in {"tree", "blob"} and not inferred_ref:
-            inferred_ref = "/".join(segs[3:])
+            if segs[2] == "blob":
+                inferred_ref = segs[3]
+            elif len(segs) == 4:
+                inferred_ref = segs[3]
+            else:
+                # /tree/<branch>/<subdir...> -> take <branch> cleanly instead of treating subdir as branch name
+                inferred_ref = segs[3]
         clean_repo = repo_seg[:-4] if repo_seg.endswith(".git") else repo_seg
         port_part = f":{parsed.port}" if parsed.port and parsed.port != 443 else ""
         clone_url = f"https://{host}{port_part}/{owner}/{clean_repo}.git"
@@ -685,6 +715,27 @@ def normalize_repo_url(raw_url: str, ref: Optional[str] = None) -> Tuple[str, st
     return clone_url, display_slug, inferred_ref
 
 
+def _is_valid_git_checkout(dest: Path, git_env: Dict[str, str]) -> bool:
+    """Return True iff `dest` is a completed git clone with a valid HEAD and checked-out files (QA-76)."""
+    if not (dest / ".git").exists():
+        return False
+    try:
+        has_worktree = any(entry.name != ".git" for entry in dest.iterdir())
+        if not has_worktree:
+            return False
+        head_proc = subprocess.run(
+            ["git", "-C", str(dest), "rev-parse", "--verify", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            env=git_env,
+            check=False,
+        )
+        return head_proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def clone_or_update_repo_url(
     raw_url: str,
     *,
@@ -692,7 +743,7 @@ def clone_or_update_repo_url(
     cache_dir: Optional[str | Path] = None,
     timeout_s: float = 45.0,
 ) -> Tuple[Path, Dict[str, Any]]:
-    """Shallow-clone (or refresh) a validated public HTTPS Git repository into a local cache folder."""
+    """Atomically shallow-clone (or refresh) a validated public HTTPS Git repository into a local cache folder (QA-76)."""
     clone_url, display_slug, resolved_ref = normalize_repo_url(raw_url, ref=ref)
     base_cache = Path(cache_dir).expanduser().resolve() if cache_dir else (Path(".quantserve") / "repo_cache").resolve()
     base_cache.mkdir(parents=True, exist_ok=True)
@@ -706,7 +757,11 @@ def clone_or_update_repo_url(
     git_env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
     reused_cache = False
 
-    if (dest / ".git").exists():
+    if dest.exists() and not _is_valid_git_checkout(dest, git_env):
+        # QA-76: Purge any half-finished / empty leftover cache directory before retrying
+        shutil.rmtree(dest, ignore_errors=True)
+
+    if _is_valid_git_checkout(dest, git_env):
         reused_cache = True
         try:
             fetch_args = ["git", "-C", str(dest), "fetch", "--depth", "8", "origin"]
@@ -723,23 +778,53 @@ def clone_or_update_repo_url(
                     check=False,
                 )
         except (OSError, subprocess.SubprocessError):
-            # If offline, continue scanning the existing cached checkout cleanly
+            # If offline, continue scanning the existing valid cached checkout cleanly
             pass
     else:
-        clone_cmd = ["git", "clone", "--depth", "8", "--single-branch"]
-        if resolved_ref:
-            clone_cmd.extend(["--branch", resolved_ref])
-        clone_cmd.extend(["--", clone_url, str(dest)])
+        # QA-76: Clone into a temporary directory and atomically rename ONLY on verified success; delete on any failure
+        tmp_dest = (base_cache / f".tmp_{key_hash}_{os.getpid()}_{uuid.uuid4().hex[:6]}").resolve()
+        if not tmp_dest.is_relative_to(base_cache):
+            raise ValueError("Resolved temporary clone path escaped cache root.")
+
+        def _run_clone(branch_ref: Optional[str]) -> subprocess.CompletedProcess[str]:
+            cmd = ["git", "clone", "--depth", "8", "--single-branch"]
+            if branch_ref:
+                cmd.extend(["--branch", branch_ref])
+            cmd.extend(["--", clone_url, str(tmp_dest)])
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, env=git_env, check=False)
+
         try:
-            proc = subprocess.run(clone_cmd, capture_output=True, text=True, timeout=timeout_s, env=git_env, check=False)
-        except subprocess.TimeoutExpired as exc:
-            raise ValueError(f"Timed out cloning {display_slug} after {int(timeout_s)}s.") from exc
-        except OSError as exc:
-            raise ValueError(f"git is required to clone repository URLs: {exc}") from exc
-        if proc.returncode != 0:
-            err_tail = (proc.stderr or proc.stdout or "git clone failed").strip().splitlines()
-            short_err = err_tail[-1][:220] if err_tail else "git clone failed"
-            raise ValueError(f"Could not clone {display_slug}: {short_err}")
+            try:
+                proc = _run_clone(resolved_ref)
+            except subprocess.TimeoutExpired as exc:
+                raise ValueError(f"Timed out cloning {display_slug} after {int(timeout_s)}s.") from exc
+            except OSError as exc:
+                raise ValueError(f"git is required to clone repository URLs: {exc}") from exc
+
+            # If an inferred /blob/ or /tree/ ref was not found, retry default branch once when ref wasn't explicit
+            if proc.returncode != 0 and resolved_ref and ref is None:
+                shutil.rmtree(tmp_dest, ignore_errors=True)
+                try:
+                    proc = _run_clone(None)
+                    if proc.returncode == 0:
+                        resolved_ref = None
+                except subprocess.TimeoutExpired as exc:
+                    raise ValueError(f"Timed out cloning {display_slug} after {int(timeout_s)}s.") from exc
+
+            if proc.returncode != 0:
+                err_tail = (proc.stderr or proc.stdout or "git clone failed").strip().splitlines()
+                short_err = err_tail[-1][:220] if err_tail else "git clone failed"
+                raise ValueError(f"Could not clone {display_slug}: {short_err}")
+
+            if not _is_valid_git_checkout(tmp_dest, git_env):
+                raise ValueError(f"Cloned {display_slug} but checkout is empty (0 files).")
+
+            if dest.exists():
+                shutil.rmtree(dest, ignore_errors=True)
+            os.replace(tmp_dest, dest)
+        except Exception:
+            shutil.rmtree(tmp_dest, ignore_errors=True)
+            raise
 
     return dest, {
         "source_type": "remote_url",
@@ -838,14 +923,40 @@ def browse_local_directory(raw_path: Optional[str | Path] = None, *, max_entries
     }
 
 
+_BOILERPLATE_PROMPT_PREFIXES: Tuple[str, ...] = (
+    "# agents.md",
+    "<environment_context>",
+    "<instructions>",
+    "<system-reminder>",
+    "<permissions",
+    "<turn_aborted>",
+    "<user_instructions>",
+    "contents of /",
+    "contents of ~",
+)
+
+
+def _is_boilerplate_session_prompt(text: str) -> bool:
+    low = (text or "").strip().lower()
+    if not low:
+        return True
+    if any(low.startswith(pref) for pref in _BOILERPLATE_PROMPT_PREFIXES):
+        return True
+    if "agents.md instructions" in low[:80]:
+        return True
+    return False
+
+
 def _extract_quick_session_preview(jsonl_path: Path, source: str) -> str:
-    """Fast header-only preview extraction for recent coding-agent sessions (avoids parsing multi-MB logs)."""
+    """Fast header-only preview extraction skipping AGENTS.md/environment boilerplate to show the first real prompt (QA-78)."""
+    fallback = ""
     try:
         with jsonl_path.open("r", encoding="utf-8", errors="ignore") as fh:
-            for _ in range(40):
+            for _ in range(160):
                 line = fh.readline()
                 if not line:
                     break
+                texts_found: List[str] = []
                 if source == "claude_code":
                     if '"type":"user"' not in line and '"type": "user"' not in line:
                         continue
@@ -858,11 +969,11 @@ def _extract_quick_session_preview(jsonl_path: Path, source: str) -> str:
                     msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
                     c = msg.get("content")
                     if isinstance(c, str) and c.strip():
-                        return re.sub(r"\s+", " ", c.strip())[:140]
-                    if isinstance(c, list):
+                        texts_found.append(c.strip())
+                    elif isinstance(c, list):
                         for blk in c:
                             if isinstance(blk, dict) and blk.get("type") == "text" and blk.get("text"):
-                                return re.sub(r"\s+", " ", str(blk["text"]).strip())[:140]
+                                texts_found.append(str(blk["text"]).strip())
                 else:
                     if '"response_item"' not in line or '"user"' not in line:
                         continue
@@ -874,14 +985,23 @@ def _extract_quick_session_preview(jsonl_path: Path, source: str) -> str:
                     if payload.get("type") == "message" and str(payload.get("role") or "").lower() == "user":
                         c = payload.get("content")
                         if isinstance(c, str) and c.strip():
-                            return re.sub(r"\s+", " ", c.strip())[:140]
-                        if isinstance(c, list):
+                            texts_found.append(c.strip())
+                        elif isinstance(c, list):
                             for blk in c:
                                 if isinstance(blk, dict) and blk.get("text"):
-                                    return re.sub(r"\s+", " ", str(blk["text"]).strip())[:140]
+                                    texts_found.append(str(blk["text"]).strip())
+
+                for txt in texts_found:
+                    clean = re.sub(r"\s+", " ", txt).strip()
+                    if not clean:
+                        continue
+                    if not fallback:
+                        fallback = clean[:140]
+                    if not _is_boilerplate_session_prompt(clean):
+                        return clean[:140]
     except OSError:
-        return ""
-    return ""
+        return fallback
+    return fallback
 
 
 def discover_recent_agent_sessions(
@@ -890,13 +1010,13 @@ def discover_recent_agent_sessions(
     claude_projects_dir: Optional[Path] = None,
     codex_sessions_dir: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
-    """Fast discovery of the most recent local Claude Code & Codex sessions across all projects."""
+    """Fast discovery of the most recent local Claude Code & Codex sessions across all projects (QA-78)."""
     candidates: List[Tuple[float, str, Path]] = []
 
     cc_root = (
         Path(claude_projects_dir).expanduser().resolve()
         if claude_projects_dir is not None
-        else (Path.home() / ".claude" / "projects")
+        else _default_claude_projects_dir()
     )
     if cc_root.is_dir():
         try:
@@ -907,7 +1027,7 @@ def discover_recent_agent_sessions(
                     for jp in proj.glob("*.jsonl"):
                         if jp.is_file() and not jp.is_symlink():
                             st = jp.stat()
-                            if 128 <= st.st_size <= 25 * 1024 * 1024:
+                            if 128 <= st.st_size <= _MAX_SESSION_DISCOVERY_BYTES:
                                 candidates.append((st.st_mtime, "claude_code", jp.resolve()))
                 except OSError:
                     continue
@@ -917,7 +1037,7 @@ def discover_recent_agent_sessions(
     codex_root = (
         Path(codex_sessions_dir).expanduser().resolve()
         if codex_sessions_dir is not None
-        else (Path.home() / ".codex" / "sessions")
+        else _default_codex_sessions_dir()
     )
     if codex_root.is_dir():
         try:
@@ -925,7 +1045,7 @@ def discover_recent_agent_sessions(
                 if jp.is_file() and not jp.is_symlink():
                     try:
                         st = jp.stat()
-                        if 128 <= st.st_size <= 25 * 1024 * 1024:
+                        if 128 <= st.st_size <= _MAX_SESSION_DISCOVERY_BYTES:
                             candidates.append((st.st_mtime, "codex", jp.resolve()))
                     except OSError:
                         continue
@@ -1307,11 +1427,11 @@ def discover_repo_traces(
     if not include_agent_sessions or len(discovered) >= max_trace_files:
         return discovered
 
-    # 2. Matching Claude Code sessions (~/.claude/projects/<encoded-cwd>/*.jsonl)
+    # 2. Matching Claude Code sessions (CLAUDE_CONFIG_DIR/projects or ~/.claude/projects)
     cc_root = (
         Path(claude_projects_dir).expanduser().resolve()
         if claude_projects_dir is not None
-        else (Path.home() / ".claude" / "projects")
+        else _default_claude_projects_dir()
     )
     if cc_root.is_dir():
         target_slug = _encode_claude_project_slug(repo_root)
@@ -1343,7 +1463,7 @@ def discover_repo_traces(
             if str(jp) in seen_paths:
                 continue
             try:
-                if jp.stat().st_size > 25 * 1024 * 1024:
+                if jp.stat().st_size > _MAX_SESSION_DISCOVERY_BYTES:
                     continue
             except OSError:
                 continue
@@ -1369,11 +1489,11 @@ def discover_repo_traces(
                 )
             )
 
-    # 3. Matching OpenAI Codex rollouts (~/.codex/sessions/**/*.jsonl matching session_meta.payload.cwd)
+    # 3. Matching OpenAI Codex rollouts (CODEX_HOME/sessions or ~/.codex/sessions)
     codex_root = (
         Path(codex_sessions_dir).expanduser().resolve()
         if codex_sessions_dir is not None
-        else (Path.home() / ".codex" / "sessions")
+        else _default_codex_sessions_dir()
     )
     if codex_root.is_dir() and len(discovered) < max_trace_files:
         codex_files: List[Path] = []
@@ -1392,7 +1512,7 @@ def discover_repo_traces(
             if str(jp) in seen_paths:
                 continue
             try:
-                if jp.stat().st_size > 25 * 1024 * 1024:
+                if jp.stat().st_size > _MAX_SESSION_DISCOVERY_BYTES:
                     continue
             except OSError:
                 continue
@@ -2408,6 +2528,7 @@ async def run_codebase_scan_comparison(
                     timeout_s=config.candidate_timeout_s,
                     redact_pii=config.redact_pii,
                     extra_params=task.extra_params,
+                    role_label="Primary",
                 )
             if not res.get("ok"):
                 primary_errors.append(
@@ -2467,6 +2588,16 @@ async def run_codebase_scan_comparison(
                 monthly_volume=config.monthly_request_volume,
                 split_config=config.workflow_split,
             )
+            untested_reasons = summ.get("untested_reasons") or {}
+            status_note: Optional[str] = None
+            if int(summ.get("compared") or 0) == 0:
+                if untested_reasons:
+                    top_r = next(iter(untested_reasons.keys()))
+                    status_note = f"{top_r.replace('_', ' ')} ({sum(untested_reasons.values())} untested)"
+                elif int(summ.get("errors") or 0) > 0:
+                    status_note = f"{summ.get('errors')} error(s)"
+                elif int(summ.get("incompatible") or 0) > 0:
+                    status_note = f"{summ.get('incompatible')} incompatible"
             return {
                 "candidate": cand.label,
                 "model": cand.model,
@@ -2475,6 +2606,9 @@ async def run_codebase_scan_comparison(
                 "replayed": int(rep.get("replayed") or 0),
                 "cache_hits": int(rep.get("cache_hits") or 0),
                 "verdict": summ.get("verdict", "NO_DATA"),
+                "status_note": status_note,
+                "untested": int(summ.get("untested") or 0),
+                "untested_reasons": untested_reasons,
                 "parity_pct": float(summ.get("parity_pct") or 0.0),
                 "matched": int(summ.get("matched") or 0),
                 "compared": int(summ.get("compared") or 0),

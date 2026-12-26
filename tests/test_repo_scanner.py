@@ -1292,4 +1292,359 @@ async def test_qa79_url_normalization_and_primary_candidate_error_labels(tmp_pat
             store2.close()
 
 
+@pytest.mark.asyncio
+async def test_api_leaderboard_and_multi_candidate_config(tmp_path: Path) -> None:
+    """Verify GET /api/leaderboard ranks demo candidates + A/A baseline and multi-candidate POST /api/config saves all."""
+    from aiohttp.test_utils import TestClient, TestServer
+    from quantserve.shadow.config import ShadowConfig
+    from quantserve.shadow.demo_data import load_demo_dataset
+    from quantserve.shadow.proxy import create_shadow_app
+    from quantserve.shadow.store import CaptureStore, SELF_BASELINE_LABEL
+
+    cfg_path = tmp_path / "quantserve.yaml"
+    cfg = ShadowConfig(db_path=str(tmp_path / "lb.db"))
+    store = CaptureStore(cfg.db_path)
+    load_demo_dataset(store)
+    app = create_shadow_app(cfg, store, config_path=cfg_path)
+    try:
+        async with TestClient(TestServer(app)) as client:
+            # 1. Save 3 configured candidates via POST /api/config
+            save_r = await client.post(
+                "/api/config",
+                json={
+                    "candidates": [
+                        {"label": "GPT-4.1-mini", "base_url": "https://api.openai.com/v1", "model": "gpt-4.1-mini", "api_key_env": "OPENAI_API_KEY"},
+                        {"label": "DeepSeek V3", "base_url": "https://api.deepseek.com/v1", "model": "deepseek-chat", "api_key_env": "DEEPSEEK_API_KEY"},
+                        {"label": "Local Ollama", "base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5:14b", "api_key_env": ""},
+                    ],
+                    "save_yaml": True,
+                },
+            )
+            assert save_r.status == 200
+            save_data = await save_r.json()
+            assert len(save_data["config"]["candidates"]) == 3
+
+            # 2. Fetch /api/leaderboard -> includes all 4 demo models + untested configured candidates, A/A last
+            lb_r = await client.get("/api/leaderboard?monthly_volume=100000")
+            assert lb_r.status == 200
+            lb = await lb_r.json()
+            assert lb["ok"] is True
+            assert lb["total_captures"] == 36
+            labels = [m["label"] for m in lb["models"]]
+            assert "GPT-4.1-mini" in labels
+            assert "Gemini-2.5-Flash-Lite" in labels
+            assert "Llama-4-Maverick" in labels
+            assert "DeepSeek V3" in labels
+            assert "Local Ollama" in labels
+            assert labels[-1] == SELF_BASELINE_LABEL
+            assert lb["self_baseline"]["parity_pct"] == 94.4
+
+            # Top ranked non-AA model has highest parity
+            tested_non_aa = [m for m in lb["models"] if not m["is_self_baseline"] and m["compared"] > 0]
+            assert tested_non_aa[0]["parity_pct"] >= tested_non_aa[-1]["parity_pct"]
+            # Workflow Split metrics present
+            gpt41 = next(m for m in lb["models"] if m["label"] == "GPT-4.1-mini")
+            assert gpt41["ready_workflows"] >= 4
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_qa74_configure_identity_matching_field_preservation_duplicates_and_canary_reset(
+    tmp_path: Path,
+) -> None:
+    """QA-74: Removing candidate #1 does not move its bridge or live canary to #2; fields preserved; duplicates rejected."""
+    from aiohttp.test_utils import TestClient, TestServer
+    from quantserve.shadow.config import BridgeProfile, ShadowConfig
+    from quantserve.shadow.proxy import create_shadow_app
+    from quantserve.shadow.store import CaptureStore
+
+    cfg_path = tmp_path / "quantserve.yaml"
+    cfg = ShadowConfig(
+        primary=EndpointTarget(
+            label="Primary",
+            base_url="https://api.openai.com/v1",
+            model="gpt-4o",
+            protocol="openai",
+            timeout_s=45.0,
+            max_concurrency=7,
+            max_queue=64,
+        ),
+        candidates=[
+            EndpointTarget(
+                label="mini",
+                base_url="https://api.openai.com/v1",
+                model="gpt-4.1-mini",
+                protocol="openai",
+                timeout_s=33.0,
+                max_queue=12,
+                bridge=BridgeProfile(enabled=True, system_overlay="MINI_ONLY_OVERLAY"),
+            ),
+            EndpointTarget(
+                label="nano",
+                base_url="https://api.openai.com/v1",
+                model="gpt-4.1-nano",
+                protocol="anthropic",
+                timeout_s=55.0,
+                max_queue=19,
+                max_concurrency=3,
+                bridge=None,
+            ),
+            EndpointTarget(
+                label="bad",
+                base_url="http://127.0.0.1:11434/v1",
+                model="qwen2.5:3b",
+                timeout_s=22.0,
+                max_queue=5,
+            ),
+        ],
+        canary_weight=1.0,
+        db_path=str(tmp_path / "qa74.db"),
+    )
+    store = CaptureStore(cfg.db_path)
+    app = create_shadow_app(cfg, store, config_path=cfg_path)
+    try:
+        async with TestClient(TestServer(app)) as client:
+            # 1. Duplicate labels MUST be rejected with HTTP 400
+            dup_r = await client.post(
+                "/api/config",
+                json={
+                    "candidates": [
+                        {"label": "nano", "base_url": "https://api.openai.com/v1", "model": "gpt-4.1-nano"},
+                        {"label": "NANO", "base_url": "https://api.openai.com/v1", "model": "gpt-4.1-mini"},
+                    ],
+                },
+            )
+            assert dup_r.status == 400
+            dup_body = await dup_r.json()
+            assert "duplicate" in dup_body["error"].lower()
+
+            # 2. Remove candidate #1 ("mini") while canary_weight was 1.0 (even if payload still sends canary_weight=1.0)
+            rm_r = await client.post(
+                "/api/config",
+                json={
+                    "primary": {"label": "Primary", "base_url": "https://api.openai.com/v1", "model": "gpt-4o"},
+                    "candidates": [
+                        {"label": "nano", "base_url": "https://api.openai.com/v1", "model": "gpt-4.1-nano"},
+                        {"label": "bad", "base_url": "http://127.0.0.1:11434/v1", "model": "qwen2.5:3b"},
+                    ],
+                    "canary_weight": 1.0,
+                    "save_yaml": True,
+                },
+            )
+            assert rm_r.status == 200
+            rm_data = await rm_r.json()
+            saved_cfg = rm_data["config"]
+
+            # Live canary MUST automatically reset to 0.0!
+            assert saved_cfg["canary_weight"] == 0.0
+            assert rm_data.get("canary_reset") is True
+            assert "mini" in (rm_data.get("canary_reset_reason") or "")
+
+            # "nano" MUST NOT inherit "mini"'s bridge, AND MUST keep its own timeout_s / max_queue / protocol / max_concurrency
+            nano = saved_cfg["candidates"][0]
+            assert nano["label"] == "nano"
+            assert nano["bridge"] is None
+            assert nano["timeout_s"] == 55.0
+            assert nano["max_queue"] == 19
+            assert nano["protocol"] == "anthropic"
+            assert nano["max_concurrency"] == 3
+
+            # Primary MUST keep its omitted timeout_s / max_concurrency / max_queue / protocol
+            assert saved_cfg["primary"]["timeout_s"] == 45.0
+            assert saved_cfg["primary"]["max_concurrency"] == 7
+            assert saved_cfg["primary"]["max_queue"] == 64
+            assert saved_cfg["primary"]["protocol"] == "openai"
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_qa75_leaderboard_fair_ranking_low_sample_and_replay_same_requests(tmp_path: Path) -> None:
+    """QA-75: 43/45 well-tested model ranks above 5/5 low-sample model; overlap & Test-on-same replay work."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from quantserve.shadow.config import ShadowConfig
+    from quantserve.shadow.proxy import create_shadow_app
+    from quantserve.shadow.store import CaptureStore
+
+    async def _mock_cand_new(request: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "id": "chatcmpl-new",
+                "model": "new-model",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": '{"ok": true}'}}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 5},
+            }
+        )
+
+    c_app = web.Application()
+    c_app.router.add_post("/v1/chat/completions", _mock_cand_new)
+    async with TestServer(c_app) as c_srv:
+        c_url = f"http://{c_srv.host}:{c_srv.port}/v1"
+        cfg = ShadowConfig(
+            primary=EndpointTarget(label="Primary", base_url="https://api.openai.com/v1", model="gpt-4o"),
+            candidates=[
+                EndpointTarget(label="Veteran-45", base_url=c_url, model="vet-model"),
+                EndpointTarget(label="Newbie-5", base_url=c_url, model="new-model"),
+            ],
+            db_path=str(tmp_path / "qa75.db"),
+        )
+        store = CaptureStore(cfg.db_path)
+        try:
+            # 45 structured JSON captures tested on Veteran-45 (43 match, 2 diverged = 95.6%)
+            for i in range(45):
+                cid = store.insert_capture(
+                    capture_id=f"vet_{i:02d}",
+                    primary_label="Primary",
+                    primary_url="https://api.openai.com/v1",
+                    primary_model="gpt-4o",
+                    messages=[{"role": "user", "content": f"Extract order {i}"}],
+                    primary_content='{"ok": true}',
+                    primary_cost_usd=0.01,
+                )
+                is_match = i < 43
+                store.upsert_shadow_result(
+                    capture_id=cid,
+                    candidate_label="Veteran-45",
+                    candidate_url=c_url,
+                    candidate_model="vet-model",
+                    content='{"ok": true}' if is_match else '{"ok": false}',
+                    diff_status="match" if is_match else "diverged",
+                    failure_type="none" if is_match else "json_decision_flip",
+                    similarity_score=1.0 if is_match else 0.0,
+                    diff_details={},
+                    cost_usd=0.0,
+                )
+
+            # 5 DIFFERENT plain-text captures tested on Newbie-5 (5/5 = 100%, ungraded plain text!)
+            for j in range(5):
+                cid = store.insert_capture(
+                    capture_id=f"new_{j:02d}",
+                    primary_label="Primary",
+                    primary_url="https://api.openai.com/v1",
+                    primary_model="gpt-4o",
+                    messages=[{"role": "user", "content": f"Answer support question {j}"}],
+                    primary_content=f"Helpful prose answer {j}",
+                    primary_cost_usd=0.01,
+                )
+                store.upsert_shadow_result(
+                    capture_id=cid,
+                    candidate_label="Newbie-5",
+                    candidate_url=c_url,
+                    candidate_model="new-model",
+                    content=f"Unrelated prose answer {j}",
+                    diff_status="match",
+                    failure_type="none",
+                    similarity_score=0.2,
+                    diff_details={},
+                    cost_usd=0.0,
+                )
+
+            app = create_shadow_app(cfg, store)
+            async with TestClient(TestServer(app)) as client:
+                lb = await (await client.get("/api/leaderboard")).json()
+                assert lb["different_request_sets"] is True
+                assert lb["common_captures_count"] == 0
+                assert lb["union_captures_count"] == 50
+
+                models = lb["models"]
+                # Veteran-45 (43/45, reliable sample) MUST rank ABOVE Newbie-5 (5/5, low sample + ungraded text)!
+                assert models[0]["label"] == "Veteran-45"
+                assert models[1]["label"] == "Newbie-5"
+                assert models[0]["low_sample"] is False
+                assert models[1]["low_sample"] is True
+                assert models[1]["verdict"] in {"LOW_SAMPLE", "NEEDS_GRADING"}
+                assert models[1]["verdict"] != "READY_TO_SWITCH"
+                assert models[1]["wilson_low_pct"] < models[0]["wilson_low_pct"]
+                assert models[1]["missing_captures_count"] == 45
+
+                # One-click "Test on same" replays a slice of missing captures onto Newbie-5
+                rep_r = await client.post(
+                    "/api/replay",
+                    json={"candidate": "Newbie-5", "capture_ids": models[1]["missing_capture_ids"][:5]},
+                )
+                assert rep_r.status == 200
+                lb2 = await (await client.get("/api/leaderboard")).json()
+                assert lb2["common_captures_count"] == 5
+                newbie2 = next(m for m in lb2["models"] if m["label"] == "Newbie-5")
+                assert newbie2["common_compared"] == 5
+                assert newbie2["common_parity_pct"] == 100.0
+        finally:
+            store.close()
+
+
+@pytest.mark.asyncio
+async def test_qa77_unknown_primary_pricing_no_negative_savings_and_current_claude_prices(
+    tmp_path: Path,
+) -> None:
+    """QA-77: Current Claude 4.5/4.6 prices exist; unknown Primary model never produces negative savings."""
+    from aiohttp.test_utils import TestClient, TestServer
+    from quantserve.shadow.config import ShadowConfig, lookup_model_pricing
+    from quantserve.shadow.proxy import create_shadow_app
+    from quantserve.shadow.store import CaptureStore
+
+    # 1. Current Claude 4.5 / 4.6 prices in catalog
+    r_opus46, s_opus46 = lookup_model_pricing("claude-opus-4-6", "https://api.anthropic.com")
+    assert s_opus46 == "catalog" and r_opus46 == (5.00, 25.00)
+    r_sonnet46, s_sonnet46 = lookup_model_pricing("claude-sonnet-4-6", "https://api.anthropic.com")
+    assert s_sonnet46 == "catalog" and r_sonnet46 == (3.00, 15.00)
+    r_haiku45, s_haiku45 = lookup_model_pricing("claude-haiku-4-5", "https://api.anthropic.com")
+    assert s_haiku45 == "catalog" and r_haiku45 == (1.00, 5.00)
+
+    # 2. Unknown Primary model (e.g. claude-opus-5-6 from Claude Code session) + paid candidate -> NO negative savings!
+    cfg = ShadowConfig(
+        primary=EndpointTarget(label="Primary", base_url="https://api.anthropic.com", model="claude-opus-5-6"),
+        candidates=[
+            EndpointTarget(label="gpt-4.1-mini", base_url="https://api.openai.com/v1", model="gpt-4.1-mini"),
+        ],
+        db_path=str(tmp_path / "qa77.db"),
+    )
+    store = CaptureStore(cfg.db_path)
+    try:
+        for i in range(5):
+            cid = store.insert_capture(
+                capture_id=f"cc_{i}",
+                session_tag="repo_scan_trace",
+                primary_label="claude-opus-5-6",
+                primary_url="scan://claude_code/session.jsonl",
+                primary_model="claude-opus-5-6",
+                messages=[{"role": "user", "content": f"Prompt {i}"}],
+                primary_content='{"status":"ok"}',
+                primary_prompt_tokens=80_000,
+                primary_completion_tokens=400,
+                primary_cost_usd=0.0,
+            )
+            store.upsert_shadow_result(
+                capture_id=cid,
+                candidate_label="gpt-4.1-mini",
+                candidate_url="https://api.openai.com/v1",
+                candidate_model="gpt-4.1-mini",
+                content='{"status":"ok"}',
+                diff_status="match",
+                failure_type="none",
+                similarity_score=1.0,
+                diff_details={},
+                prompt_tokens=80_000,
+                completion_tokens=400,
+                cost_usd=0.032,
+            )
+
+        summ = store.get_summary(candidate_label="gpt-4.1-mini", monthly_volume=100_000)
+        assert summ["primary_pricing_unknown"] is True
+        assert summ["est_monthly_savings_usd"] == 0.0  # NEVER -3200.0!
+        assert "Savings unknown: set a price for claude-opus-5-6" in (summ["pricing_note"] or "")
+
+        app = create_shadow_app(cfg, store)
+        async with TestClient(TestServer(app)) as client:
+            lb = await (await client.get("/api/leaderboard?monthly_volume=100000")).json()
+            m0 = lb["models"][0]
+            assert m0["primary_pricing_unknown"] is True
+            assert m0["est_monthly_savings_usd"] == 0.0
+            assert "claude-opus-5-6" in (m0.get("pricing_note") or "")
+    finally:
+        store.close()
+
+
+
 

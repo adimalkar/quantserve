@@ -2620,6 +2620,9 @@ async def run_codebase_scan_comparison(
                 "candidate_p95_ms": summ.get("candidate_p95_ms"),
                 "est_monthly_savings_usd": float(summ.get("est_monthly_savings_usd") or 0.0),
                 "savings_pct": float(summ.get("savings_pct") or 0.0),
+                "primary_pricing_unknown": bool(summ.get("primary_pricing_unknown", False)),
+                "pricing_note": summ.get("pricing_note"),
+                "observed_primary_model": summ.get("observed_primary_model") or config.primary.model,
                 "ready_workflows": int(wf.get("ready_count") or 0),
                 "ready_monthly_savings_usd": float(wf.get("ready_monthly_savings_usd") or 0.0),
             }

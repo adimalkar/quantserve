@@ -389,8 +389,14 @@ def cmd_status(args: Any) -> int:
     breakdown += f" · replay_cache_hits={summary['cache_hits']}"
     table.add_row("Breakdown", breakdown)
     if summary.get("primary_pricing_unknown"):
-        note = summary.get("pricing_note") or f"Pricing unknown for {summary.get('observed_primary_model') or 'primary'} — set price in Configure or quantserve.yaml"
+        note = summary.get("pricing_note") or f"Savings unknown: set a price for {summary.get('observed_primary_model') or 'primary model'}"
         table.add_row("Est. Monthly Savings", f"[yellow]{note}[/yellow]")
+    else:
+        cand_tag = " · candidate: local ($0)" if summary.get("candidate_is_local") else ""
+        table.add_row(
+            "Est. Monthly Savings",
+            f"${summary['est_monthly_savings_usd']:,.2f}/mo ({summary['savings_pct']}% at {summary['monthly_request_volume']:,} req/mo{cand_tag})",
+        )
     ws_ov = summary.get("workflow_split") or {}
     if ws_ov.get("offloaded_count", 0) > 0:
         table.add_row(
@@ -403,12 +409,6 @@ def cmd_status(args: Any) -> int:
             "Workflow Split",
             f"[cyan]{ws_ov['ready_count']}/{ws_ov['total_workflows']} verified 100%-parity workflows ready[/cyan] "
             f"({ws_ov['ready_traffic_pct']}% traffic · save ${ws_ov['ready_monthly_savings_usd']:.2f}/mo via `quantserve split --apply`)",
-        )
-    else:
-        cand_tag = " · candidate: local ($0)" if summary.get("candidate_is_local") else ""
-        table.add_row(
-            "Est. Monthly Savings",
-            f"${summary['est_monthly_savings_usd']:,.2f}/mo ({summary['savings_pct']}% at {summary['monthly_request_volume']:,} req/mo{cand_tag})",
         )
     if summary.get("latency_summary"):
         table.add_row(
@@ -615,10 +615,15 @@ def cmd_replay(args: Any) -> int:
     s = result["summary"]
     cache_hits = int(result.get("cache_hits", 0))
     cache_note = f"{cache_hits} result(s) reused from cache — pass --no-cache to re-run fresh" if cache_hits > 0 else "0 cached"
+    sav_note = (
+        (s.get("pricing_note") or f"Savings unknown: set a price for {s.get('observed_primary_model') or 'primary model'}")
+        if s.get("primary_pricing_unknown")
+        else f"est. savings ${s['est_monthly_savings_usd']:,.2f}/mo"
+    )
     console.print(
         f"[bold green]Replayed {result['replayed']} request(s)[/bold green] "
         f"({cache_note}) → "
-        f"[bold]{s['verdict']}[/bold] ({s['parity_pct']}% parity, est. savings ${s['est_monthly_savings_usd']:,.2f}/mo)"
+        f"[bold]{s['verdict']}[/bold] ({s['parity_pct']}% parity, {sav_note})"
     )
     return 0
 
@@ -888,12 +893,17 @@ def cmd_scan(args: Any) -> int:
             v_str = str(c["verdict"])
             if c.get("status_note"):
                 v_str = f"{v_str} ({c['status_note']})"
+            sav_str = (
+                f"[yellow]{c.get('pricing_note') or ('Savings unknown: set a price for ' + str(c.get('observed_primary_model') or cfg.primary.model))}[/yellow]"
+                if c.get("primary_pricing_unknown")
+                else f"${c['est_monthly_savings_usd']:.2f}/mo"
+            )
             cmp_tbl.add_row(
                 c["candidate"],
                 c["model"],
                 f"{c['parity_pct']:.1f}% ({c['matched']}/{c['compared']})",
                 v_str,
-                f"${c['est_monthly_savings_usd']:.2f}/mo",
+                sav_str,
                 str(c["ready_workflows"]),
             )
         console.print(cmp_tbl)

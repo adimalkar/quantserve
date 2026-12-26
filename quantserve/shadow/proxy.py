@@ -2487,6 +2487,187 @@ def create_shadow_app(
         }
         return web.json_response(summary)
 
+    async def api_leaderboard(request: web.Request) -> web.Response:
+        """Multi-model comparison leaderboard across all observed & configured candidates (QA-75, QA-77)."""
+        import math
+        from quantserve.shadow.store import SELF_BASELINE_LABEL
+
+        def _wilson_low_pct(k: int, n: int, z: float = 1.96) -> float:
+            if n <= 0:
+                return 0.0
+            p = k / n
+            z2 = z * z
+            denom = 1.0 + z2 / n
+            center = p + z2 / (2.0 * n)
+            margin = z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * n)) / n)
+            return round(max(0.0, (center - margin) / denom) * 100.0, 1)
+
+        vol_raw = request.query.get("monthly_volume")
+        vol = int(vol_raw) if (vol_raw and vol_raw.isdigit()) else state.config.monthly_request_volume
+        vol = max(100, vol)
+
+        base_summary = state.store.get_summary(monthly_volume=vol)
+        observed_labels: List[str] = list(base_summary.get("candidate_labels") or [])
+        configured_map = {c.label: c for c in state.config.candidates}
+
+        all_labels: List[str] = list(observed_labels)
+        for c in state.config.candidates:
+            if c.label not in all_labels:
+                all_labels.append(c.label)
+
+        cmp_info = state.store.get_leaderboard_capture_comparison(all_labels)
+        per_cand_caps: Dict[str, Dict[str, str]] = cmp_info["per_candidate"]
+        ungraded_map: Dict[str, int] = cmp_info["ungraded_text"]
+        all_capture_ids: List[str] = cmp_info["all_capture_ids"]
+
+        non_aa_tested_sets = [
+            set(per_cand_caps.get(lbl, {}).keys())
+            for lbl in all_labels
+            if lbl != SELF_BASELINE_LABEL and per_cand_caps.get(lbl)
+        ]
+        union_set: set[str] = set()
+        for s in non_aa_tested_sets:
+            union_set.update(s)
+        if not union_set:
+            union_set = set(all_capture_ids)
+        union_ordered = [cid for cid in all_capture_ids if cid in union_set]
+
+        if len(non_aa_tested_sets) >= 2:
+            common_set = set.intersection(*non_aa_tested_sets)
+        elif len(non_aa_tested_sets) == 1:
+            common_set = set(non_aa_tested_sets[0])
+        else:
+            common_set = set()
+
+        different_request_sets = (
+            len(non_aa_tested_sets) >= 2
+            and any(s != union_set for s in non_aa_tested_sets)
+        )
+
+        MIN_RELIABLE_SAMPLES = 15
+        rows: List[Dict[str, Any]] = []
+        self_baseline_row: Optional[Dict[str, Any]] = None
+        for lbl in all_labels:
+            summ = state.store.get_summary(candidate_label=lbl, monthly_volume=vol)
+            wf = state.store.get_workflow_breakdown(
+                candidate_label=lbl,
+                monthly_volume=vol,
+                split_config=state.config.workflow_split,
+            )
+            cfg_c = configured_map.get(lbl)
+            is_self = lbl == SELF_BASELINE_LABEL
+            is_local = (
+                is_private_or_local_url(cfg_c.base_url)
+                if cfg_c is not None
+                else bool(summ.get("candidate_is_local", False))
+            )
+            compared = int(summ.get("compared") or 0)
+            matched = int(summ.get("matched") or 0)
+            ungraded_text = int(ungraded_map.get(lbl, 0))
+            low_sample = 0 < compared < MIN_RELIABLE_SAMPLES
+            wilson_low = _wilson_low_pct(matched, compared)
+
+            verdict = str(summ.get("verdict") or "NO_DATA")
+            if not is_self and compared > 0:
+                if ungraded_text > 0 and ungraded_text == matched and verdict == "READY_TO_SWITCH":
+                    verdict = "NEEDS_GRADING"
+                elif low_sample and verdict == "READY_TO_SWITCH":
+                    verdict = "LOW_SAMPLE"
+
+            cand_caps = per_cand_caps.get(lbl, {})
+            common_compared = sum(1 for cid in common_set if cid in cand_caps)
+            common_matched = sum(1 for cid in common_set if cand_caps.get(cid) == "match")
+            common_parity_pct = (
+                round((common_matched / common_compared) * 100.0, 1)
+                if common_compared > 0
+                else None
+            )
+            missing_ids = [cid for cid in union_ordered if cid not in cand_caps][:200]
+            missing_count = sum(1 for cid in union_set if cid not in cand_caps)
+
+            # QA-75: Do not advertise ready workflows on Leaderboard for low-sample or purely ungraded-text models
+            is_ungraded_only = ungraded_text > 0 and ungraded_text == matched
+            ready_wfs = 0 if (not is_self and (low_sample or is_ungraded_only)) else int(wf.get("ready_count") or 0)
+            row = {
+                "label": lbl,
+                "model": (cfg_c.model if cfg_c else (state.config.primary.model if is_self else lbl)),
+                "base_url": (cfg_c.base_url if cfg_c else ""),
+                "is_configured": cfg_c is not None,
+                "is_self_baseline": is_self,
+                "is_local": is_local,
+                "bridge_enabled": bool(cfg_c and cfg_c.bridge and cfg_c.bridge.is_active()),
+                "verdict": verdict,
+                "parity_pct": float(summ.get("parity_pct") or 0.0),
+                "wilson_low_pct": wilson_low,
+                "low_sample": low_sample,
+                "min_reliable_samples": MIN_RELIABLE_SAMPLES,
+                "ungraded_text": ungraded_text,
+                "common_compared": common_compared,
+                "common_matched": common_matched,
+                "common_parity_pct": common_parity_pct,
+                "missing_captures_count": missing_count,
+                "missing_capture_ids": missing_ids,
+                "matched": matched,
+                "compared": compared,
+                "diverged": int(summ.get("diverged") or 0),
+                "needs_review": int(summ.get("needs_review") or 0),
+                "errors": int(summ.get("errors") or 0),
+                "incompatible": int(summ.get("incompatible") or 0),
+                "untested": int(summ.get("untested") or 0),
+                "primary_p95_ms": summ.get("primary_p95_ms"),
+                "candidate_p95_ms": summ.get("candidate_p95_ms"),
+                "latency_summary": summ.get("latency_summary"),
+                "speedup_x": summ.get("speedup_x"),
+                "slowdown_x": summ.get("slowdown_x"),
+                "est_monthly_savings_usd": float(summ.get("est_monthly_savings_usd") or 0.0),
+                "savings_pct": float(summ.get("savings_pct") or 0.0),
+                "primary_pricing_unknown": bool(summ.get("primary_pricing_unknown", False)),
+                "pricing_note": summ.get("pricing_note"),
+                "observed_primary_model": summ.get("observed_primary_model") or state.config.primary.model,
+                "structural_issues": summ.get("structural_issues") or {"json_failures": 0, "tool_failures": 0},
+                "ready_workflows": ready_wfs,
+                "offloaded_workflows": int(wf.get("offloaded_count") or 0),
+                "ready_monthly_savings_usd": 0.0 if (ready_wfs == 0 or summ.get("primary_pricing_unknown")) else float(wf.get("ready_monthly_savings_usd") or 0.0),
+                "relative_to_aa_pct": (
+                    (summ.get("self_baseline") or {}).get("relative_parity_pct")
+                    if not is_self
+                    else 100.0
+                ),
+            }
+            if is_self:
+                self_baseline_row = row
+            else:
+                rows.append(row)
+
+        rows.sort(
+            key=lambda r: (
+                0 if r["compared"] > 0 else 1,
+                0 if not r["low_sample"] else 1,
+                0 if not (r["ungraded_text"] > 0 and r["ungraded_text"] == r["matched"]) else 1,
+                -r["wilson_low_pct"],
+                -r["parity_pct"],
+                -r["est_monthly_savings_usd"],
+                r["label"].lower(),
+            )
+        )
+        if self_baseline_row is not None:
+            rows.append(self_baseline_row)
+
+        return web.json_response(
+            {
+                "ok": True,
+                "primary_label": state.config.primary.label,
+                "primary_model": state.config.primary.model,
+                "monthly_request_volume": vol,
+                "total_captures": int(base_summary.get("total_captures") or 0),
+                "common_captures_count": len(common_set),
+                "union_captures_count": len(union_set),
+                "different_request_sets": different_request_sets,
+                "self_baseline": self_baseline_row,
+                "models": rows,
+            }
+        )
+
     async def api_workflows(request: web.Request) -> web.Response:
         cand = request.query.get("candidate") or None
         vol_raw = request.query.get("monthly_volume")
@@ -2772,16 +2953,66 @@ def create_shadow_app(
                 return web.json_response({"error": err}, status=400)
         cands_in = body.get("candidates")
         if isinstance(cands_in, list):
+            seen_labels: Dict[str, str] = {}
             for raw_c in cands_in:
-                if isinstance(raw_c, dict) and "api_key_env" in raw_c:
+                if not isinstance(raw_c, dict):
+                    continue
+                if "api_key_env" in raw_c:
                     err = _validate_api_key_env_name(str(raw_c.get("api_key_env") or ""))
                     if err:
                         return web.json_response({"error": err}, status=400)
+                lbl = str(raw_c.get("label") or "").strip()
+                if not lbl:
+                    return web.json_response({"error": "Every candidate must have a non-empty label."}, status=400)
+                lbl_key = lbl.lower()
+                if lbl_key in seen_labels:
+                    return web.json_response(
+                        {"error": f"Duplicate candidate label '{lbl}' — each candidate must have a unique label."},
+                        status=400,
+                    )
+                seen_labels[lbl_key] = lbl
+
+        old_primary = state.config.primary
+        old_cands = list(state.config.candidates)
+        old_canary_weight = float(state.config.canary_weight or 0.0)
+        old_by_label: Dict[str, EndpointTarget] = {c.label: c for c in old_cands}
 
         merged = state.config.model_dump(mode="json")
+        # QA-74: Preserve omitted Primary fields (timeout_s, max_concurrency, max_queue, protocol, bridge)
+        if isinstance(primary_in, dict):
+            base_p = old_primary.model_dump(mode="json")
+            clean_p = {k: v for k, v in primary_in.items() if k != "_orig_label"}
+            merged["primary"] = {**base_p, **clean_p}
+
+        # QA-74: Match candidates by identity (label / _orig_label), NEVER positional index, preserving omitted fields
+        cand_prev_matches: List[Optional[EndpointTarget]] = []
+        if isinstance(cands_in, list):
+            merged_cands: List[Dict[str, Any]] = []
+            for raw_c in cands_in:
+                if not isinstance(raw_c, dict):
+                    merged_cands.append(raw_c)
+                    cand_prev_matches.append(None)
+                    continue
+                orig_lbl = str(raw_c.get("_orig_label") or "").strip()
+                new_lbl = str(raw_c.get("label") or "").strip()
+                prev = old_by_label.get(orig_lbl) if orig_lbl else old_by_label.get(new_lbl)
+                clean_c = {k: v for k, v in raw_c.items() if k != "_orig_label"}
+                if prev is not None:
+                    prev_dump = prev.model_dump(mode="json")
+                    # Preserve bridge ONLY when the same candidate keeps the same (base_url, model)
+                    same_endpoint = (
+                        normalize_v1_url(str(clean_c.get("base_url") or prev.base_url)) == normalize_v1_url(prev.base_url)
+                        and str(clean_c.get("model") or prev.model) == prev.model
+                    )
+                    if "bridge" not in clean_c and not same_endpoint:
+                        prev_dump["bridge"] = None
+                    merged_cands.append({**prev_dump, **clean_c})
+                else:
+                    merged_cands.append(clean_c)
+                cand_prev_matches.append(prev)
+            merged["candidates"] = merged_cands
+
         for key in (
-            "primary",
-            "candidates",
             "sample_rate",
             "shadow_every_n",
             "candidate_timeout_s",
@@ -2811,23 +3042,59 @@ def create_shadow_app(
             new_cfg = ShadowConfig.model_validate(merged)
         except ValidationError as exc:
             return web.json_response({"error": f"Invalid configuration: {exc.errors()[0]['msg']}"}, status=400)
-        # Preserve in-memory session API keys if passed cleanly (never saved to YAML/SQLite)
-        if isinstance(body.get("primary"), dict) and body["primary"].get("api_key"):
-            new_cfg.primary.api_key = str(body["primary"]["api_key"])
-        if isinstance(body.get("candidates"), list):
-            for idx, raw_c in enumerate(body["candidates"]):
+
+        # Preserve in-memory session API keys by identity (never saved to YAML/SQLite)
+        if isinstance(primary_in, dict) and primary_in.get("api_key"):
+            new_cfg.primary.api_key = str(primary_in["api_key"])
+        elif old_primary.api_key and (
+            normalize_v1_url(new_cfg.primary.base_url) == normalize_v1_url(old_primary.base_url)
+        ):
+            new_cfg.primary.api_key = old_primary.api_key
+
+        if isinstance(cands_in, list):
+            for idx, raw_c in enumerate(cands_in):
                 if idx < len(new_cfg.candidates) and isinstance(raw_c, dict):
+                    prev = cand_prev_matches[idx] if idx < len(cand_prev_matches) else None
                     if raw_c.get("api_key"):
                         new_cfg.candidates[idx].api_key = str(raw_c["api_key"])
-                    if "bridge" not in raw_c and idx < len(state.config.candidates) and state.config.candidates[idx].bridge:
-                        new_cfg.candidates[idx].bridge = state.config.candidates[idx].bridge
+                    elif prev is not None and prev.api_key and (
+                        normalize_v1_url(new_cfg.candidates[idx].base_url) == normalize_v1_url(prev.base_url)
+                    ):
+                        new_cfg.candidates[idx].api_key = prev.api_key
+
+        # QA-74: If live canary traffic was active and Candidate #1 was removed (or replaced without an explicit single-model override),
+        # reset canary_weight to 0.0 so an untested candidate never silently inherits live production traffic!
+        canary_reset_reason: Optional[str] = None
+        if old_canary_weight > 0.0 and new_cfg.canary_weight > 0.0 and old_cands:
+            old_c0 = old_cands[0]
+            new_c0 = new_cfg.candidates[0] if new_cfg.candidates else None
+            live_changed = new_c0 is None or (
+                old_c0.label != new_c0.label
+                or normalize_v1_url(old_c0.base_url) != normalize_v1_url(new_c0.base_url)
+                or old_c0.model != new_c0.model
+            )
+            old_non_canary_labels = {c.label for c in old_cands[1:]}
+            promoted_other = new_c0 is not None and new_c0.label in old_non_canary_labels
+            removed_from_multi = len(old_cands) >= 2 and all(c.label != old_c0.label for c in new_cfg.candidates)
+            canary_omitted = "canary_weight" not in body
+            if live_changed and (new_c0 is None or promoted_other or removed_from_multi or canary_omitted):
+                new_cfg.canary_weight = 0.0
+                repl = f"'{new_c0.label}'" if new_c0 is not None else "no candidate"
+                canary_reset_reason = (
+                    f"Canary Live Split reset to 0% for safety because live candidate '{old_c0.label}' "
+                    f"was removed or replaced by {repl}."
+                )
 
         state.config = new_cfg
         state.circuit_breaker.reset()
         if body.get("save_yaml") and state.config_path:
             save_shadow_config(new_cfg, state.config_path)
         state.notify_ui("config")
-        return web.json_response({"ok": True, "config": new_cfg.model_dump(mode="json")})
+        resp_payload: Dict[str, Any] = {"ok": True, "config": new_cfg.model_dump(mode="json")}
+        if canary_reset_reason:
+            resp_payload["canary_reset"] = True
+            resp_payload["canary_reset_reason"] = canary_reset_reason
+        return web.json_response(resp_payload)
 
     async def api_discover(_request: web.Request) -> web.Response:
         found = await discover_local_servers()
@@ -3002,10 +3269,23 @@ def create_shadow_app(
                 model=str(body["candidate_model"]),
                 api_key=body.get("api_key"),
             )
+        elif body.get("candidate") or body.get("candidate_label"):
+            want_lbl = str(body.get("candidate") or body.get("candidate_label")).strip()
+            matched_cand = next((c for c in state.config.candidates if c.label == want_lbl), None)
+            if matched_cand is None:
+                return web.json_response({"error": f"Configured candidate '{want_lbl}' not found"}, status=404)
+            cand = matched_cand
         elif state.config.candidates:
             cand = state.config.candidates[0]
         else:
             return web.json_response({"error": "No candidate configured"}, status=400)
+
+        raw_capture_ids = body.get("capture_ids")
+        capture_ids_arg = (
+            [str(x) for x in raw_capture_ids if str(x).strip()]
+            if isinstance(raw_capture_ids, list) and raw_capture_ids
+            else None
+        )
 
         use_cache_arg = False if is_self_baseline else body.get("use_cache")
         if body.get("no_cache"):
@@ -3041,6 +3321,7 @@ def create_shadow_app(
                 on_start=_track_start,
                 on_progress=_track_done,
                 circuit_breaker=state.circuit_breaker,
+                capture_ids=capture_ids_arg,
             )
         finally:
             for qid in tracked_ids:
@@ -3588,6 +3869,7 @@ def create_shadow_app(
     app.router.add_get("/api/health", api_health)
     app.router.add_get("/api/events", api_events)
     app.router.add_get("/api/summary", api_summary)
+    app.router.add_get("/api/leaderboard", api_leaderboard)
     app.router.add_get("/api/captures", api_captures)
     app.router.add_get("/api/captures/{capture_id}", api_capture_detail)
     app.router.add_post("/api/captures/{capture_id}/verdict", api_verdict)

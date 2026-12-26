@@ -168,21 +168,27 @@ quantserve split --disable
 
 ---
 
-## Codebase Auto-Scan & Multi-Model Compare
+## Codebase Auto-Scan & Multi-Model Leaderboard
 
-Don't want to hand-hunt scattered log files or write synthetic benchmark scripts? Point QuantServe at any local repository directory (**Scan Repo** in Studio, or `quantserve scan`) to automatically fetch everything relevant and compare multiple candidate models side-by-side:
+Don't want to hand-hunt scattered log files or write synthetic benchmark scripts? Click **Codebase** in Studio (or run `quantserve scan`) to scan a **local folder** (with a visual in-GUI folder browser), paste any public **GitHub / Git URL** (`owner/repo` or `https://github.com/owner/repo`), or 1-click import your **recent Claude Code / Codex sessions**, then compare every candidate model in the **Model Leaderboard**:
 
 <div align="center">
-<img src="docs/assets/repo-scan.png" alt="QuantServe Scan Codebase modal showing Mode 1 discovered traces ($0 Primary), Mode 2 full-scale codebase files and git diffs, multi-model selector, pre-run cost preview, and side-by-side multi-model comparison results" width="100%" />
+<img src="docs/assets/repo-scan.png" alt="QuantServe Codebase Scanner modal showing Mode 1 discovered traces ($0 Primary), Mode 2 full-scale codebase files and git diffs, multi-model selector, pre-run cost preview, and side-by-side multi-model comparison results" width="100%" />
 </div>
 
-- **Mode 1 — Existing LLM Traces & Coding-Agent Sessions (`$0` Primary Cost):** Automatically discovers valid `.jsonl`, `.json`, and `.csv` traces inside your repo **plus** matching **Claude Code** sessions (`~/.claude/projects/`) and **OpenAI Codex** rollouts (`~/.codex/sessions/`) whose `cwd` belongs to the repo — while skipping non-LLM configs, lockfiles, `.gitignore` entries, `.env*`, and secrets.
-- **Mode 2 — Full-Scale Codebase Files, Schemas & Git Diffs:** Fetches substantial real repo files (OpenAPI/JSON schemas, manifests & CI workflows, multi-file `git show` commit diffs, structured JSON/YAML configs, and core source modules up to 7.5 KB each — never tiny stubs) and synthesizes full-depth structured-output & 6-tool coding-agent tasks with crisp workflow fingerprints.
-- **Pre-Run Token & Cost Preview + Multi-Model Picker:** Preview exact Primary and per-Candidate USD estimates *before* calling any API, select multiple candidates (plus optional Primary A/A baseline), and inspect side-by-side diffs & Workflow Split readiness in one click.
+<div align="center">
+<img src="docs/assets/leaderboard.png" alt="QuantServe Model Leaderboard comparing GPT-4.1-mini, Llama-4-Maverick, Gemini-2.5-Flash-Lite, and Primary Self A/A side-by-side across parity, P95 latency, monthly savings, JSON/tool failures, and Workflow Split readiness" width="100%" />
+</div>
+
+- **Local Folder Browser + Public GitHub / Git Links:** Browse local directories & auto-detected sibling git repos visually, or paste any public HTTPS Git repo / `owner/repo` shorthand (shallow-cloned safely under `.quantserve/repo_cache/`).
+- **Mode 1 — Existing LLM Traces & Recent Agent Sessions (`$0` Primary Cost):** Automatically discovers valid `.jsonl`, `.json`, and `.csv` traces inside your repo **plus** matching **Claude Code** (`~/.claude/projects/`) and **OpenAI Codex** (`~/.codex/sessions/`) sessions — with 1-click **Recent Agent Sessions** testing and strict `.gitignore` + `.env*`/secret exclusion.
+- **Mode 2 — Full-Scale Codebase Files, Schemas & Git Diffs + Smart Presets:** Fetches substantial real repo files (OpenAPI/JSON schemas, manifests & CI workflows, multi-file `git show` commit diffs, structured JSON/YAML configs, and core source modules up to 7.5 KB each) with 1-click presets (**Quick Check · 5 files**, **Full Codebase**, **Traces Only `$0`**, **Git Diffs Only**) and exact pre-run cost estimates.
+- **Multi-Candidate Configure + Model Leaderboard + Per-Request Pills:** Manage multiple candidate models right inside **Configure** (`+ Add Model`), compare all tested models side-by-side in **Leaderboard** (including Primary Self A/A ceiling & Workflow Split readiness), and switch models on any capture via per-request status pills right above the diff.
 
 ```bash
-# Dry-run scan (0 API calls): list traces, sessions, full-scale repo tasks & exact cost estimate
+# Dry-run scan on a local repo OR public GitHub repo (0 LLM API calls)
 quantserve scan .
+quantserve scan fastapi/fastapi
 
 # Mode 1 ($0 Primary): import discovered traces + Claude Code/Codex sessions & replay across models
 quantserve scan . --import-traces

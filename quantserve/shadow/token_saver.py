@@ -266,6 +266,21 @@ class LoopGuard:
         self.max_entries = max(16, max_entries)
         self._lock = threading.Lock()
         self._buckets: OrderedDict[str, List[float]] = OrderedDict()
+        self._fp_session: Dict[str, str] = {}
+
+    def reset_session(self, session_id: Optional[str]) -> int:
+        """Clear prior loop streaks for a session when a fresh Turn-1 conversation begins (QA-64)."""
+        sid = (session_id or "").strip()
+        if not sid:
+            return 0
+        removed = 0
+        with self._lock:
+            to_drop = [fp for fp, owner in self._fp_session.items() if owner == sid]
+            for fp in to_drop:
+                self._buckets.pop(fp, None)
+                self._fp_session.pop(fp, None)
+                removed += 1
+        return removed
 
     @staticmethod
     def _fingerprint(
@@ -323,6 +338,7 @@ class LoopGuard:
             return False, 0
         msgs = messages or []
         if not self._has_turn_history(msgs):
+            self.reset_session(session_id)
             return False, 0
         ts = time.monotonic() if now is None else float(now)
         cutoff = ts - self.window_s
@@ -348,17 +364,21 @@ class LoopGuard:
         """Record a successful (HTTP 200) multi-turn request in the sliding window."""
         msgs = messages or []
         if not self._has_turn_history(msgs):
+            self.reset_session(session_id)
             return 0
         ts = time.monotonic() if now is None else float(now)
         cutoff = ts - self.window_s
         fp = self._fingerprint(model, msgs, tools, system=system, session_id=session_id)
+        sid = (session_id or "").strip()
         with self._lock:
             hits = [t for t in self._buckets.get(fp, []) if t >= cutoff]
             hits.append(ts)
             self._buckets[fp] = hits
+            self._fp_session[fp] = sid
             self._buckets.move_to_end(fp)
             while len(self._buckets) > self.max_entries:
-                self._buckets.popitem(last=False)
+                evicted_fp, _ = self._buckets.popitem(last=False)
+                self._fp_session.pop(evicted_fp, None)
             return len(hits)
 
     def check_and_record(
@@ -380,6 +400,7 @@ class LoopGuard:
             return False, 0
         msgs = messages or []
         if not self._has_turn_history(msgs):
+            self.reset_session(session_id)
             return False, 0
         count = self.record(model, msgs, tools=tools, now=now, system=system, session_id=session_id)
         return count >= max_identical, count

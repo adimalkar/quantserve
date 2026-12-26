@@ -444,6 +444,7 @@ def cmd_status(args: Any) -> int:
             "ready_count": wf_ov["ready_count"],
             "offloaded_count": wf_ov["offloaded_count"],
             "reverted_count": wf_ov["reverted_count"],
+            "reverted_workflows": wf_ov.get("reverted_workflows") or [],
             "ready_traffic_pct": wf_ov["ready_traffic_pct"],
             "offloaded_traffic_pct": wf_ov["offloaded_traffic_pct"],
             "ready_monthly_savings_usd": wf_ov["ready_monthly_savings_usd"],
@@ -514,6 +515,15 @@ def cmd_status(args: Any) -> int:
         note = summary.get("pricing_note") or f"Pricing unknown for {summary.get('observed_primary_model') or 'primary'} — set price in Configure or quantserve.yaml"
         table.add_row("Est. Monthly Savings", f"[yellow]{note}[/yellow]")
     ws_ov = summary.get("workflow_split") or {}
+    if ws_ov.get("reverted_count", 0) > 0:
+        rev_list = ws_ov.get("reverted_workflows") or []
+        rev_desc = "; ".join(
+            f"{rw.get('workflow_id')}: {rw.get('reason')}" for rw in rev_list[:3]
+        ) or f"{ws_ov['reverted_count']} workflow(s) reverted to Primary"
+        table.add_row(
+            "Workflow Auto-Reverts",
+            f"[bold red]⚠ {ws_ov['reverted_count']} AUTO-REVERTED[/bold red] ({rev_desc})",
+        )
     if ws_ov.get("offloaded_count", 0) > 0:
         table.add_row(
             "Workflow Split",
@@ -1162,6 +1172,9 @@ def cmd_split(args: Any) -> int:
 
     if getattr(args, "min_samples", None) is not None:
         ws_cfg.min_samples = max(1, int(args.min_samples))
+    elif is_demo:
+        # Demo bundle has 4-5 captures per workflow; real traffic uses default min_samples (20).
+        ws_cfg.min_samples = 4
     if getattr(args, "min_parity", None) is not None:
         ws_cfg.min_parity_pct = max(50.0, min(100.0, float(args.min_parity)))
     if getattr(args, "shadow_rate", None) is not None:

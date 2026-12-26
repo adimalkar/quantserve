@@ -102,7 +102,7 @@ def test_workflow_breakdown_on_famous_oss_demo(tmp_path: Path) -> None:
     store = CaptureStore(tmp_path / "demo_wf.db")
     try:
         load_demo_dataset(store)
-        wb = store.get_workflow_breakdown(candidate_label="GPT-4.1-mini", monthly_volume=100_000)
+        wb = store.get_workflow_breakdown(candidate_label="GPT-4.1-mini", monthly_volume=100_000, min_samples=4, min_parity_pct=100.0)
         assert wb["total_workflows"] == 8
         assert wb["proof_mode"] == "strict_json_values + graded_text"
         # Under QA-55 & QA-65 strict proof: the 2 verified 100%-parity tool workflows are ready,
@@ -425,8 +425,8 @@ async def test_cli_split_and_mcp_ready_workflows(tmp_path: Path, capsys) -> None
     assert out1["offloaded_count"] == 0
     assert out1["applied"] is False
 
-    # 2. `quantserve split --apply` offloads all verified workflows and persists quantserve.yaml
-    assert cli_main(["split", "--apply", "--db", str(db_path), "--config", str(cfg_path), "--agent"]) == 0
+    # 2. `quantserve split --apply --min-samples 4` offloads verified demo workflows and persists quantserve.yaml
+    assert cli_main(["split", "--apply", "--min-samples", "4", "--db", str(db_path), "--config", str(cfg_path), "--agent"]) == 0
     out2 = json.loads(capsys.readouterr().out)
     assert out2["applied"] is True
     assert out2["enabled"] is True
@@ -1107,4 +1107,348 @@ def test_qa61_stale_grader_version_regrades_automatically(tmp_path):
         assert vers == {DIFF_ENGINE_VERSION}
         assert store.regrade_stale_results() == 0
     finally:
+        store.close()
+
+
+def test_qa62_default_min_samples_wilson_ci_99_of_100_recent_window_and_aa_baseline(tmp_path: Path) -> None:
+    """QA-62: Default requires 20+ samples with Wilson 95% CI, permits 99/100, uses recent window & Primary A/A."""
+    from quantserve.shadow.store import SELF_BASELINE_LABEL
+
+    store = CaptureStore(tmp_path / "qa62.db")
+    try:
+        # 1. 4/4 matches is NOT ready under default settings (min_samples=20)
+        sys_small = {"role": "system", "content": "Extract customer tier from billing ticket as JSON."}
+        for i in range(4):
+            cid = store.insert_capture(
+                capture_id=f"q62-s-{i}",
+                primary_label="Primary",
+                primary_url="https://api.openai.com/v1",
+                primary_model="gpt-4o",
+                messages=[sys_small, {"role": "user", "content": f"ticket {i}"}],
+                primary_content='{"tier": "pro"}',
+                extra_params={"response_format": {"type": "json_object"}},
+            )
+            store.upsert_shadow_result(
+                capture_id=cid,
+                candidate_label="Mini",
+                candidate_url="http://127.0.0.1:8081/v1",
+                candidate_model="mini",
+                content='{"tier": "pro"}',
+                diff_status="match",
+                failure_type="match",
+                similarity_score=1.0,
+                diff_details={"status": "match", "details": []},
+            )
+        wb_small = store.get_workflow_breakdown(candidate_label="Mini")
+        assert wb_small["min_samples"] == 20
+        assert wb_small["ready_count"] == 0
+        wf_s = wb_small["workflows"][0]
+        assert wf_s["status"] == "low_sample"
+        assert 40.0 < wf_s["ci_low_pct"] < 60.0 and wf_s["ci_high_pct"] == 100.0
+
+        # 2. 99 of 100 correct (1 non-dangerous miss) IS ready with high Wilson CI!
+        sys_99 = {"role": "system", "content": "Parse shipping zip code and carrier as strict JSON."}
+        for i in range(100):
+            cid = store.insert_capture(
+                capture_id=f"q62-99-{i:03d}",
+                primary_label="Primary",
+                primary_url="https://api.openai.com/v1",
+                primary_model="gpt-4o",
+                messages=[sys_99, {"role": "user", "content": f"order {i}"}],
+                primary_content='{"zip": "10001"}',
+                extra_params={"response_format": {"type": "json_object"}},
+            )
+            bad = i == 0
+            store.upsert_shadow_result(
+                capture_id=cid,
+                candidate_label="Mini",
+                candidate_url="http://127.0.0.1:8081/v1",
+                candidate_model="mini",
+                content='{"zip": "99999"}' if bad else '{"zip": "10001"}',
+                diff_status="diverged" if bad else "match",
+                failure_type="json_value_mismatch" if bad else "match",
+                similarity_score=0.5 if bad else 1.0,
+                diff_details={"status": "diverged" if bad else "match", "details": []},
+            )
+        wb_99 = store.get_workflow_breakdown(candidate_label="Mini")
+        wf_99 = next(w for w in wb_99["workflows"] if w["compared"] == 100)
+        assert wf_99["parity_pct"] == 99.0
+        assert wf_99["ci_low_pct"] >= 94.0
+        assert wf_99["eligible"] is True and wf_99["status"] == "ready"
+
+        # 3. Recent window ages out old failures: with recent_window=20, the single old failure at i=0 is aged out -> 20/20
+        wb_recent = store.get_workflow_breakdown(candidate_label="Mini", recent_window=20)
+        wf_rec = next(w for w in wb_recent["workflows"] if w["all_time_compared"] == 100)
+        assert wf_rec["compared"] == 20 and wf_rec["matched"] == 20 and wf_rec["eligible"] is True
+
+        # 4. Primary A/A baseline comparison: candidate matching Primary's own 80% A/A ceiling (with 0 hard divergences) is ready
+        sys_aa = {"role": "system", "content": "Inspect git diff and suggest minimal read-only inspection."}
+        tools = [{"type": "function", "function": {"name": "Read", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}}}]
+        for i in range(20):
+            cid = store.insert_capture(
+                capture_id=f"q62-aa-{i:02d}",
+                primary_label="Primary",
+                primary_url="https://api.openai.com/v1",
+                primary_model="gpt-4o",
+                messages=[sys_aa, {"role": "user", "content": f"check file {i}"}],
+                tools=tools,
+                primary_content="",
+                primary_tool_calls=[{"id": f"p{i}", "type": "function", "function": {"name": "Read", "arguments": f'{{"path": "a_{i}.py"}}'}}],
+            )
+            # Primary A/A has 4 needs_review (80% ceiling, 0 hard diverged)
+            aa_nr = i < 4
+            store.upsert_shadow_result(
+                capture_id=cid,
+                candidate_label=SELF_BASELINE_LABEL,
+                candidate_url="https://api.openai.com/v1",
+                candidate_model="gpt-4o",
+                content="",
+                tool_calls=[{"id": f"a{i}", "type": "function", "function": {"name": "Read", "arguments": f'{{"path": "b_{i}.py"}}'}}] if aa_nr else [{"id": f"a{i}", "type": "function", "function": {"name": "Read", "arguments": f'{{"path": "a_{i}.py"}}'}}],
+                diff_status="needs_review" if aa_nr else "match",
+                failure_type="tool_action_diff" if aa_nr else "match",
+                similarity_score=0.7 if aa_nr else 1.0,
+                diff_details={"status": "needs_review" if aa_nr else "match", "details": []},
+            )
+            # Candidate gets 18/20 match, 2 needs_review (90% > Primary's 80% A/A ceiling, 0 hard divergences)
+            c_nr = i < 2
+            store.upsert_shadow_result(
+                capture_id=cid,
+                candidate_label="Mini",
+                candidate_url="http://127.0.0.1:8081/v1",
+                candidate_model="mini",
+                content="",
+                tool_calls=[{"id": f"c{i}", "type": "function", "function": {"name": "Read", "arguments": f'{{"path": "b_{i}.py"}}'}}] if c_nr else [{"id": f"c{i}", "type": "function", "function": {"name": "Read", "arguments": f'{{"path": "a_{i}.py"}}'}}],
+                diff_status="needs_review" if c_nr else "match",
+                failure_type="tool_action_diff" if c_nr else "match",
+                similarity_score=0.7 if c_nr else 1.0,
+                diff_details={"status": "needs_review" if c_nr else "match", "details": []},
+            )
+        wb_aa = store.get_workflow_breakdown(candidate_label="Mini")
+        wf_aa = next(w for w in wb_aa["workflows"] if w["tool_count"] == 1)
+        assert wf_aa["aa_compared"] == 20
+        assert wf_aa["aa_parity_pct"] == 80.0
+        assert wf_aa["parity_pct"] == 90.0
+        assert wf_aa["eligible"] is True and wf_aa["status"] == "ready"
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_qa63_ramp_verify_fast_auto_revert_and_status_mcp_log_reporting(tmp_path: Path, capsys) -> None:
+    """QA-63: First 20 offloaded turns shadow-verify 100% (even at 5% steady rate), reverting fast & reporting in status, MCP & stderr."""
+    from quantserve.cli.main import main as cli_main
+    from quantserve.agent.mcp_server import QuantServeMCPServer
+    from quantserve.shadow.config import WorkflowSplitRule
+
+    async def primary_chat(req: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "id": "p-63",
+                "object": "chat.completion",
+                "model": "gpt-4o",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": '{"approved": true}'}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25},
+            }
+        )
+
+    async def broken_cand_chat(req: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "id": "c-63",
+                "object": "chat.completion",
+                "model": "cheap-mini",
+                "choices": [{"index": 0, "message": {"role": "assistant", "content": '{"approved": false}'}, "finish_reason": "stop"}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 5, "total_tokens": 25},
+            }
+        )
+
+    p_app = web.Application()
+    p_app.router.add_post("/v1/chat/completions", primary_chat)
+    c_app = web.Application()
+    c_app.router.add_post("/v1/chat/completions", broken_cand_chat)
+    p_runner, p_url = await _start_app(p_app)
+    c_runner, c_url = await _start_app(c_app)
+
+    db_path = tmp_path / "qa63.db"
+    cfg_path = tmp_path / "quantserve.yaml"
+    store = CaptureStore(db_path)
+    sys_msg = {"role": "system", "content": "Decide invoice approval strictly as JSON."}
+    wf_fp = fingerprint_workflow([sys_msg, {"role": "user", "content": "inv"}], extra_params={"response_format": {"type": "json_object"}})
+
+    cfg = ShadowConfig(
+        primary=EndpointTarget(label="Primary", base_url=f"{p_url}/v1", model="gpt-4o"),
+        candidates=[EndpointTarget(label="CheapMini", base_url=f"{c_url}/v1", model="cheap-mini")],
+        workflow_split=WorkflowSplitConfig(
+            enabled=True,
+            shadow_sample_rate=0.05,  # Steady-state is only 5%, but ramp_verify_samples=20 checks 100%!
+            ramp_verify_samples=20,
+            auto_revert=True,
+            auto_revert_min_samples=3,
+            auto_revert_min_parity_pct=95.0,
+            rules={
+                wf_fp.workflow_id: WorkflowSplitRule(
+                    workflow_id=wf_fp.workflow_id,
+                    name=wf_fp.name,
+                    candidate_label="CheapMini",
+                    candidate_model="cheap-mini",
+                    candidate_url=f"{c_url}/v1",
+                    enabled=True,
+                    verified_parity_pct=100.0,
+                    verified_samples=20,
+                    enabled_at="2026-01-01T00:00:00+00:00",
+                )
+            },
+        ),
+        sample_rate=0.0,
+        use_cache=False,
+        db_path=str(db_path),
+    )
+    save_shadow_config(cfg, cfg_path)
+    proxy_runner, proxy_url = await _start_app(create_shadow_app(cfg, store, config_path=cfg_path))
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            req_body = {
+                "model": "gpt-4o",
+                "messages": [sys_msg, {"role": "user", "content": "Invoice #10"}],
+                "response_format": {"type": "json_object"},
+            }
+            # Send 3 requests (100% verified during ramp) -> auto-revert fires cleanly!
+            for _ in range(3):
+                r = await client.post(f"{proxy_url}/v1/chat/completions", json=req_body)
+                assert r.status_code == 200
+                await asyncio.sleep(0.15)
+            await asyncio.sleep(0.3)
+
+            # Request #4 MUST already be back on Primary (caught in 3 turns instead of 70-87!)
+            r4 = await client.post(f"{proxy_url}/v1/chat/completions", json=req_body)
+            assert r4.headers.get("X-QuantServe-Route") == "primary"
+
+        # Server stderr logged the auto-revert prominently
+        captured_err = capsys.readouterr().err
+        assert "AUTO-REVERT" in captured_err and wf_fp.workflow_id in captured_err
+
+        # `quantserve status --agent` reports the auto-revert
+        assert cli_main(["status", "--db", str(db_path), "--config", str(cfg_path), "--agent"]) == 0
+        st_agent = json.loads(capsys.readouterr().out)
+        assert st_agent["ready_workflows"]["reverted"] == 1
+        assert st_agent["ready_workflows"]["reverted_workflows"][0]["id"] == wf_fp.workflow_id
+
+        # Plain `quantserve status` reports AUTO-REVERTED
+        assert cli_main(["status", "--db", str(db_path), "--config", str(cfg_path)]) == 0
+        st_plain = capsys.readouterr().out
+        assert "AUTO-REVERTED" in st_plain
+
+        # MCP `quantserve_summary` reports the auto-revert
+        saved_cfg = load_shadow_config(cfg_path)
+        server = QuantServeMCPServer(config=saved_cfg, store=store)
+        mcp_resp = await server.handle_request(
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "quantserve_summary", "arguments": {}}}
+        )
+        mcp_data = json.loads(mcp_resp["result"]["content"][0]["text"])
+        assert mcp_data["ready_workflows"]["reverted"] == 1
+        assert mcp_data["ready_workflows"]["reverted_workflows"][0]["id"] == wf_fp.workflow_id
+    finally:
+        await proxy_runner.cleanup()
+        await p_runner.cleanup()
+        await c_runner.cleanup()
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_qa64_loop_guard_isolates_separate_claude_code_sessions(tmp_path: Path) -> None:
+    """QA-64: Running `claude -p "..."` 3+ times with the same prompt never triggers LoopGuard; same-session loops still block."""
+    async def primary_anth(req: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-sonnet-4-5",
+                "content": [{"type": "text", "text": "Done."}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 15, "output_tokens": 5},
+            }
+        )
+
+    p_app = web.Application()
+    p_app.router.add_post("/v1/messages", primary_anth)
+    p_runner, p_url = await _start_app(p_app)
+
+    store = CaptureStore(tmp_path / "qa64.db")
+    cfg = ShadowConfig(
+        primary=EndpointTarget(label="Claude", base_url=p_url, model="claude-sonnet-4-5", protocol="anthropic"),
+        candidates=[],
+        loop_guard_max_identical=3,
+        sample_rate=0.0,
+        use_cache=False,
+        db_path=str(tmp_path / "qa64.db"),
+    )
+    proxy_runner, proxy_url = await _start_app(create_shadow_app(cfg, store))
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            # 1. Three separate 2-turn `claude -p "What is 2+2?"` runs with NO session headers (fresh Turn 1 resets streak!)
+            for run_i in range(4):
+                t1 = await client.post(
+                    f"{proxy_url}/v1/messages",
+                    json={
+                        "model": "claude-sonnet-4-5",
+                        "max_tokens": 64,
+                        "system": "You are Claude Code.",
+                        "messages": [{"role": "user", "content": "What is 2+2?"}],
+                    },
+                )
+                assert t1.status_code == 200
+                t2 = await client.post(
+                    f"{proxy_url}/v1/messages",
+                    json={
+                        "model": "claude-sonnet-4-5",
+                        "max_tokens": 64,
+                        "system": "You are Claude Code.",
+                        "messages": [
+                            {"role": "user", "content": "What is 2+2?"},
+                            {"role": "assistant", "content": [{"type": "tool_use", "id": f"tu_{run_i}", "name": "Read", "input": {"path": "x.py"}}]},
+                            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"tu_{run_i}", "content": "4"}]},
+                        ],
+                    },
+                )
+                assert t2.status_code == 200, f"Separate session run #{run_i+1} was wrongly blocked!"
+
+            # 2. Three parallel multi-turn calls with distinct Claude Code metadata.user_id session UUIDs -> all 200
+            for run_i in range(4):
+                r_meta = await client.post(
+                    f"{proxy_url}/v1/messages",
+                    json={
+                        "model": "claude-sonnet-4-5",
+                        "max_tokens": 64,
+                        "system": "You are Claude Code.",
+                        "metadata": {"user_id": f"user_abc_account_1_session_uuid-{run_i}"},
+                        "messages": [
+                            {"role": "user", "content": "Same prompt"},
+                            {"role": "assistant", "content": [{"type": "text", "text": "Checking"}]},
+                            {"role": "user", "content": "Retry"},
+                        ],
+                    },
+                )
+                assert r_meta.status_code == 200
+
+            # 3. Genuine runaway loop inside ONE session (no Turn-1 reset, same session) -> 3rd identical turn IS blocked (429)
+            stuck_payload = {
+                "model": "claude-sonnet-4-5",
+                "max_tokens": 64,
+                "system": "You are Claude Code.",
+                "metadata": {"user_id": "user_abc_account_1_session_stuck"},
+                "messages": [
+                    {"role": "user", "content": "Fix build"},
+                    {"role": "assistant", "content": [{"type": "tool_use", "id": "tu_loop", "name": "Bash", "input": {"command": "pytest"}}]},
+                    {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu_loop", "content": "FAILED"}]},
+                ],
+            }
+            assert (await client.post(f"{proxy_url}/v1/messages", json=stuck_payload)).status_code == 200
+            assert (await client.post(f"{proxy_url}/v1/messages", json=stuck_payload)).status_code == 200
+            blocked = await client.post(f"{proxy_url}/v1/messages", json=stuck_payload)
+            assert blocked.status_code == 429
+            assert blocked.json()["error"]["type"] == "loop_guard_blocked"
+    finally:
+        await proxy_runner.cleanup()
+        await p_runner.cleanup()
         store.close()

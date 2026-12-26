@@ -299,10 +299,13 @@ def format_compact_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
             "compared": sb["compared"],
         }
     ws = summary.get("workflow_split")
-    if isinstance(ws, dict) and (ws.get("ready_count", 0) > 0 or ws.get("offloaded_count", 0) > 0):
-        out["ready_workflows"] = {
+    if isinstance(ws, dict) and (
+        ws.get("ready_count", 0) > 0 or ws.get("offloaded_count", 0) > 0 or ws.get("reverted_count", 0) > 0
+    ):
+        rw_obj: Dict[str, Any] = {
             "ready": int(ws.get("ready_count", 0)),
             "offloaded": int(ws.get("offloaded_count", 0)),
+            "reverted": int(ws.get("reverted_count", 0)),
             "savings_usd": float(
                 ws.get("offloaded_monthly_savings_usd")
                 if ws.get("offloaded_count", 0) > 0
@@ -314,6 +317,12 @@ def format_compact_summary(summary: Dict[str, Any]) -> Dict[str, Any]:
                 else ws.get("ready_traffic_pct", 0.0)
             ),
         }
+        if ws.get("reverted_workflows"):
+            rw_obj["reverted_workflows"] = [
+                {"id": rw.get("workflow_id"), "reason": rw.get("reason")}
+                for rw in (ws.get("reverted_workflows") or [])[:4]
+            ]
+        out["ready_workflows"] = rw_obj
     if summary.get("primary_pricing_unknown"):
         out["pricing_unknown"] = True
         out["pricing_note"] = summary.get("pricing_note")
@@ -644,6 +653,7 @@ class QuantServeMCPServer:
                 "ready_count": wf_ov["ready_count"],
                 "offloaded_count": wf_ov["offloaded_count"],
                 "reverted_count": wf_ov["reverted_count"],
+                "reverted_workflows": wf_ov.get("reverted_workflows") or [],
                 "ready_traffic_pct": wf_ov["ready_traffic_pct"],
                 "offloaded_traffic_pct": wf_ov["offloaded_traffic_pct"],
                 "ready_monthly_savings_usd": wf_ov["ready_monthly_savings_usd"],

@@ -1724,12 +1724,16 @@ class CaptureStore:
         min_parity_pct: Optional[float] = None,
         candidate_model: Optional[str] = None,
         candidate_url: Optional[str] = None,
+        recent_window: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Aggregate captured traffic by deterministic workflow fingerprint for Verified Workflow Split.
 
-        Proof rigor (QA-55, QA-59, QA-61, QA-65):
+        Proof rigor (QA-55, QA-59, QA-61, QA-62, QA-65):
         - Automatically regrades any stale rows from older diff_engine versions locally ($0, QA-61).
         - Ties proof strictly to `(candidate_label, candidate_model, candidate_url)` when supplied (QA-59).
+        - Evaluates over the most recent `recent_window` compared samples (default 100), requires
+          `min_samples` (default 20) with Wilson 95% CI uncertainty bounds, and compares against
+          Primary A/A self-baseline when available (QA-62).
         - JSON workflows (`json_object`, `raw_json`, `json_schema:*`) ALWAYS verify strict JSON values
           unless a capture was explicitly approved via `human_verdict == 'acceptable'` (QA-65).
         - Plain-text workflows (`text`) require explicit human or AI-Judge approval (or exact normalized
@@ -1738,7 +1742,11 @@ class CaptureStore:
         """
         from quantserve.shadow.config import normalize_v1_url
         from quantserve.shadow.diff_engine import _diff_json_values, _try_parse_json
-        from quantserve.shadow.workflow_split import evaluate_workflow_eligibility, fingerprint_workflow
+        from quantserve.shadow.workflow_split import (
+            evaluate_workflow_eligibility,
+            fingerprint_workflow,
+            wilson_interval_pct,
+        )
 
         self.regrade_stale_results()
 
@@ -1753,12 +1761,17 @@ class CaptureStore:
         eff_min_samples = (
             int(min_samples)
             if min_samples is not None
-            else (int(getattr(split_config, "min_samples", 4)) if split_config is not None else 4)
+            else (int(getattr(split_config, "min_samples", 20)) if split_config is not None else 20)
         )
         eff_min_parity = (
             float(min_parity_pct)
             if min_parity_pct is not None
-            else (float(getattr(split_config, "min_parity_pct", 100.0)) if split_config is not None else 100.0)
+            else (float(getattr(split_config, "min_parity_pct", 98.0)) if split_config is not None else 98.0)
+        )
+        eff_recent_window = (
+            max(1, int(recent_window))
+            if recent_window is not None
+            else (max(1, int(getattr(split_config, "recent_window", 100))) if split_config is not None else 100)
         )
         rules_map = dict(getattr(split_config, "rules", {}) or {}) if split_config is not None else {}
         split_enabled = bool(getattr(split_config, "enabled", False)) if split_config is not None else False
@@ -1783,6 +1796,24 @@ class CaptureStore:
                 """,
                 (active_label, active_label),
             ).fetchall()
+            aa_rows = self._conn.execute(
+                """
+                SELECT
+                    c.id AS capture_id, c.workflow_id, c.primary_content,
+                    s.diff_status, s.failure_type, s.human_verdict,
+                    s.status AS cand_http_status, s.error AS cand_error,
+                    s.content AS cand_content, s.tool_calls_json AS cand_tool_calls_json
+                FROM shadow_results s
+                JOIN captures c ON c.id = s.capture_id
+                WHERE s.candidate_label = ?
+                ORDER BY c.created_at DESC
+                """,
+                (SELF_BASELINE_LABEL,),
+            ).fetchall()
+
+        aa_by_cap: Dict[str, Any] = {str(ar["capture_id"]): ar for ar in aa_rows}
+        aa_wf_stats: Dict[str, Dict[str, int]] = {}
+        aa_global = {"compared": 0, "matched": 0, "diverged": 0}
 
         total_captures = len(cap_rows)
         buckets: Dict[str, Dict[str, Any]] = {}
@@ -1817,6 +1848,7 @@ class CaptureStore:
                     "is_generic_prompt": is_generic,
                     "is_explicit": is_explicit,
                     "total_requests": 0,
+                    "all_time_compared": 0,
                     "compared": 0,
                     "matched": 0,
                     "ungraded_text": 0,
@@ -1836,6 +1868,22 @@ class CaptureStore:
             if len(b["sample_ids"]) < 5:
                 b["sample_ids"].append(r["id"])
 
+            # Accumulate Primary A/A baseline stats for this workflow (QA-62)
+            aa_r = aa_by_cap.get(str(r["id"]))
+            if aa_r is not None:
+                aa_eff, _aa_ft = _effective_diff(aa_r)
+                if aa_eff not in {"untested", "pending", "queued", "incompatible", "error"}:
+                    aa_b = aa_wf_stats.setdefault(wf_id, {"compared": 0, "matched": 0, "diverged": 0})
+                    if aa_b["compared"] < eff_recent_window:
+                        aa_b["compared"] += 1
+                        aa_global["compared"] += 1
+                        if aa_eff == "match":
+                            aa_b["matched"] += 1
+                            aa_global["matched"] += 1
+                        elif aa_eff != "needs_review":
+                            aa_b["diverged"] += 1
+                            aa_global["diverged"] += 1
+
             if r["candidate_label"] is None:
                 continue
             # QA-59: Ignore historical shadow rows from a different model or base URL under the same label
@@ -1845,6 +1893,10 @@ class CaptureStore:
                 continue
             eff_status, eff_failure = _effective_diff(r)
             if eff_status in {"untested", "pending", "queued"}:
+                continue
+            b["all_time_compared"] += 1
+            # QA-62: Evaluate proof over the most recent `eff_recent_window` compared samples (cap_rows is newest-first)
+            if (b["compared"] + b["errors"] + b["incompatible"] + b["ungraded_text"]) >= eff_recent_window:
                 continue
             if eff_status == "incompatible":
                 b["incompatible"] += 1
@@ -1909,6 +1961,7 @@ class CaptureStore:
                 self._conn.commit()
 
         workflows_out: List[Dict[str, Any]] = []
+        reverted_workflows: List[Dict[str, Any]] = []
         ready_count = 0
         offloaded_count = 0
         reverted_count = 0
@@ -1918,6 +1971,13 @@ class CaptureStore:
         offloaded_monthly_savings = 0.0
 
         for wf_id, b in buckets.items():
+            aa_b = aa_wf_stats.get(wf_id)
+            aa_cmp = int(aa_b["compared"]) if aa_b else 0
+            aa_div = int(aa_b["diverged"]) if aa_b else 0
+            aa_pct: Optional[float] = (
+                round((aa_b["matched"] / aa_cmp) * 100.0, 1) if (aa_b and aa_cmp > 0) else None
+            )
+            has_dangerous = int(b["failure_types"].get("tool_side_effect_mismatch", 0)) > 0
             eligible, base_status, parity_pct = evaluate_workflow_eligibility(
                 compared=b["compared"],
                 matched=b["matched"],
@@ -1930,6 +1990,16 @@ class CaptureStore:
                 is_generic_prompt=bool(b["is_generic_prompt"]),
                 ungraded_text=int(b["ungraded_text"]),
                 contract=str(b["contract"]),
+                has_dangerous_mismatch=has_dangerous,
+                aa_parity_pct=aa_pct,
+                aa_compared=aa_cmp,
+                aa_diverged=aa_div,
+            )
+            ci_low_pct, ci_high_pct = wilson_interval_pct(b["matched"], b["compared"])
+            rel_aa_pct = (
+                round((parity_pct / aa_pct) * 100.0, 1)
+                if (aa_pct is not None and aa_pct > 0 and b["compared"] > 0)
+                else None
             )
             share_pct = round((b["total_requests"] / total_captures) * 100.0, 1) if total_captures else 0.0
             wf_monthly_reqs = monthly_volume * (b["total_requests"] / total_captures) if total_captures else 0.0
@@ -1946,6 +2016,14 @@ class CaptureStore:
             if rule is not None and getattr(rule, "auto_reverted_at", None) and not getattr(rule, "enabled", False):
                 status = "auto_reverted"
                 reverted_count += 1
+                reverted_workflows.append(
+                    {
+                        "workflow_id": wf_id,
+                        "name": b["name"],
+                        "reason": getattr(rule, "auto_revert_reason", None) or "Auto-reverted to Primary",
+                        "reverted_at": getattr(rule, "auto_reverted_at", None),
+                    }
+                )
             elif split_enabled and rule is not None and getattr(rule, "enabled", False):
                 # QA-59: Only report offloaded if rule matches current active candidate identity
                 rule_model = str(getattr(rule, "candidate_model", "") or "").strip()
@@ -1975,9 +2053,14 @@ class CaptureStore:
             elif status == "needs_grading":
                 ineligible_reason = f"{b['ungraded_text']} plain-text response(s) not graded — run `quantserve judge` or review in Studio before offloading."
             elif status == "low_sample":
-                ineligible_reason = f"Need at least {eff_min_samples} verified sample(s) (have {b['compared']})."
+                if b["compared"] < eff_min_samples:
+                    ineligible_reason = f"Need at least {eff_min_samples} verified sample(s) (have {b['compared']}; 95% CI {ci_low_pct}–{ci_high_pct}%)."
+                else:
+                    ineligible_reason = f"Confidence interval too wide ({ci_low_pct}–{ci_high_pct}% across {b['compared']} samples) — collect more samples before offloading."
             elif status == "keep_on_primary":
-                if "json_value_mismatch" in b["failure_types"]:
+                if has_dangerous:
+                    ineligible_reason = "Dangerous tool side-effect mismatch detected in recent window."
+                elif "json_value_mismatch" in b["failure_types"]:
                     ineligible_reason = "Strict JSON value mismatch detected — values differed from Primary."
                 else:
                     ineligible_reason = "Parity below threshold or divergences present."
@@ -1993,6 +2076,8 @@ class CaptureStore:
                     "total_requests": b["total_requests"],
                     "traffic_share_pct": share_pct,
                     "compared": b["compared"],
+                    "all_time_compared": b["all_time_compared"],
+                    "recent_window": eff_recent_window,
                     "matched": b["matched"],
                     "ungraded_text": b["ungraded_text"],
                     "needs_review": b["needs_review"],
@@ -2000,6 +2085,11 @@ class CaptureStore:
                     "errors": b["errors"],
                     "incompatible": b["incompatible"],
                     "parity_pct": parity_pct,
+                    "ci_low_pct": ci_low_pct,
+                    "ci_high_pct": ci_high_pct,
+                    "aa_compared": aa_cmp,
+                    "aa_parity_pct": aa_pct,
+                    "relative_to_aa_pct": rel_aa_pct,
                     "eligible": eligible,
                     "status": status,
                     "ineligible_reason": ineligible_reason,
@@ -2014,6 +2104,24 @@ class CaptureStore:
                     "rule": rule_dict,
                 }
             )
+
+        # Also surface reverted rules whose captures may have been cleared from DB (QA-63)
+        seen_reverted_ids = {rw["workflow_id"] for rw in reverted_workflows}
+        for wf_id, rule in rules_map.items():
+            if (
+                wf_id not in seen_reverted_ids
+                and getattr(rule, "auto_reverted_at", None)
+                and not getattr(rule, "enabled", False)
+            ):
+                reverted_count += 1
+                reverted_workflows.append(
+                    {
+                        "workflow_id": wf_id,
+                        "name": getattr(rule, "name", "") or wf_id,
+                        "reason": getattr(rule, "auto_revert_reason", None) or "Auto-reverted to Primary",
+                        "reverted_at": getattr(rule, "auto_reverted_at", None),
+                    }
+                )
 
         status_rank = {
             "offloaded": 0,
@@ -2032,11 +2140,13 @@ class CaptureStore:
             "proof_mode": "strict_json_values + graded_text",
             "min_samples": eff_min_samples,
             "min_parity_pct": eff_min_parity,
+            "recent_window": eff_recent_window,
             "shadow_sample_rate": shadow_rate,
             "total_workflows": len(workflows_out),
             "ready_count": ready_count,
             "offloaded_count": offloaded_count,
             "reverted_count": reverted_count,
+            "reverted_workflows": reverted_workflows,
             "ready_traffic_pct": round(ready_traffic_pct, 1),
             "offloaded_traffic_pct": round(offloaded_traffic_pct, 1),
             "ready_monthly_savings_usd": round(ready_monthly_savings, 2),

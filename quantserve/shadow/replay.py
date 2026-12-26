@@ -637,6 +637,7 @@ async def replay_captures(
     on_start: Optional[Callable[[List[str]], None]] = None,
     circuit_breaker: Optional[Any] = None,
     capture_ids: Optional[List[str]] = None,
+    cancel_event: Optional[asyncio.Event] = None,
 ) -> Dict[str, Any]:
     """Replay captured production requests against a candidate model (primary is NEVER re-billed)."""
     rows = store.iter_captures_for_replay(
@@ -650,7 +651,7 @@ async def replay_captures(
         if limit is not None and limit > 0:
             rows = rows[:limit]
     if not rows:
-        return {"replayed": 0, "cache_hits": 0, "candidate": candidate.label, "summary": store.get_summary(candidate.label, config.monthly_request_volume)}
+        return {"replayed": 0, "cache_hits": 0, "cancelled": False, "candidate": candidate.label, "summary": store.get_summary(candidate.label, config.monthly_request_volume)}
 
     if on_start is not None:
         try:
@@ -673,9 +674,13 @@ async def replay_captures(
     total = len(rows)
     completed = 0
 
-    async def _replay_row(row: Dict[str, Any]) -> Dict[str, Any]:
+    async def _replay_row(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         nonlocal completed
+        if cancel_event is not None and cancel_event.is_set():
+            return None
         async with sem:
+            if cancel_event is not None and cancel_event.is_set():
+                return None
             res = await mirror_capture_to_candidates(
                 store=store,
                 config=config,
@@ -701,13 +706,16 @@ async def replay_captures(
                     pass
             return outcome
 
-    outcomes = list(await asyncio.gather(*(_replay_row(r) for r in rows)))
+    raw_outcomes = list(await asyncio.gather(*(_replay_row(r) for r in rows)))
+    outcomes = [o for o in raw_outcomes if o is not None]
     cache_hits = sum(1 for o in outcomes if o.get("from_cache"))
     cooldown_skipped = sum(1 for o in outcomes if o.get("failure_type") == "candidate_cooldown")
+    cancelled = bool(cancel_event is not None and cancel_event.is_set())
     return {
         "replayed": len(outcomes),
         "cache_hits": cache_hits,
         "cooldown_skipped": cooldown_skipped,
+        "cancelled": cancelled,
         "candidate": candidate.label,
         "summary": store.get_summary(candidate.label, config.monthly_request_volume),
     }

@@ -1369,7 +1369,27 @@
     selectedTraceIds: new Set(),
     selectedTaskIds: new Set(),
     selectedCandidates: new Set(),
+    lastEst: { primaryUsd: 0, candUsd: 0, unknownCloud: false },
+    activeRunId: null,
+    activeAbort: null,
   };
+
+  function _lookupClientModelRate(model, baseUrl, catalog) {
+    const u = String(baseUrl || "").toLowerCase();
+    if (u.includes("127.0.0.1") || u.includes("localhost") || u.includes("::1") || u.includes("0.0.0.0")) {
+      return [0, 0, "local"];
+    }
+    const m = String(model || "").trim().toLowerCase();
+    const cat = catalog || {};
+    const keys = Object.keys(cat).sort((a, b) => b.length - a.length);
+    for (const k of keys) {
+      if (m === k || m.endsWith("/" + k) || m.includes(k)) {
+        const pair = cat[k];
+        if (Array.isArray(pair) && pair.length >= 2) return [Number(pair[0]), Number(pair[1]), "catalog"];
+      }
+    }
+    return [null, null, "unknown"];
+  }
 
   function fmtKb(bytes) {
     const b = Number(bytes || 0);
@@ -1430,6 +1450,33 @@
     const selfCount = $("scan-opt-self-aa")?.checked ? 1 : 0;
     const modelCount = _scanState.selectedCandidates.size + extraCount + selfCount;
 
+    // QA-72: Include Self A/A AND ad-hoc extra model costs in the estimate (never silently $0 for cloud models!)
+    let unknownCloud = false;
+    if (selfCount) {
+      const pSelfTr = Number((est.primary && est.primary.self_aa_traces_cost_usd) || 0);
+      candEstUsd += (selTraces.length > 0 ? pSelfTr * traceRatio : 0);
+      candEstUsd += (selTasks.length > 0 ? pBaseTasksUsd * taskRatio : 0);
+      if (est.primary && est.primary.pricing_source === "unknown") unknownCloud = true;
+    }
+    if (extraCount) {
+      const [inR, outR, src] = _lookupClientModelRate(adHocModel, adHocUrl, d.pricing_catalog);
+      if (inR !== null && outR !== null) {
+        const totIn = (selTraces.length > 0 ? traceIn : 0) + (selTasks.length > 0 ? taskIn : 0);
+        const totOut = (selTraces.length > 0 ? traceOut : 0) + (selTasks.length > 0 ? taskOut : 0);
+        candEstUsd += (totIn * inR + totOut * outR) / 1_000_000;
+      } else if (src === "unknown") {
+        unknownCloud = true;
+      }
+    }
+    for (const ce of candEstimates) {
+      if (ce.pricing_source === "unknown") unknownCloud = true;
+    }
+    _scanState.lastEst = { primaryUsd: pEstUsd, candUsd: candEstUsd, unknownCloud };
+
+    const candCostLabel = candEstUsd > 0
+      ? `~${fmtUsd(candEstUsd)}${unknownCloud ? " (+ unknown cloud)" : ""}`
+      : (unknownCloud ? "Rate unknown (cloud)" : "$0.00 (local / $0)");
+
     const costEl = $("scan-cost-bar");
     if (costEl) {
       const pInfo = d.primary ? `${d.primary.model} (${d.primary.base_url})` : "Primary";
@@ -1457,7 +1504,7 @@
         </div>
         <div class="scan-cost-item">
           <span class="mono-muted">Est. Candidates (${modelCount} model${modelCount === 1 ? "" : "s"})</span>
-          <strong>${candEstUsd === 0 ? "$0.00 (local / $0)" : `~${fmtUsd(candEstUsd)}`}</strong>
+          <strong>${candCostLabel}</strong>
         </div>${disclosureHtml}`;
     }
 
@@ -1638,6 +1685,26 @@
     if (el) el.addEventListener("change", _estimateSelectedCost);
   });
 
+  async function _stopActiveScanRun() {
+    if (_scanState.activeAbort) {
+      try { _scanState.activeAbort.abort(); } catch {}
+    }
+    const rid = _scanState.activeRunId;
+    if (rid) {
+      try {
+        await api("/api/scan/cancel", { method: "POST", body: JSON.stringify({ run_id: rid }) });
+      } catch {}
+    }
+  }
+
+  if ($("btn-scan-stop")) {
+    $("btn-scan-stop").addEventListener("click", async () => {
+      $("btn-scan-stop").disabled = true;
+      $("scan-status").textContent = "Stopping scan run…";
+      await _stopActiveScanRun();
+    });
+  }
+
   if ($("btn-scan-run")) {
     $("btn-scan-run").addEventListener("click", async () => {
       if (!_scanState.data) return;
@@ -1658,13 +1725,37 @@
         candLabels.push(ahLabel);
       }
 
+      // QA-72: Always confirm before spending money on Primary or paid Candidates
+      const est = _scanState.lastEst || { primaryUsd: 0, candUsd: 0, unknownCloud: false };
+      if (est.primaryUsd > 0 || est.candUsd > 0 || est.unknownCloud) {
+        const totalEst = est.primaryUsd + est.candUsd;
+        const msg =
+          `This will send selected repo files/transcripts to the configured endpoints.\n` +
+          `Estimated spend: Primary ${est.primaryUsd > 0 ? `~${fmtUsd(est.primaryUsd)}` : "$0.00"} · ` +
+          `Candidates ${est.candUsd > 0 ? `~${fmtUsd(est.candUsd)}` : (est.unknownCloud ? "unknown cloud rate" : "$0.00")}` +
+          (totalEst > 0 ? ` (Total ~${fmtUsd(totalEst)})` : "") +
+          `.\n\nProceed?`;
+        if (!window.confirm(msg)) return;
+      }
+
+      const runId = `run_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+      const controller = new AbortController();
+      _scanState.activeRunId = runId;
+      _scanState.activeAbort = controller;
+
       $("btn-scan-run").disabled = true;
+      if ($("btn-scan-stop")) {
+        $("btn-scan-stop").classList.remove("hidden");
+        $("btn-scan-stop").disabled = false;
+      }
       $("scan-status").className = "status-msg";
       $("scan-status").textContent = "Running Primary baseline & replaying across selected candidate model(s)…";
       try {
         const res = await api("/api/scan/run", {
           method: "POST",
+          signal: controller.signal,
           body: JSON.stringify({
+            run_id: runId,
             scan_id: _scanState.data.scan_id,
             repo_path: _scanState.data.repo_root,
             trace_ids: traceIds,
@@ -1715,8 +1806,11 @@
         await refreshAll();
       } catch (e) {
         $("scan-status").className = "status-msg accent-red";
-        $("scan-status").textContent = `Error: ${e.message}`;
+        $("scan-status").textContent = e && e.name === "AbortError" ? "Scan run stopped." : `Error: ${e.message}`;
       } finally {
+        _scanState.activeRunId = null;
+        _scanState.activeAbort = null;
+        if ($("btn-scan-stop")) $("btn-scan-stop").classList.add("hidden");
         _estimateSelectedCost();
       }
     });

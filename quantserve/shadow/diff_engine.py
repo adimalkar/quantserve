@@ -1208,6 +1208,81 @@ def _word_jaccard(a: str, b: str) -> float:
     return len(sa & sb) / len(sa | sb)
 
 
+_JSON_TOKEN_RE = re.compile(r"[A-Za-z0-9_./:-]{3,}")
+_JSON_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "with", "that", "this", "from", "are", "was", "were",
+        "has", "have", "had", "not", "but", "into", "onto", "none", "null", "true",
+        "false", "string", "object", "array", "number", "boolean", "low", "medium",
+        "high", "info", "warn", "warning", "error", "approve", "comment", "file",
+        "files", "code", "json", "summary", "unknown", "none", "n/a",
+    }
+)
+
+
+def _extract_json_leaf_tokens(obj: Any, out: set[str], max_tokens: int = 250) -> None:
+    if len(out) >= max_tokens:
+        return
+    if isinstance(obj, str):
+        for tok in _JSON_TOKEN_RE.findall(obj.lower()):
+            if tok not in _JSON_STOPWORDS and not tok.isdigit():
+                out.add(tok)
+                if len(out) >= max_tokens:
+                    return
+    elif isinstance(obj, list):
+        for item in obj:
+            _extract_json_leaf_tokens(item, out, max_tokens)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            _extract_json_leaf_tokens(v, out, max_tokens)
+
+
+def _check_json_content_substance(p_json: Any, c_json: Any) -> Optional[Tuple[str, str]]:
+    """Catch empty-list stubs and wrong-file/wrong-entity JSON answers (QA-70)."""
+    if not isinstance(p_json, dict) or not isinstance(c_json, dict):
+        return None
+    p_list_total = 0
+    c_list_total = 0
+    p_nonempty_lists = 0
+    c_empty_where_p_nonempty = 0
+    for k, pv in p_json.items():
+        if isinstance(pv, list) and k in c_json and isinstance(c_json[k], list):
+            p_len = len(pv)
+            c_len = len(c_json[k])
+            p_list_total += p_len
+            c_list_total += c_len
+            if p_len > 0:
+                p_nonempty_lists += 1
+                if c_len == 0:
+                    c_empty_where_p_nonempty += 1
+    if p_nonempty_lists >= 1 and p_list_total >= 2 and c_list_total == 0:
+        return (
+            "empty_json_content",
+            f"Candidate returned empty JSON list(s) where Primary extracted {p_list_total} concrete item(s).",
+        )
+    if p_nonempty_lists >= 2 and p_list_total >= 4 and c_empty_where_p_nonempty == p_nonempty_lists:
+        return (
+            "empty_json_content",
+            f"Candidate returned empty JSON lists across all {p_nonempty_lists} populated fields ({p_list_total} Primary items).",
+        )
+
+    p_toks: set[str] = set()
+    c_toks: set[str] = set()
+    _extract_json_leaf_tokens(p_json, p_toks)
+    _extract_json_leaf_tokens(c_json, c_toks)
+    if len(p_toks) >= 4 and len(c_toks) >= 4:
+        overlap = len(p_toks & c_toks)
+        recall = overlap / float(len(p_toks))
+        jaccard = overlap / float(len(p_toks | c_toks))
+        if recall < 0.18 and jaccard < 0.12:
+            return (
+                "json_content_mismatch",
+                f"Candidate JSON shares almost no concrete entities/identifiers with Primary "
+                f"(overlap={round(recall * 100, 1)}%, {overlap}/{len(p_toks)} tokens) — possible wrong file or fabricated content.",
+            )
+    return None
+
+
 def compare_outputs(
     primary_content: str,
     candidate_content: str,
@@ -1825,6 +1900,23 @@ def compare_outputs(
                     "type_mismatches": [],
                     "value_diffs": value_diffs,
                     "decision_flips": decision_flips,
+                },
+            )
+
+        # QA-70: Reject empty-list stub JSON and wrong-file/wrong-entity JSON answers
+        substance_issue = _check_json_content_substance(p_json, c_json)
+        if substance_issue is not None:
+            sub_ft, sub_msg = substance_issue
+            return DiffOutcome(
+                status="diverged",
+                failure_type=sub_ft,
+                similarity_score=0.25 if sub_ft == "empty_json_content" else 0.2,
+                details=[sub_msg],
+                json_diff={
+                    "missing_keys": [],
+                    "extra_keys": extra,
+                    "type_mismatches": [],
+                    "value_diffs": value_diffs,
                 },
             )
 

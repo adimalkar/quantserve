@@ -26,6 +26,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tupl
 import uuid
 
 from quantserve.shadow.config import (
+    MODEL_PRICING_PER_1M,
     EndpointTarget,
     ShadowConfig,
     estimate_cost_usd,
@@ -1501,6 +1502,18 @@ def discover_repo_artifacts(
     return artifacts
 
 
+def _artifact_scope_line(art: DiscoveredArtifact) -> str:
+    """Honest file/diff scope description — never claim 'complete' when truncated (QA-70)."""
+    if art.truncated:
+        shown_lines = art.content.count("\n") + 1
+        return (
+            f"File excerpt: {art.rel_path} "
+            f"(showing first ~{shown_lines} of {art.line_count} lines; "
+            f"{art.char_count:,} of {art.size_bytes:,} bytes — truncated; extract only facts visible below)"
+        )
+    return f"File: {art.rel_path} ({art.size_bytes:,} bytes, {art.line_count} lines, complete)"
+
+
 def build_benchmark_tasks_from_artifacts(
     repo_root: Path,
     artifacts: Sequence[DiscoveredArtifact],
@@ -1509,7 +1522,7 @@ def build_benchmark_tasks_from_artifacts(
     max_agent_tasks: int = 3,
     max_commit_msg_tasks: int = 2,
 ) -> List[SynthesizedBenchmarkTask]:
-    """Synthesize full-depth structured-output & coding-agent benchmark tasks from real codebase artifacts."""
+    """Synthesize concrete, checkable structured-output & coding-agent benchmark tasks from real codebase artifacts (QA-70)."""
     repo_name = repo_root.name or "repository"
     tasks: List[SynthesizedBenchmarkTask] = []
     agent_tasks_added = 0
@@ -1517,18 +1530,18 @@ def build_benchmark_tasks_from_artifacts(
 
     repo_scope = str(repo_root.resolve())
     for art in artifacts:
+        scope_line = _artifact_scope_line(art)
         if art.category == "schema":
             sys_prompt = (
-                "Schema Contract Audit. You are a principal API and data-schema architect performing a thorough contract audit. "
+                "Schema Fact Extraction. Extract concrete verifiable facts from the provided schema excerpt. "
                 "Return ONLY a valid raw JSON object (no markdown fences) with keys: "
-                "`schema_format`, `summary`, `entities` (array of {name, kind, required_fields, constraints}), "
-                "`validation_rules` (array of strings), `breaking_change_risks` (array of {severity, field, issue, recommendation}), "
-                "`security_checks` (array of strings), `example_test_cases` (array of {name, valid, payload_summary})."
+                "`schema_format`, `source_file`, `entity_names` (array of exact entity/model/path names defined in the text), "
+                "`required_fields` (array of {entity, fields}), `constraints` (array of concrete types/enums/limits visible in the text)."
             )
             user_prompt = (
                 f"Repository: {repo_name}\n"
-                f"File: {art.rel_path} ({art.size_bytes} bytes, {art.line_count} lines)\n\n"
-                f"Analyze the complete schema/contract specification below and produce the full structured audit JSON:\n\n"
+                f"{scope_line}\n\n"
+                f"Extract the concrete schema facts JSON strictly from the content shown below:\n\n"
                 f"```{art.language}\n{art.content}\n```"
             )
             messages = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}]
@@ -1539,7 +1552,7 @@ def build_benchmark_tasks_from_artifacts(
                     id=_short_id("task", f"{repo_scope}:schema:{art.id}"),
                     artifact_id=art.id,
                     category="schema_audit",
-                    title=f"Schema Audit · {art.rel_path}",
+                    title=f"Schema Extract · {art.rel_path}",
                     rel_path=art.rel_path,
                     size_bytes=art.size_bytes,
                     char_count=art.char_count,
@@ -1555,16 +1568,16 @@ def build_benchmark_tasks_from_artifacts(
 
         elif art.category == "manifest":
             sys_prompt = (
-                "Manifest & CI Security Audit. You are a staff build-systems and CI security engineer auditing a repository manifest or workflow. "
+                "Manifest & CI Fact Extraction. Extract concrete verifiable facts from the provided build/CI file. "
                 "Return ONLY a valid raw JSON object (no markdown fences) with keys: "
-                "`artifact_type`, `project_name`, `build_or_runtime`, `entrypoints` (array of strings), "
-                "`dependencies` (array of {name, version_spec, scope}), `ci_or_automation_jobs` (array of {name, trigger, risks}), "
-                "`security_findings` (array of {severity, title, evidence, remediation}), `upgrade_priorities` (array of strings)."
+                "`artifact_type`, `source_file`, `project_name`, `runtime_or_base`, "
+                "`dependencies` (array of {name, version_spec} for every dependency explicitly listed), "
+                "`scripts_or_jobs` (array of exact script, entrypoint, or CI job names listed)."
             )
             user_prompt = (
                 f"Repository: {repo_name}\n"
-                f"File: {art.rel_path} ({art.size_bytes} bytes, {art.line_count} lines)\n\n"
-                f"Extract the full structured build, dependency, and security audit JSON from this file:\n\n"
+                f"{scope_line}\n\n"
+                f"Extract the exact dependencies, entrypoints, and build/CI facts JSON from the content shown below:\n\n"
                 f"```{art.language}\n{art.content}\n```"
             )
             messages = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}]
@@ -1575,7 +1588,7 @@ def build_benchmark_tasks_from_artifacts(
                     id=_short_id("task", f"{repo_scope}:manifest:{art.id}"),
                     artifact_id=art.id,
                     category="manifest_audit",
-                    title=f"Manifest & CI Audit · {art.rel_path}",
+                    title=f"Manifest Extract · {art.rel_path}",
                     rel_path=art.rel_path,
                     size_bytes=art.size_bytes,
                     char_count=art.char_count,
@@ -1591,16 +1604,16 @@ def build_benchmark_tasks_from_artifacts(
 
         elif art.category == "data_json":
             sys_prompt = (
-                "Config & Data Audit. You are a senior systems engineer auditing a structured configuration or data specification file. "
+                "Config Fact Extraction. Extract concrete verifiable facts from the provided structured configuration file. "
                 "Return ONLY a valid raw JSON object (no markdown fences) with keys: "
-                "`config_purpose`, `top_level_sections` (array of {key, value_type, summary}), "
-                "`invariants_and_defaults` (array of strings), `misconfiguration_risks` (array of {severity, path, issue, fix}), "
-                "`recommended_schema_checks` (array of strings)."
+                "`source_file`, `config_purpose`, `top_level_keys` (array of exact top-level key names), "
+                "`key_values` (array of {path, value} for key settings visible in the text), "
+                "`referenced_paths` (array of file paths, globs, or targets mentioned)."
             )
             user_prompt = (
                 f"Repository: {repo_name}\n"
-                f"File: {art.rel_path} ({art.size_bytes} bytes, {art.line_count} lines)\n\n"
-                f"Audit the structured file below and return the complete analysis JSON:\n\n"
+                f"{scope_line}\n\n"
+                f"Extract the structured configuration facts JSON from the content shown below:\n\n"
                 f"```{art.language}\n{art.content}\n```"
             )
             messages = [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_prompt}]
@@ -1611,7 +1624,7 @@ def build_benchmark_tasks_from_artifacts(
                     id=_short_id("task", f"{repo_scope}:config:{art.id}"),
                     artifact_id=art.id,
                     category="config_audit",
-                    title=f"Config & Data Audit · {art.rel_path}",
+                    title=f"Config Extract · {art.rel_path}",
                     rel_path=art.rel_path,
                     size_bytes=art.size_bytes,
                     char_count=art.char_count,
@@ -1628,20 +1641,19 @@ def build_benchmark_tasks_from_artifacts(
         elif art.category == "git_diff":
             short_sha = str(art.metadata.get("short_sha") or art.rel_path)
             subject = str(art.metadata.get("subject") or "")
-            # Task A: Full PR Code Review JSON
+            diff_note = " (truncated excerpt)" if art.truncated else ""
+            # Task A: Concrete Git Diff Fact Extraction JSON (checkable files & symbols, no subjective verdict flips)
             sys_review = (
-                "PR Diff Code Review. You are a staff code reviewer performing a strict pull-request diff audit. "
+                "Git Diff Fact Extraction. Extract concrete verifiable facts from the provided unified diff. "
                 "Return ONLY a valid raw JSON object (no markdown fences) with keys: "
-                "`summary`, `verdict` ('approve' | 'comment' | 'request_changes'), "
-                "`risk_level` ('low' | 'medium' | 'high'), `needs_human` (boolean), "
-                "`files_impacted` (array of strings), "
-                "`findings` (array of {severity, file, category, evidence, recommended_fix}), "
-                "`test_gaps` (array of strings)."
+                "`commit_sha`, `files_modified` (array of exact file paths changed in the diff), "
+                "`symbols_touched` (array of exact function, class, or config key names added or modified), "
+                "`concrete_changes` (array of {file, change_summary})."
             )
             user_review = (
                 f"Repository: {repo_name}\n"
-                f"Commit: {short_sha} — {subject}\n\n"
-                f"Review the full unified diff below and produce the structured code review JSON:\n\n"
+                f"Commit: {short_sha} — {subject}{diff_note}\n\n"
+                f"Extract the exact modified files, touched symbols, and concrete changes JSON from the diff shown below:\n\n"
                 f"```diff\n{art.content}\n```"
             )
             msg_rev = [{"role": "system", "content": sys_review}, {"role": "user", "content": user_review}]
@@ -1652,7 +1664,7 @@ def build_benchmark_tasks_from_artifacts(
                     id=_short_id("task", f"{repo_scope}:pr_review:{art.id}"),
                     artifact_id=art.id,
                     category="pr_review",
-                    title=f"PR Diff Review · {art.title or short_sha}",
+                    title=f"Diff Extract · {art.title or short_sha}",
                     rel_path=art.rel_path,
                     size_bytes=art.size_bytes,
                     char_count=art.char_count,
@@ -1670,12 +1682,12 @@ def build_benchmark_tasks_from_artifacts(
             if commit_msg_added < max_commit_msg_tasks:
                 commit_msg_added += 1
                 sys_cm = (
-                    "Conventional Commit Summary. You are a release engineer writing a concise Conventional Commit message and changelog entry from a git diff. "
-                    "Return a Conventional Commit header (`type(scope): summary`), followed by 2-4 concise bullet points describing concrete changes."
+                    "Conventional Commit Summary. Write a concise Conventional Commit header (`type(scope): summary`) "
+                    "followed by 2-4 concise bullet points naming the exact files/symbols changed in the diff."
                 )
                 user_cm = (
                     f"Repository: {repo_name}\n"
-                    f"Write a Conventional Commit message and release bullet summary for this unified diff:\n\n"
+                    f"Write a Conventional Commit message and release bullet summary for this unified diff{diff_note}:\n\n"
                     f"```diff\n{art.content}\n```"
                 )
                 msg_cm = [{"role": "system", "content": sys_cm}, {"role": "user", "content": user_cm}]
@@ -1701,20 +1713,18 @@ def build_benchmark_tasks_from_artifacts(
                 )
 
         elif art.category == "source":
-            # Task A: Full Source Module Architecture & Edge-Case Audit JSON
+            # Task A: Concrete Source Module Symbol & Import Fact Extraction JSON
             sys_code = (
-                "Source Module Audit. You are a staff software architect performing a deep module inspection and reliability audit. "
+                "Source Module Fact Extraction. Extract concrete verifiable facts from the provided source code. "
                 "Return ONLY a valid raw JSON object (no markdown fences) with keys: "
-                "`module_path`, `responsibility`, `public_symbols` (array of {name, kind, role, side_effects}), "
-                "`dependencies` (array of strings), "
-                "`edge_cases_and_risks` (array of {severity, area, issue, concrete_fix}), "
-                "`concurrency_or_state_notes` (array of strings), "
-                "`recommended_tests` (array of {test_name, scenario, assertion})."
+                "`module_path`, `defined_symbols` (array of {name, kind} for every class/function/interface defined in the shown code), "
+                "`imports` (array of exact imported module or package names), "
+                "`key_behaviors` (array of concise factual bullets describing what the defined symbols do)."
             )
             user_code = (
                 f"Repository: {repo_name}\n"
-                f"File: {art.rel_path} ({art.size_bytes} bytes, {art.line_count} lines)\n\n"
-                f"Inspect the full source module below and return the complete structured engineering audit JSON:\n\n"
+                f"{scope_line}\n\n"
+                f"Extract the exact defined symbols, imports, and behaviors JSON from the source code shown below:\n\n"
                 f"```{art.language}\n{art.content}\n```"
             )
             msg_code = [{"role": "system", "content": sys_code}, {"role": "user", "content": user_code}]
@@ -1725,7 +1735,7 @@ def build_benchmark_tasks_from_artifacts(
                     id=_short_id("task", f"{repo_scope}:code_audit:{art.id}"),
                     artifact_id=art.id,
                     category="code_audit",
-                    title=f"Code Module Audit · {art.rel_path}",
+                    title=f"Code Extract · {art.rel_path}",
                     rel_path=art.rel_path,
                     size_bytes=art.size_bytes,
                     char_count=art.char_count,
@@ -1810,6 +1820,14 @@ def estimate_scan_costs(
         primary.input_price_per_1m,
         primary.output_price_per_1m,
     )
+    primary_traces_self_cost = estimate_cost_usd(
+        model=primary.model,
+        base_url=primary.base_url,
+        prompt_tokens=trace_in_tok,
+        completion_tokens=trace_out_tok,
+        input_price_per_1m=primary.input_price_per_1m,
+        output_price_per_1m=primary.output_price_per_1m,
+    )
     primary_tasks_cost = estimate_cost_usd(
         model=primary.model,
         base_url=primary.base_url,
@@ -1872,6 +1890,7 @@ def estimate_scan_costs(
             "base_url": primary.base_url,
             "pricing_source": p_source,
             "traces_cost_usd": 0.0,
+            "self_aa_traces_cost_usd": primary_traces_self_cost,
             "tasks_cost_usd": primary_tasks_cost,
             "total_cost_usd": primary_tasks_cost,
         },
@@ -1973,6 +1992,7 @@ def serialize_scan_result(
         "artifacts": [a.to_summary_dict() for a in artifacts],
         "tasks": [tk.to_summary_dict() for tk in tasks],
         "cost_estimate": scan_result.get("cost_estimate") or {},
+        "pricing_catalog": {k: [v[0], v[1]] for k, v in MODEL_PRICING_PER_1M.items()},
         "primary": {
             "label": primary.label,
             "model": primary.model,
@@ -2006,6 +2026,7 @@ async def run_codebase_scan_comparison(
     circuit_breaker: Optional[Any] = None,
     on_start: Optional[Callable[[List[str]], None]] = None,
     on_progress: Optional[Callable[[int, int, str, Dict[str, Any]], None]] = None,
+    cancel_event: Optional[asyncio.Event] = None,
 ) -> Dict[str, Any]:
     """Execute selected Mode 1 traces ($0 Primary) and Mode 2 codebase tasks across 1+ candidates.
 
@@ -2047,8 +2068,23 @@ async def run_codebase_scan_comparison(
         if not want_labels or want_labels == ["all"]:
             target_candidates = list(pool)
         else:
-            want_set = set(want_labels)
-            target_candidates = [c for c in pool if c.label in want_set or c.model in want_set]
+            # QA-73: Reject unknown candidate names BEFORE making any Primary API calls!
+            matched_cands: List[EndpointTarget] = []
+            missing_names: List[str] = []
+            seen_cand_keys: set[str] = set()
+            for w in want_labels:
+                hit = next((c for c in pool if c.label == w or c.model == w), None)
+                if hit is None:
+                    missing_names.append(w)
+                elif hit.label not in seen_cand_keys:
+                    matched_cands.append(hit)
+                    seen_cand_keys.add(hit.label)
+            if missing_names:
+                avail = ", ".join(c.label for c in pool) or "(none configured)"
+                raise ValueError(
+                    f"Unknown candidate(s): {', '.join(missing_names)}. Configured candidates: {avail}."
+                )
+            target_candidates = matched_cands
     else:
         target_candidates = list(pool)
 
@@ -2056,6 +2092,9 @@ async def run_codebase_scan_comparison(
         self_cand = config.primary.model_copy(update={"label": SELF_BASELINE_LABEL})
         if all(c.label != SELF_BASELINE_LABEL for c in target_candidates):
             target_candidates.append(self_cand)
+
+    if not target_candidates:
+        raise ValueError("No candidate models configured or selected to compare against. Run `quantserve init` or configure a candidate.")
 
     eff_use_cache = config.use_cache if use_cache is None else bool(use_cache)
     capture_ids: List[str] = []
@@ -2132,11 +2171,15 @@ async def run_codebase_scan_comparison(
         p_sem = asyncio.Semaphore(config.primary.resolved_max_concurrency())
 
         async def _capture_task_primary(task: SynthesizedBenchmarkTask) -> Optional[str]:
+            if cancel_event is not None and cancel_event.is_set():
+                return None
             # QA-68: Always redact secrets before sending to Primary (and also apply full PII redaction if redact_pii=True)
             safe_task_msgs, _ = redact_secrets_payload(task.messages)
             if config.redact_pii:
                 safe_task_msgs = redact_payload(safe_task_msgs)
             async with p_sem:
+                if cancel_event is not None and cancel_event.is_set():
+                    return None
                 res = await call_candidate_once(
                     target=config.primary,
                     messages=safe_task_msgs,
@@ -2188,7 +2231,7 @@ async def run_codebase_scan_comparison(
 
     # --- Replay ALL captured items across ALL selected Candidate models in parallel ---
     comparisons: List[Dict[str, Any]] = []
-    if capture_ids and target_candidates:
+    if capture_ids and target_candidates and not (cancel_event is not None and cancel_event.is_set()):
         async def _run_candidate(cand: EndpointTarget) -> Dict[str, Any]:
             is_self = cand.label == SELF_BASELINE_LABEL
             rep = await replay_captures(
@@ -2201,6 +2244,7 @@ async def run_codebase_scan_comparison(
                 on_progress=on_progress,
                 circuit_breaker=circuit_breaker,
                 capture_ids=capture_ids,
+                cancel_event=cancel_event,
             )
             # QA-69: Compute scan comparison strictly over THIS scan run's capture_ids (never earlier scans/live traffic!)
             summ = store.get_summary(
@@ -2259,6 +2303,7 @@ async def run_codebase_scan_comparison(
 
     return {
         "ok": True,
+        "cancelled": bool(cancel_event is not None and cancel_event.is_set()),
         "repo_root": scan_result.get("repo_root"),
         "repo_name": scan_result.get("repo_name"),
         "imported_trace_files": imported_trace_files,

@@ -178,17 +178,17 @@ Don't want to hand-hunt scattered log files or write synthetic benchmark scripts
 
 - **Mode 1 — Existing LLM Traces & Coding-Agent Sessions (`$0` Primary Cost):** Automatically discovers valid `.jsonl`, `.json`, and `.csv` traces inside your repo **plus** matching **Claude Code** sessions (`~/.claude/projects/`) and **OpenAI Codex** rollouts (`~/.codex/sessions/`) whose `cwd` belongs to the repo — while skipping non-LLM configs, lockfiles, `.gitignore` entries, `.env*`, and secrets.
 - **Mode 2 — Full-Scale Codebase Files, Schemas & Git Diffs:** Fetches substantial real repo files (OpenAPI/JSON schemas, manifests & CI workflows, multi-file `git show` commit diffs, structured JSON/YAML configs, and core source modules up to 7.5 KB each — never tiny stubs) and synthesizes full-depth structured-output & 6-tool coding-agent tasks with crisp workflow fingerprints.
-- **Pre-Run Token & Cost Preview + Multi-Model Picker:** Preview exact Primary and per-Candidate USD estimates *before* calling any API, select multiple candidates (plus optional Primary A/A baseline), and inspect side-by-side diffs & Workflow Split readiness in one click.
+- **Pre-Run Token & Cost Preview + Multi-Model Picker:** Preview estimated Primary and per-Candidate USD costs *before* calling any API, select multiple candidates (plus optional Primary A/A baseline), and inspect side-by-side diffs in one click.
 
 ```bash
-# Dry-run scan (0 API calls): list traces, sessions, full-scale repo tasks & exact cost estimate
+# Dry-run scan (0 API calls): list traces, sessions, full-scale repo tasks & estimated cost
 quantserve scan .
 
 # Mode 1 ($0 Primary): import discovered traces + Claude Code/Codex sessions & replay across models
 quantserve scan . --import-traces
 
-# Mode 1 + Mode 2: full codebase multi-model comparison across all configured candidates
-quantserve scan . --run --candidates "DeepSeek V3,Local Ollama"
+# Mode 1 + Mode 2: full codebase multi-model comparison across all configured candidates (or pass configured names via --candidates)
+quantserve scan . --run --candidates all
 ```
 
 ---

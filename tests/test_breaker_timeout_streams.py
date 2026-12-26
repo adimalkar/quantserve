@@ -217,6 +217,8 @@ async def test_incomplete_openai_canary_sse_stream_falls_back_and_trips_breaker_
             assert r1.status_code == 200
             assert r1.headers["X-QuantServe-Route"] == "canary-fallback-primary"
             assert "from-primary-sse" in r1.text
+            session = store.list_sessions()[0]
+            assert session["turns"] == 1 and session["fallback_count"] == 1
 
             # 2. Mid-stream cut after real content -> signals explicit SSE error event & trips breaker (2nd failure)!
             mode["type"] = "partial_cut"

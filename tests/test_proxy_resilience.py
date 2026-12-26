@@ -292,6 +292,9 @@ async def test_anthropic_canary_routing_streaming_and_fallback(tmp_path: Path) -
             assert r_fb.status_code == 200
             assert r_fb.headers["X-QuantServe-Route"] == "canary-fallback-primary"
             assert r_fb.json()["content"][0]["text"] == "claude-primary"
+            fallback = next(s for s in store.list_sessions() if s["first_prompt"] == "hi fallback")
+            assert fallback["turns"] == fallback["fallback_count"] == 1
+            assert fallback["route"] == "canary-fallback-primary"
 
             # Session tracking recorded canary turns
             sessions = store.list_sessions()

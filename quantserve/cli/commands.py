@@ -1225,6 +1225,7 @@ def cmd_task(args: Any) -> int:
     tbl.add_column("Route")
     tbl.add_column("Model")
     tbl.add_column("Turns", justify="right")
+    tbl.add_column("Fallbacks", justify="right")
     tbl.add_column("Tools", justify="right")
     tbl.add_column("Outcome")
     tbl.add_column("First Prompt")
@@ -1234,6 +1235,7 @@ def cmd_task(args: Any) -> int:
             s["route"],
             s["model"],
             str(s["turns"]),
+            str(s["fallback_count"]),
             str(s["tool_calls"]),
             s["outcome"] or "unreviewed",
             (s["first_prompt"] or "")[:55],

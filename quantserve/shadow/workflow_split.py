@@ -12,6 +12,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -468,6 +469,21 @@ def fingerprint_workflow(
     )
 
 
+def wilson_interval_pct(matched: int, compared: int, z: float = 1.96) -> Tuple[float, float]:
+    """Return 95% Wilson score confidence interval `(low_pct, high_pct)` for binomial parity (QA-62)."""
+    if compared <= 0:
+        return 0.0, 0.0
+    n = float(compared)
+    p = max(0.0, min(1.0, float(matched) / n))
+    z2 = z * z
+    denom = 1.0 + z2 / n
+    center = (p + z2 / (2.0 * n)) / denom
+    half = (z * math.sqrt((p * (1.0 - p) + z2 / (4.0 * n)) / n)) / denom
+    low = max(0.0, min(1.0, center - half)) * 100.0
+    high = max(0.0, min(1.0, center + half)) * 100.0
+    return round(low, 1), round(high, 1)
+
+
 def evaluate_workflow_eligibility(
     *,
     compared: int,
@@ -476,22 +492,59 @@ def evaluate_workflow_eligibility(
     diverged: int,
     errors: int,
     incompatible: int,
-    min_samples: int = 4,
-    min_parity_pct: float = 100.0,
+    min_samples: int = 20,
+    min_parity_pct: float = 98.0,
     is_generic_prompt: bool = False,
     ungraded_text: int = 0,
     contract: str = "text",
+    has_dangerous_mismatch: bool = False,
+    aa_parity_pct: Optional[float] = None,
+    aa_compared: int = 0,
+    aa_diverged: int = 0,
 ) -> Tuple[bool, str, float]:
-    """Return `(eligible, status, parity_pct)` for a single fingerprinted workflow."""
+    """Return `(eligible, status, parity_pct)` for a single fingerprinted workflow (QA-62)."""
     parity_pct = round((matched / compared) * 100.0, 1) if compared > 0 else 0.0
     if is_generic_prompt:
         return False, "generic_prompt", parity_pct
-    if diverged > 0 or needs_review > 0 or errors > 0 or incompatible > 0:
+    if errors > 0 or incompatible > 0 or has_dangerous_mismatch:
         return False, "keep_on_primary", parity_pct
     if contract == "text" and ungraded_text > 0:
         return False, "needs_grading", parity_pct
-    if compared < max(1, int(min_samples)):
-        return False, "low_sample", parity_pct
-    if parity_pct < float(min_parity_pct):
+    req_samples = max(1, int(min_samples))
+    eff_min = float(min_parity_pct)
+
+    # QA-62: When Primary A/A baseline has solid evidence (>=10 samples, >=75% ceiling, 0 hard divergences),
+    # compare candidate parity against Primary's own self-consistency ceiling instead of demanding 100%.
+    aa_adjusted = (
+        aa_parity_pct is not None
+        and aa_compared >= 10
+        and float(aa_parity_pct) >= 75.0
+        and aa_diverged == 0
+        and diverged == 0
+    )
+    if aa_adjusted:
+        eff_min = min(eff_min, float(aa_parity_pct))
+        if compared < req_samples:
+            return False, "low_sample", parity_pct
+        if parity_pct >= eff_min:
+            return True, "ready", parity_pct
         return False, "keep_on_primary", parity_pct
+
+    # If hard divergences already make reaching eff_min impossible even at req_samples, flag keep_on_primary immediately.
+    if diverged > 0 and compared > 0:
+        max_possible_at_req = ((matched + max(0, req_samples - compared)) / float(max(compared, req_samples))) * 100.0
+        if max_possible_at_req < eff_min:
+            return False, "keep_on_primary", parity_pct
+
+    if compared < req_samples:
+        return False, "low_sample", parity_pct
+
+    if eff_min >= 100.0 and (diverged > 0 or needs_review > 0):
+        return False, "keep_on_primary", parity_pct
+    if parity_pct < eff_min:
+        return False, "keep_on_primary", parity_pct
+    # QA-62: Guard against lucky small-sample passes when default threshold (>=20) is active
+    ci_low, _ci_high = wilson_interval_pct(matched, compared)
+    if req_samples >= 20 and ci_low < 80.0:
+        return False, "low_sample", parity_pct
     return True, "ready", parity_pct

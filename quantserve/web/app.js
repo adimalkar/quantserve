@@ -296,8 +296,13 @@
 
     const downBanner = $("candidate-down-banner");
     if (downBanner) {
+      const revList = (ws && ws.reverted_workflows) || [];
       if (s.candidate_down_warning) {
         $("candidate-down-text").textContent = `⚠ ${s.candidate_down_warning}`;
+        downBanner.classList.remove("hidden");
+      } else if (revList.length > 0) {
+        const firstRev = revList[0];
+        $("candidate-down-text").textContent = `⚠ Workflow Auto-Reverted (${firstRev.workflow_id}): ${firstRev.reason || "live parity dropped — routed back to Primary"}`;
         downBanner.classList.remove("hidden");
       } else {
         downBanner.classList.add("hidden");
@@ -626,7 +631,7 @@
         offloadBtn.textContent = `⚡ ${data.offloaded_count} Workflow${data.offloaded_count === 1 ? "" : "s"} Offloaded (${data.offloaded_traffic_pct}% · Save ${fmtUsd(data.offloaded_monthly_savings_usd)}/mo)`;
         offloadBtn.disabled = true;
       } else {
-        offloadBtn.textContent = `No 100%-Parity Workflows Ready Yet (min ${data.min_samples || 4} samples)`;
+        offloadBtn.textContent = `No Verified Workflows Ready Yet (min ${data.min_samples || 20} samples)`;
         offloadBtn.disabled = true;
       }
     }
@@ -641,7 +646,7 @@
     }
     const statusBadge = (w) => {
       if (w.status === "offloaded") return `<span class="verdict-pill ok">⚡ OFFLOADED</span>`;
-      if (w.status === "ready") return `<span class="verdict-pill wf-ready">100% READY</span>`;
+      if (w.status === "ready") return `<span class="verdict-pill wf-ready">${Math.round(Number(w.parity_pct || 100))}% READY</span>`;
       if (w.status === "auto_reverted") return `<span class="verdict-pill warn">⚠ AUTO-REVERTED</span>`;
       if (w.status === "needs_grading") return `<span class="verdict-pill warn">NEEDS GRADING</span>`;
       if (w.status === "generic_prompt") return `<span class="verdict-pill neutral">GENERIC PROMPT</span>`;
@@ -650,14 +655,16 @@
     };
     el.innerHTML = wfs.map((w) => {
       const isOff = w.status === "offloaded";
+      const ciTxt = w.compared > 0 && w.ci_low_pct != null ? ` · 95% CI ${w.ci_low_pct}–${w.ci_high_pct}%` : "";
+      const aaTxt = w.aa_parity_pct != null && w.aa_compared >= 4 ? ` · Primary A/A ${w.aa_parity_pct}%` : "";
       const revertNote = (w.rule && w.rule.auto_revert_reason && w.status === "auto_reverted")
         ? `<div class="wf-revert-note">${esc(w.rule.auto_revert_reason)}</div>`
         : (w.ineligible_reason && !isOff ? `<div class="mono-muted" style="font-size:10.5px; margin-top:3px;">${esc(w.ineligible_reason)}</div>` : "");
       const toggleLabel = isOff ? "Revert to Primary" : (w.status === "auto_reverted" ? "Re-enable Offload" : "Offload");
       const toggleDisabled = !isOff && !w.eligible;
       const toggleTitle = toggleDisabled
-        ? (w.ineligible_reason || `Requires ${data.min_samples || 4}+ verified samples with 100% strict parity before offloading`)
-        : (isOff ? "Route this workflow back to Primary" : "Route this verified workflow to Candidate with 5% shadow verification");
+        ? (w.ineligible_reason || `Requires ${data.min_samples || 20}+ verified samples before offloading`)
+        : (isOff ? "Route this workflow back to Primary" : "Route this verified workflow to Candidate (100% check first 20 turns, then 5% shadow verify)");
       return `
         <div class="capture-row workflow-card${isOff ? " wf-offloaded" : ""}" data-wf-id="${esc(w.workflow_id)}">
           <div class="row-top">
@@ -666,7 +673,7 @@
           </div>
           <div class="row-prompt">${esc(w.name)}</div>
           <div class="row-meta">
-            <span>${Number(w.parity_pct).toFixed(1)}% (${w.matched}/${w.compared}) · ${w.traffic_share_pct}% traffic</span>
+            <span>${Number(w.parity_pct).toFixed(1)}% (${w.matched}/${w.compared}${ciTxt}${aaTxt}) · ${w.traffic_share_pct}% traffic</span>
             <span class="accent-green">${fmtUsd(w.est_monthly_savings_usd)}/mo</span>
           </div>
           ${revertNote}

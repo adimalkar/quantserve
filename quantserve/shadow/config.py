@@ -408,9 +408,11 @@ class WorkflowSplitConfig(BaseModel):
     """Deterministic Verified Workflow Split routing & self-protecting auto-revert settings."""
 
     enabled: bool = False
-    min_samples: int = Field(default=4, ge=1, le=1000)
-    min_parity_pct: float = Field(default=100.0, ge=50.0, le=100.0)
+    min_samples: int = Field(default=20, ge=1, le=1000)
+    min_parity_pct: float = Field(default=98.0, ge=50.0, le=100.0)
+    recent_window: int = Field(default=100, ge=10, le=5000)
     shadow_sample_rate: float = Field(default=0.05, ge=0.0, le=1.0)
+    ramp_verify_samples: int = Field(default=20, ge=0, le=500)
     auto_revert: bool = True
     auto_revert_min_samples: int = Field(default=3, ge=1, le=100)
     auto_revert_min_parity_pct: float = Field(default=95.0, ge=50.0, le=100.0)

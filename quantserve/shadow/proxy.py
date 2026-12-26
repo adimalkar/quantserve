@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import random
 import re
+import sys
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
@@ -162,6 +163,7 @@ def _derive_session_id(
     request: web.Request,
     messages: List[Dict[str, Any]],
     system: Any = None,
+    body: Optional[Dict[str, Any]] = None,
 ) -> Tuple[str, str]:
     """Return `(session_id, first_user_prompt)` for sticky canary routing & task-level tracking."""
     first_user = ""
@@ -188,6 +190,15 @@ def _derive_session_id(
             safe_id = re.sub(r"[^A-Za-z0-9._:-]+", "_", val)[:64]
             if safe_id:
                 return safe_id, first_user[:180]
+
+    # QA-64: Respect per-session metadata (e.g. Claude Code's metadata.user_id with _session_<uuid>)
+    if isinstance(body, dict):
+        meta = body.get("metadata")
+        if isinstance(meta, dict):
+            meta_sid = str(meta.get("session_id") or meta.get("user_id") or "").strip()
+            if meta_sid:
+                digest = hashlib.sha256(meta_sid.encode("utf-8")).hexdigest()[:12]
+                return f"sess_{digest}", first_user[:180]
 
     seed = f"{sys_text}\n---\n{first_user[:512]}"
     digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:12]
@@ -324,6 +335,7 @@ class ShadowServerState:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._queued_captures: List[str] = []
         self._scan_cache: Dict[str, Dict[str, Any]] = {}
+        self._wf_offload_served_counts: Dict[Tuple[str, str], int] = {}
         self._ui_client_seen: bool = False
         self._config_file_sig: Optional[Tuple[int, int, int]] = self._stat_config_file()
         self.store.clear_stale_shadow_queue()
@@ -833,10 +845,16 @@ def create_shadow_app(
         explicit_workflow: Optional[str] = None,
         wf_contract: str = "text",
     ) -> None:
-        """Background shadow verification (default 5%) with strict JSON values, plain-text judge & auto-revert."""
+        """Background shadow verification (100% for first N ramp requests, then default 5%) with auto-revert (QA-63)."""
         cfg = state.config
         ws_cfg = cfg.workflow_split
-        if ws_cfg.shadow_sample_rate <= 0.0 or random.random() >= ws_cfg.shadow_sample_rate:
+        if ws_cfg.shadow_sample_rate <= 0.0:
+            return
+        ramp_key = (wf_rule.workflow_id, str(wf_rule.enabled_at or ""))
+        served_n = state._wf_offload_served_counts.get(ramp_key, 0) + 1
+        state._wf_offload_served_counts[ramp_key] = served_n
+        in_ramp = served_n <= int(getattr(ws_cfg, "ramp_verify_samples", 20))
+        if not in_ramp and random.random() >= ws_cfg.shadow_sample_rate:
             return
 
         async def _verify() -> None:
@@ -970,6 +988,17 @@ def create_shadow_app(
                     model=wf_cand.model,
                     detail=f"{wf_rule.workflow_id}: {wf_rule.auto_revert_reason}",
                 )
+                logger.warning(
+                    "QUANTSERVE AUTO-REVERT [%s] (%s): %s",
+                    wf_rule.workflow_id,
+                    wf_rule.name or wf_rule.workflow_id,
+                    wf_rule.auto_revert_reason,
+                )
+                print(
+                    f"[QuantServe AUTO-REVERT] {wf_rule.workflow_id} ({wf_rule.name or wf_rule.workflow_id}): {wf_rule.auto_revert_reason}",
+                    file=sys.stderr,
+                    flush=True,
+                )
                 state.notify_ui("summary")
 
         state.spawn_background(_verify())
@@ -997,7 +1026,7 @@ def create_shadow_app(
         max_tokens = upstream_body.get("max_tokens")
         extra_params = extract_forwarded_request_params(upstream_body)
         is_stream = bool(upstream_body.get("stream", False))
-        session_id, first_user_prompt = _derive_session_id(request, messages)
+        session_id, first_user_prompt = _derive_session_id(request, messages, body=upstream_body)
         controls = _parse_request_controls(request)
         capture_tag = controls["tag"] or "live"
 
@@ -1948,7 +1977,7 @@ def create_shadow_app(
         tools = normalized["tools"]
         temperature = normalized["temperature"]
         max_tokens = body.get("max_tokens")
-        session_id, first_user_prompt = _derive_session_id(request, messages, system=body.get("system"))
+        session_id, first_user_prompt = _derive_session_id(request, messages, system=body.get("system"), body=body)
         controls = _parse_request_controls(request)
         capture_tag = controls["tag"] or "anthropic"
         anth_extra_params: Dict[str, Any] = {}
@@ -2621,6 +2650,7 @@ def create_shadow_app(
             "ready_count": wf_overview["ready_count"],
             "offloaded_count": wf_overview["offloaded_count"],
             "reverted_count": wf_overview["reverted_count"],
+            "reverted_workflows": wf_overview.get("reverted_workflows") or [],
             "ready_traffic_pct": wf_overview["ready_traffic_pct"],
             "offloaded_traffic_pct": wf_overview["offloaded_traffic_pct"],
             "ready_monthly_savings_usd": wf_overview["ready_monthly_savings_usd"],

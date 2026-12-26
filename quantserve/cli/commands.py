@@ -652,8 +652,24 @@ def cmd_scan(args: Any) -> int:
             preview_candidates.append(ec)
             existing_lbls.add(ec.label)
     if selected_cand_labels is not None:
-        want = set(selected_cand_labels)
-        preview_candidates = [c for c in preview_candidates if c.label in want or c.model in want]
+        # QA-73: Reject unknown --candidates names BEFORE making any Primary API calls!
+        matched_prev: List[EndpointTarget] = []
+        missing_cands: List[str] = []
+        for w in selected_cand_labels:
+            hit = next((c for c in preview_candidates if c.label == w or c.model == w), None)
+            if hit is None:
+                missing_cands.append(w)
+            elif hit not in matched_prev:
+                matched_prev.append(hit)
+        if missing_cands:
+            avail = ", ".join(c.label for c in preview_candidates) or "(none configured)"
+            err_msg = f"Unknown --candidates value(s): {', '.join(missing_cands)}. Configured candidates: {avail}."
+            if getattr(args, "json", False) or getattr(args, "agent", False):
+                print(json.dumps({"ok": False, "error": err_msg}))
+            else:
+                print(f"Error: {err_msg}", file=os.sys.stderr)
+            return 1
+        preview_candidates = matched_prev
 
     max_rows_per_trace = max(0, int(getattr(args, "max_rows_per_trace", 25)))
     scan_res = scan_codebase(
@@ -785,17 +801,44 @@ def cmd_scan(args: Any) -> int:
             console.print(f"[yellow]{msg}[/yellow]")
         return 1
 
-    est_primary_usd = float((serialized["cost_estimate"].get("primary") or {}).get("tasks_cost_usd", 0.0))
-    if do_run and sel_task_ids and est_primary_usd > 0 and not getattr(args, "yes", False):
-        if os.sys.stdin.isatty() and not (getattr(args, "json", False) or getattr(args, "agent", False)):
-            target_desc = ", ".join(f"{c.label} ({c.base_url})" for c in preview_candidates) or "none"
-            ans = input(
-                f"This will send selected repo files/transcripts to Primary ({cfg.primary.model} @ {cfg.primary.base_url}) "
-                f"and Candidates ({target_desc}). Estimated Primary spend for {len(sel_task_ids)} task(s): ~${est_primary_usd:.4f}. Continue? [y/N]: "
-            ).strip().lower()
-            if ans not in {"y", "yes"}:
-                console.print("[yellow]Aborted before calling any upstream model.[/yellow]")
-                return 0
+    # QA-72: Confirm before ANY paid scan/import run (Primary tasks OR paid Candidates OR Self A/A),
+    # and require explicit `--yes` in non-interactive / piped / `--agent` / `--json` mode.
+    cost_est = serialized["cost_estimate"]
+    est_primary_usd = float((cost_est.get("primary") or {}).get("tasks_cost_usd", 0.0)) if (do_run and sel_task_ids) else 0.0
+    est_cands_usd = 0.0
+    for ce in cost_est.get("candidates") or []:
+        if sel_trace_ids:
+            est_cands_usd += float(ce.get("traces_cost_usd", 0.0))
+        if do_run and sel_task_ids:
+            est_cands_usd += float(ce.get("tasks_cost_usd", 0.0))
+    if getattr(args, "self_baseline", False):
+        if sel_trace_ids:
+            est_cands_usd += float((cost_est.get("primary") or {}).get("self_aa_traces_cost_usd", 0.0))
+        if do_run and sel_task_ids:
+            est_cands_usd += float((cost_est.get("primary") or {}).get("tasks_cost_usd", 0.0))
+    est_total_spend = round(est_primary_usd + est_cands_usd, 6)
+
+    if est_total_spend > 0 and not getattr(args, "yes", False):
+        target_desc = ", ".join(f"{c.label} ({c.base_url})" for c in preview_candidates) or "none"
+        if not os.sys.stdin.isatty() or getattr(args, "json", False) or getattr(args, "agent", False):
+            err_msg = (
+                f"Refusing paid scan (~${est_total_spend:.4f} estimated: Primary ~${est_primary_usd:.4f}, "
+                f"Candidates ~${est_cands_usd:.4f}) without --yes in non-interactive/--json/--agent mode. "
+                "Re-run with --yes to confirm."
+            )
+            if getattr(args, "json", False) or getattr(args, "agent", False):
+                print(json.dumps({"ok": False, "error": err_msg, "estimated_usd": est_total_spend}))
+            else:
+                print(f"Error: {err_msg}", file=os.sys.stderr)
+            return 1
+        ans = input(
+            f"This will send selected repo files/transcripts to Primary ({cfg.primary.model} @ {cfg.primary.base_url}) "
+            f"and Candidates ({target_desc}). Estimated spend: ~${est_total_spend:.4f} "
+            f"(Primary ~${est_primary_usd:.4f} · Candidates ~${est_cands_usd:.4f}). Continue? [y/N]: "
+        ).strip().lower()
+        if ans not in {"y", "yes"}:
+            console.print("[yellow]Aborted before calling any upstream model.[/yellow]")
+            return 0
 
     store = CaptureStore(db_path)
     try:

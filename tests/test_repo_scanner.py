@@ -1241,3 +1241,169 @@ async def test_qa71_unique_ids_across_repos_eval_files_codex_sessions_and_stale_
     finally:
         store.close()
 
+
+def test_qa70_scan_benchmark_rejects_empty_stub_wrong_file_and_discloses_truncation(tmp_path: Path) -> None:
+    """QA-70: Truncated files disclose truncation honestly; empty-list stubs and wrong-file JSON fail while good models pass."""
+    from quantserve.shadow.diff_engine import compare_outputs
+
+    repo = tmp_path / "big-repo"
+    repo.mkdir()
+    big_code = '"""Large module."""\nimport httpx\n\n' + "\n".join(
+        f"def func_{i:03d}(val: int) -> int:\n    '''Compute step {i} for routing table.'''\n    return val * {i + 1}\n"
+        for i in range(180)
+    )
+    (repo / "engine.py").write_text(big_code, encoding="utf-8")
+    res = scan_codebase(repo, include_traces=False, include_agent_sessions=False, max_chars_per_file=2000)
+    code_task = next(tk for tk in res["tasks"] if tk.category == "code_audit")
+    user_msg = code_task.messages[-1]["content"]
+    assert "truncated" in user_msg.lower()
+    assert "complete" not in user_msg.lower()
+    assert "full source module" not in user_msg.lower()
+
+    # Exact QA-70 grading scenario (mfd manifest extraction):
+    p_ans = json.dumps(
+        {
+            "artifact_type": "pyproject.toml",
+            "source_file": "pyproject.toml",
+            "project_name": "acme-gateway",
+            "runtime_or_base": "python>=3.10",
+            "dependencies": [
+                {"name": "fastapi", "version_spec": ">=0.115.0"},
+                {"name": "httpx", "version_spec": ">=0.27.0"},
+                {"name": "pydantic", "version_spec": ">=2.8.0"},
+                {"name": "uvicorn", "version_spec": ">=0.30.0"},
+            ],
+            "scripts_or_jobs": ["acme-gateway"],
+        }
+    )
+    lazy_empty = json.dumps(
+        {
+            "artifact_type": "pyproject.toml",
+            "source_file": "pyproject.toml",
+            "project_name": "acme-gateway",
+            "runtime_or_base": "python",
+            "dependencies": [],
+            "scripts_or_jobs": [],
+        }
+    )
+    wrong_file = json.dumps(
+        {
+            "artifact_type": "package.json",
+            "source_file": "web/package.json",
+            "project_name": "frontend-dashboard",
+            "runtime_or_base": "node22",
+            "dependencies": [
+                {"name": "react", "version_spec": "^19.0.0"},
+                {"name": "vite", "version_spec": "^6.0.0"},
+                {"name": "tailwindcss", "version_spec": "^4.0.0"},
+                {"name": "zod", "version_spec": "^3.23.0"},
+            ],
+            "scripts_or_jobs": ["dev", "build"],
+        }
+    )
+    good_equiv = json.dumps(
+        {
+            "artifact_type": "pyproject.toml",
+            "source_file": "pyproject.toml",
+            "project_name": "acme-gateway",
+            "runtime_or_base": "Python >=3.10",
+            "dependencies": [
+                {"name": "fastapi", "version_spec": ">=0.115.0"},
+                {"name": "httpx", "version_spec": ">=0.27.0"},
+                {"name": "pydantic", "version_spec": ">=2.8.0"},
+                {"name": "uvicorn", "version_spec": ">=0.30.0"},
+            ],
+            "scripts_or_jobs": ["acme-gateway"],
+        }
+    )
+    d_lazy = compare_outputs(p_ans, lazy_empty)
+    assert d_lazy.status == "diverged" and d_lazy.failure_type == "empty_json_content"
+
+    d_wrong = compare_outputs(p_ans, wrong_file)
+    assert d_wrong.status == "diverged" and d_wrong.failure_type == "json_content_mismatch"
+
+    d_good = compare_outputs(p_ans, good_equiv)
+    assert d_good.status == "match"
+
+
+@pytest.mark.asyncio
+async def test_qa72_and_qa73_paid_confirmation_cancel_and_unknown_candidates_guard(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """QA-72 & QA-73: Non-interactive paid runs require --yes, cancel stops in-flight runs, and unknown --candidates fail with 0 Primary calls."""
+    import asyncio
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+    from quantserve.cli.main import main
+    from quantserve.shadow.config import ShadowConfig, save_shadow_config
+    from quantserve.shadow.repo_scanner import run_codebase_scan_comparison
+    from quantserve.shadow.store import CaptureStore
+
+    repo = tmp_path / "guard-repo"
+    _init_sample_git_repo(repo)
+    calls = {"primary": 0}
+
+    async def _slow_model(_req: web.Request) -> web.Response:
+        calls["primary"] += 1
+        await asyncio.sleep(0.05)
+        return web.json_response(
+            {
+                "id": "m",
+                "model": "gpt-4o",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": '{"ok": true}'}}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 10},
+            }
+        )
+
+    app = web.Application()
+    app.router.add_post("/v1/chat/completions", _slow_model)
+    async with TestServer(app) as srv:
+        url = f"http://{srv.host}:{srv.port}/v1"
+        cfg_file = tmp_path / "quantserve.yaml"
+        db_file = tmp_path / "qa72_73.db"
+        cfg = ShadowConfig(
+            primary=EndpointTarget(label="Primary", base_url=url, model="gpt-4o", input_price_per_1m=2.5, output_price_per_1m=10.0),
+            candidates=[
+                EndpointTarget(label="Mini", base_url=url, model="gpt-4.1-mini", input_price_per_1m=0.4, output_price_per_1m=1.6),
+            ],
+            db_path=str(db_file),
+        )
+        save_shadow_config(cfg, cfg_file)
+
+        # QA-73: Unknown --candidates must exit 1 BEFORE any Primary call and list configured candidates
+        rc_bad = main(["scan", str(repo), "--run", "--yes", "--candidates", "DeepSeek V3,Local Ollama", "--no-agent-sessions", "--config", str(cfg_file), "--agent"])
+        assert rc_bad == 1
+        out_bad = json.loads(capsys.readouterr().out)
+        assert "Mini" in out_bad["error"]
+        assert calls["primary"] == 0
+
+        # QA-72: Paid --import-traces AND --run in --agent/--json mode MUST refuse without --yes
+        rc_paid_tr = main(["scan", str(repo), "--import-traces", "--no-agent-sessions", "--config", str(cfg_file), "--agent"])
+        assert rc_paid_tr == 1
+        out_tr = json.loads(capsys.readouterr().out)
+        assert "--yes" in out_tr["error"]
+        assert out_tr["estimated_usd"] > 0
+        assert calls["primary"] == 0
+
+        rc_paid_run = main(["scan", str(repo), "--run", "--no-agent-sessions", "--config", str(cfg_file), "--agent"])
+        assert rc_paid_run == 1
+        assert "--yes" in json.loads(capsys.readouterr().out)["error"]
+        assert calls["primary"] == 0
+
+        # QA-72: Cancelling an in-flight scan stops remaining tasks immediately
+        store = CaptureStore(db_file)
+        try:
+            scan_res = scan_codebase(repo, primary=cfg.primary, candidates=cfg.candidates, include_agent_sessions=False)
+            cancel_ev = asyncio.Event()
+            cancel_ev.set()  # Pre-cancelled -> 0 upstream calls
+            c_res = await run_codebase_scan_comparison(
+                store=store,
+                config=cfg,
+                scan_result=scan_res,
+                task_ids=[tk.id for tk in scan_res["tasks"]],
+                cancel_event=cancel_ev,
+            )
+            assert c_res["cancelled"] is True
+            assert c_res["primary_captured"] == 0
+            assert calls["primary"] == 0
+        finally:
+            store.close()
+

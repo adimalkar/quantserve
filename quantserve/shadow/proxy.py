@@ -318,6 +318,7 @@ class ShadowServerState:
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._queued_captures: List[str] = []
         self._scan_cache: Dict[str, Dict[str, Any]] = {}
+        self._active_scans: Dict[str, asyncio.Event] = {}
         self.store.clear_stale_shadow_queue()
 
     def spawn_shadow(self, capture_id: str, coro: Any) -> asyncio.Task[Any]:
@@ -3339,6 +3340,9 @@ def create_shadow_app(
             state.store.dequeue_shadow(qid)
             state.notify_ui("queue")
 
+        run_id = str(body.get("run_id") or "").strip() or f"run_{int(time.time() * 1000)}"
+        cancel_ev = asyncio.Event()
+        state._active_scans[run_id] = cancel_ev
         try:
             res = await run_codebase_scan_comparison(
                 store=state.store,
@@ -3354,10 +3358,16 @@ def create_shadow_app(
                 circuit_breaker=state.circuit_breaker,
                 on_start=_track_start,
                 on_progress=_track_done,
+                cancel_event=cancel_ev,
             )
+        except asyncio.CancelledError:
+            cancel_ev.set()
+            raise
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
         finally:
+            cancel_ev.set()
+            state._active_scans.pop(run_id, None)
             for qid in tracked_ids:
                 if qid in state._queued_captures:
                     try:
@@ -3367,7 +3377,21 @@ def create_shadow_app(
                 state.store.dequeue_shadow(qid)
             state.notify_ui("summary")
 
-        return web.json_response(res)
+        return web.json_response({"run_id": run_id, **res})
+
+    async def api_scan_cancel(request: web.Request) -> web.Response:
+        """Stop an in-flight codebase scan run cleanly (QA-72)."""
+        body = await request.json() if request.can_read_body else {}
+        run_id = str(body.get("run_id") or "").strip() if isinstance(body, dict) else ""
+        cancelled_ids: List[str] = []
+        if run_id and run_id in state._active_scans:
+            state._active_scans[run_id].set()
+            cancelled_ids.append(run_id)
+        else:
+            for rid, ev in list(state._active_scans.items()):
+                ev.set()
+                cancelled_ids.append(rid)
+        return web.json_response({"ok": True, "cancelled": cancelled_ids})
 
     async def api_demo(_request: web.Request) -> web.Response:
         info = load_demo_dataset(state.store)
@@ -3454,6 +3478,7 @@ def create_shadow_app(
     app.router.add_post("/api/upload", api_upload)
     app.router.add_post("/api/scan", api_scan)
     app.router.add_post("/api/scan/run", api_scan_run)
+    app.router.add_post("/api/scan/cancel", api_scan_cancel)
     app.router.add_post("/api/replay", api_replay)
     app.router.add_post("/api/baseline", api_baseline)
     app.router.add_post("/api/judge", api_judge)

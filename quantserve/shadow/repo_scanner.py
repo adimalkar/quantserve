@@ -32,6 +32,8 @@ from quantserve.shadow.config import (
     lookup_model_pricing,
     normalize_v1_url,
     redact_payload,
+    redact_secrets_payload,
+    redact_secrets_text,
 )
 from quantserve.shadow.log_importer import parse_uploaded_logs_universal
 from quantserve.shadow.workflow_split import fingerprint_workflow
@@ -211,6 +213,8 @@ _SENSITIVE_NAME_TOKENS: Tuple[str, ...] = (
     "auth.json",
     "token.json",
     "tokens.json",
+    "local.settings.json",
+    "master.key",
 )
 
 # Known non-LLM JSON config filenames skipped during Mode 1 trace probing
@@ -650,19 +654,42 @@ def is_sensitive_or_excluded_file(path: Path) -> bool:
 
 
 def _load_gitignore_patterns(repo_root: Path) -> List[str]:
-    gi = repo_root / ".gitignore"
-    if not gi.is_file():
-        return []
+    """Load `.gitignore` patterns from `repo_root` and parent dirs (up to 4 levels) for subfolder scans (QA-68)."""
     patterns: List[str] = []
-    try:
-        for raw_line in gi.read_text(encoding="utf-8", errors="ignore").splitlines():
-            line = raw_line.strip()
-            if not line or line.startswith("#") or line.startswith("!"):
-                continue
-            patterns.append(line.rstrip("/"))
-    except OSError:
-        return []
+    home = Path.home().resolve()
+    cur = repo_root.resolve()
+    for _ in range(5):
+        gi = cur / ".gitignore"
+        if gi.is_file():
+            try:
+                for raw_line in gi.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    line = raw_line.strip()
+                    if not line or line.startswith("#") or line.startswith("!"):
+                        continue
+                    patterns.append(line.rstrip("/"))
+            except OSError:
+                pass
+        if (cur / ".git").exists() or cur == home or cur == cur.parent:
+            break
+        cur = cur.parent
     return patterns
+
+
+def _find_git_toplevel(repo_root: Path) -> Optional[Path]:
+    """Return the enclosing git repository root even when `repo_root` is a subfolder (QA-68)."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--show-toplevel"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return Path(proc.stdout.strip()).resolve()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return None
 
 
 def _matches_gitignore(rel_posix: str, patterns: Sequence[str]) -> bool:
@@ -681,11 +708,11 @@ def _matches_gitignore(rel_posix: str, patterns: Sequence[str]) -> bool:
 
 
 def collect_repo_files(repo_root: Path, max_walk_files: int = 8000) -> List[Path]:
-    """List candidate files under `repo_root`, respecting `.gitignore` and security exclusions."""
+    """List candidate files under `repo_root`, respecting root & nested `.gitignore` and security exclusions (QA-68)."""
     files: List[Path] = []
     used_git = False
 
-    if (repo_root / ".git").exists():
+    if _find_git_toplevel(repo_root) is not None:
         try:
             proc = subprocess.run(
                 ["git", "-C", str(repo_root), "ls-files", "-co", "--exclude-standard", "-z"],
@@ -693,7 +720,7 @@ def collect_repo_files(repo_root: Path, max_walk_files: int = 8000) -> List[Path
                 timeout=5.0,
                 check=False,
             )
-            if proc.returncode == 0 and proc.stdout:
+            if proc.returncode == 0:
                 used_git = True
                 for raw_rel in proc.stdout.split(b"\x00"):
                     if not raw_rel:
@@ -1142,16 +1169,59 @@ def _score_source_file(rel_posix: str, size_bytes: int, line_count: int) -> int:
     return score
 
 
+def _filter_sensitive_diff_sections(raw_diff: str) -> str:
+    """Strip any unified-diff hunks touching sensitive/secret/env files (e.g. deleted `.env` in git history, QA-68)."""
+    if not raw_diff:
+        return ""
+    lines = raw_diff.splitlines(keepends=True)
+    header_lines: List[str] = []
+    kept_sections: List[str] = []
+    cur_section: List[str] = []
+    cur_skip = False
+    in_hunks = False
+
+    for line in lines:
+        if line.startswith("diff --git "):
+            if in_hunks and cur_section and not cur_skip:
+                kept_sections.append("".join(cur_section))
+            in_hunks = True
+            cur_section = [line]
+            # Parse `diff --git a/<p1> b/<p2>` (handling optional quotes)
+            parts = line[len("diff --git ") :].strip().split(" ")
+            p1 = parts[0].strip('"') if parts else ""
+            p2 = parts[-1].strip('"') if len(parts) >= 2 else p1
+            if p1.startswith("a/"):
+                p1 = p1[2:]
+            if p2.startswith("b/"):
+                p2 = p2[2:]
+            cur_skip = is_sensitive_or_excluded_file(Path(p1)) or is_sensitive_or_excluded_file(Path(p2))
+        elif in_hunks:
+            cur_section.append(line)
+        else:
+            # Also drop `--stat` summary lines referencing sensitive files
+            stat_path = line.split("|", 1)[0].strip() if "|" in line else ""
+            if stat_path and is_sensitive_or_excluded_file(Path(stat_path)):
+                continue
+            header_lines.append(line)
+
+    if in_hunks and cur_section and not cur_skip:
+        kept_sections.append("".join(cur_section))
+    if not kept_sections:
+        return ""
+    return ("".join(header_lines) + "".join(kept_sections)).strip()
+
+
 def _collect_git_diff_artifacts(
     repo_root: Path,
     *,
     max_commits: int = 6,
     max_chars_per_diff: int = 6500,
-) -> List[DiscoveredArtifact]:
-    """Extract real recent multi-file git commit diffs from `repo_root`."""
-    if max_commits <= 0 or not (repo_root / ".git").exists():
-        return []
+) -> Tuple[List[DiscoveredArtifact], int]:
+    """Extract real recent multi-file git commit diffs from `repo_root`, stripping sensitive files & secrets (QA-68)."""
+    if max_commits <= 0 or _find_git_toplevel(repo_root) is None:
+        return [], 0
     artifacts: List[DiscoveredArtifact] = []
+    total_redacted = 0
     try:
         log_proc = subprocess.run(
             [
@@ -1162,6 +1232,8 @@ def _collect_git_diff_artifacts(
                 f"-n{max(max_commits * 3, 12)}",
                 "--no-merges",
                 "--format=%H\t%s\t%aI",
+                "--",
+                ".",
             ],
             capture_output=True,
             text=True,
@@ -1169,9 +1241,9 @@ def _collect_git_diff_artifacts(
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
-        return []
+        return [], 0
     if log_proc.returncode != 0 or not log_proc.stdout.strip():
-        return []
+        return [], 0
 
     for line in log_proc.stdout.splitlines():
         if len(artifacts) >= max_commits:
@@ -1204,6 +1276,13 @@ def _collect_git_diff_artifacts(
                     ":(exclude)*.jpeg",
                     ":(exclude)*.svg",
                     ":(exclude)*.min.js",
+                    ":(exclude)*.env",
+                    ":(exclude).env*",
+                    ":(exclude)**/.env*",
+                    ":(exclude)*.pem",
+                    ":(exclude)*.key",
+                    ":(exclude)*secret*",
+                    ":(exclude)*credential*",
                 ],
                 capture_output=True,
                 text=True,
@@ -1215,15 +1294,17 @@ def _collect_git_diff_artifacts(
             continue
         if diff_proc.returncode != 0:
             continue
-        raw_diff = (diff_proc.stdout or "").strip()
+        raw_diff = _filter_sensitive_diff_sections((diff_proc.stdout or "").strip())
         if len(raw_diff) < 350:
             continue
+        raw_diff, n_red = redact_secrets_text(raw_diff)
+        total_redacted += n_red
         content, truncated = _truncate_at_line_boundary(raw_diff, max_chars_per_diff)
         short_sha = sha[:8]
         rel = f"git://{short_sha}"
         artifacts.append(
             DiscoveredArtifact(
-                id=_short_id("art", f"git:{sha}"),
+                id=_short_id("art", f"{repo_root.resolve()}:git:{sha}"),
                 category="git_diff",
                 rel_path=rel,
                 path=str(repo_root),
@@ -1234,10 +1315,16 @@ def _collect_git_diff_artifacts(
                 language="diff",
                 content=content,
                 title=f"Commit {short_sha}: {subject[:72]}",
-                metadata={"sha": sha, "short_sha": short_sha, "subject": subject, "authored_at": authored_at},
+                metadata={
+                    "sha": sha,
+                    "short_sha": short_sha,
+                    "subject": subject,
+                    "authored_at": authored_at,
+                    "redacted_secrets": n_red,
+                },
             )
         )
-    return artifacts
+    return artifacts, total_redacted
 
 
 def discover_repo_artifacts(
@@ -1338,16 +1425,23 @@ def discover_repo_artifacts(
             return
         if not raw.strip():
             return
-        content, truncated = _truncate_at_line_boundary(raw, max_chars_per_file)
+        # QA-68: Always mask secret-like tokens/passwords/connection strings BEFORE sending to any provider
+        safe_raw, n_redacted = redact_secrets_text(raw)
+        content, truncated = _truncate_at_line_boundary(safe_raw, max_chars_per_file)
         line_count = raw.count("\n") + 1
         try:
             size_bytes = fpath.stat().st_size
         except OSError:
             size_bytes = len(raw.encode("utf-8", errors="ignore"))
         symbols = _SYMBOL_RE.findall(raw)[:12] if category == "source" else []
+        meta: Dict[str, Any] = {}
+        if symbols:
+            meta["symbols"] = symbols
+        if n_redacted > 0:
+            meta["redacted_secrets"] = n_redacted
         artifacts.append(
             DiscoveredArtifact(
-                id=_short_id("art", f"{category}:{rel_posix}"),
+                id=_short_id("art", f"{repo_root.resolve()}:{category}:{rel_posix}"),
                 category=category,
                 rel_path=rel_posix,
                 path=str(fpath),
@@ -1358,7 +1452,7 @@ def discover_repo_artifacts(
                 language=_detect_language(fpath),
                 content=content,
                 title=rel_posix,
-                metadata={"symbols": symbols} if symbols else {},
+                metadata=meta,
             )
         )
         remaining_file_budget -= 1
@@ -1397,13 +1491,12 @@ def discover_repo_artifacts(
         _add_file_artifact("source", fpath, rel)
 
     # 5. Recent multi-file git commit diffs (added alongside repo files)
-    artifacts.extend(
-        _collect_git_diff_artifacts(
-            repo_root,
-            max_commits=max_git_commits,
-            max_chars_per_diff=min(max_chars_per_file, 6500),
-        )
+    diff_arts, _diff_red = _collect_git_diff_artifacts(
+        repo_root,
+        max_commits=max_git_commits,
+        max_chars_per_diff=min(max_chars_per_file, 6500),
     )
+    artifacts.extend(diff_arts)
 
     return artifacts
 
@@ -1422,6 +1515,7 @@ def build_benchmark_tasks_from_artifacts(
     agent_tasks_added = 0
     commit_msg_added = 0
 
+    repo_scope = str(repo_root.resolve())
     for art in artifacts:
         if art.category == "schema":
             sys_prompt = (
@@ -1442,7 +1536,7 @@ def build_benchmark_tasks_from_artifacts(
             wf = fingerprint_workflow(messages, tools=None, extra_params=extra)
             tasks.append(
                 SynthesizedBenchmarkTask(
-                    id=_short_id("task", f"schema:{art.id}"),
+                    id=_short_id("task", f"{repo_scope}:schema:{art.id}"),
                     artifact_id=art.id,
                     category="schema_audit",
                     title=f"Schema Audit · {art.rel_path}",
@@ -1478,7 +1572,7 @@ def build_benchmark_tasks_from_artifacts(
             wf = fingerprint_workflow(messages, tools=None, extra_params=extra)
             tasks.append(
                 SynthesizedBenchmarkTask(
-                    id=_short_id("task", f"manifest:{art.id}"),
+                    id=_short_id("task", f"{repo_scope}:manifest:{art.id}"),
                     artifact_id=art.id,
                     category="manifest_audit",
                     title=f"Manifest & CI Audit · {art.rel_path}",
@@ -1514,7 +1608,7 @@ def build_benchmark_tasks_from_artifacts(
             wf = fingerprint_workflow(messages, tools=None, extra_params=extra)
             tasks.append(
                 SynthesizedBenchmarkTask(
-                    id=_short_id("task", f"config:{art.id}"),
+                    id=_short_id("task", f"{repo_scope}:config:{art.id}"),
                     artifact_id=art.id,
                     category="config_audit",
                     title=f"Config & Data Audit · {art.rel_path}",
@@ -1555,7 +1649,7 @@ def build_benchmark_tasks_from_artifacts(
             wf_rev = fingerprint_workflow(msg_rev, tools=None, extra_params=extra_rev)
             tasks.append(
                 SynthesizedBenchmarkTask(
-                    id=_short_id("task", f"pr_review:{art.id}"),
+                    id=_short_id("task", f"{repo_scope}:pr_review:{art.id}"),
                     artifact_id=art.id,
                     category="pr_review",
                     title=f"PR Diff Review · {art.title or short_sha}",
@@ -1589,7 +1683,7 @@ def build_benchmark_tasks_from_artifacts(
                 wf_cm = fingerprint_workflow(msg_cm, tools=None, extra_params=extra_cm)
                 tasks.append(
                     SynthesizedBenchmarkTask(
-                        id=_short_id("task", f"commit_msg:{art.id}"),
+                        id=_short_id("task", f"{repo_scope}:commit_msg:{art.id}"),
                         artifact_id=art.id,
                         category="commit_msg",
                         title=f"Commit Summary · {short_sha}",
@@ -1628,7 +1722,7 @@ def build_benchmark_tasks_from_artifacts(
             wf_code = fingerprint_workflow(msg_code, tools=None, extra_params=extra_code)
             tasks.append(
                 SynthesizedBenchmarkTask(
-                    id=_short_id("task", f"code_audit:{art.id}"),
+                    id=_short_id("task", f"{repo_scope}:code_audit:{art.id}"),
                     artifact_id=art.id,
                     category="code_audit",
                     title=f"Code Module Audit · {art.rel_path}",
@@ -1663,7 +1757,7 @@ def build_benchmark_tasks_from_artifacts(
                 wf_agent = fingerprint_workflow(msg_agent, tools=_CODING_AGENT_TOOLS, extra_params=extra_agent)
                 tasks.append(
                     SynthesizedBenchmarkTask(
-                        id=_short_id("task", f"agent_tool:{art.id}"),
+                        id=_short_id("task", f"{repo_scope}:agent_tool:{art.id}"),
                         artifact_id=art.id,
                         category="agent_tool",
                         title=f"Agent Tool Call · {art.rel_path}",
@@ -1845,11 +1939,13 @@ def scan_codebase(
         max_rows_per_trace=max_rows_per_trace,
     )
 
+    redacted_secrets_count = sum(int((a.metadata or {}).get("redacted_secrets") or 0) for a in artifacts)
     return {
         "scan_id": f"scan_{uuid.uuid4().hex[:12]}",
         "repo_root": str(repo_root),
         "repo_name": repo_root.name,
         "scanned_files_count": len(repo_files),
+        "redacted_secrets_count": redacted_secrets_count,
         "traces": traces,
         "artifacts": artifacts,
         "tasks": tasks,
@@ -1872,6 +1968,7 @@ def serialize_scan_result(
         "repo_root": scan_result.get("repo_root"),
         "repo_name": scan_result.get("repo_name"),
         "scanned_files_count": int(scan_result.get("scanned_files_count") or 0),
+        "redacted_secrets_count": int(scan_result.get("redacted_secrets_count") or 0),
         "traces": [t.to_dict() for t in traces],
         "artifacts": [a.to_summary_dict() for a in artifacts],
         "tasks": [tk.to_summary_dict() for tk in tasks],
@@ -1993,7 +2090,20 @@ async def run_codebase_scan_comparison(
             else:
                 p_cost = 0.0
             raw_id = row.get("id")
-            cap_id = str(raw_id) if raw_id else f"{tr.id}_{idx}"
+            # QA-71: Namespace trace capture IDs by trace file ID so two eval files with IDs 1..5 never overwrite each other
+            if raw_id:
+                safe_raw_id = re.sub(r"[^A-Za-z0-9._-]+", "_", str(raw_id))[:40]
+                cap_id = f"{tr.id}_{safe_raw_id}"
+            else:
+                cap_id = f"{tr.id}_{idx}"
+            # QA-68: Always redact secrets in imported traces before storing or replaying to any provider
+            safe_msgs, _ = redact_secrets_payload(row["messages"])
+            safe_exp_content, _ = redact_secrets_text(str(row["expected_content"] or ""))
+            safe_exp_tools, _ = redact_secrets_payload(row.get("expected_tool_calls"))
+            if config.redact_pii:
+                safe_msgs = redact_payload(safe_msgs)
+                safe_exp_content = redact_payload(safe_exp_content)
+                safe_exp_tools = redact_payload(safe_exp_tools)
             cid = store.insert_capture(
                 capture_id=cap_id,
                 session_tag="repo_scan_trace",
@@ -2001,16 +2111,12 @@ async def run_codebase_scan_comparison(
                 primary_label=row["primary_model"],
                 primary_url=f"scan://{tr.source}/{tr.rel_path}",
                 primary_model=row["primary_model"],
-                messages=redact_payload(row["messages"]) if config.redact_pii else row["messages"],
+                messages=safe_msgs,
                 tools=row.get("tools"),
                 temperature=row.get("temperature"),
                 extra_params=row.get("extra_params"),
-                primary_content=redact_payload(row["expected_content"]) if config.redact_pii else row["expected_content"],
-                primary_tool_calls=(
-                    redact_payload(row.get("expected_tool_calls"))
-                    if config.redact_pii
-                    else row.get("expected_tool_calls")
-                ),
+                primary_content=safe_exp_content,
+                primary_tool_calls=safe_exp_tools,
                 primary_e2e_ms=row.get("primary_e2e_ms"),
                 primary_prompt_tokens=p_tok,
                 primary_completion_tokens=c_tok,
@@ -2026,10 +2132,14 @@ async def run_codebase_scan_comparison(
         p_sem = asyncio.Semaphore(config.primary.resolved_max_concurrency())
 
         async def _capture_task_primary(task: SynthesizedBenchmarkTask) -> Optional[str]:
+            # QA-68: Always redact secrets before sending to Primary (and also apply full PII redaction if redact_pii=True)
+            safe_task_msgs, _ = redact_secrets_payload(task.messages)
+            if config.redact_pii:
+                safe_task_msgs = redact_payload(safe_task_msgs)
             async with p_sem:
                 res = await call_candidate_once(
                     target=config.primary,
-                    messages=task.messages,
+                    messages=safe_task_msgs,
                     store=store,
                     tools=task.tools,
                     temperature=0.0,
@@ -2055,7 +2165,7 @@ async def run_codebase_scan_comparison(
                 primary_label=config.primary.label,
                 primary_url=normalize_v1_url(config.primary.base_url),
                 primary_model=config.primary.model,
-                messages=redact_payload(task.messages) if config.redact_pii else task.messages,
+                messages=safe_task_msgs,
                 tools=task.tools,
                 temperature=0.0,
                 extra_params=task.extra_params,
@@ -2092,11 +2202,17 @@ async def run_codebase_scan_comparison(
                 circuit_breaker=circuit_breaker,
                 capture_ids=capture_ids,
             )
-            summ = rep.get("summary") or {}
+            # QA-69: Compute scan comparison strictly over THIS scan run's capture_ids (never earlier scans/live traffic!)
+            summ = store.get_summary(
+                candidate_label=cand.label,
+                monthly_volume=config.monthly_request_volume,
+                capture_ids=capture_ids,
+            )
             wf = store.get_workflow_breakdown(
                 candidate_label=cand.label,
                 monthly_volume=config.monthly_request_volume,
                 split_config=config.workflow_split,
+                capture_ids=capture_ids,
             )
             return {
                 "candidate": cand.label,
@@ -2135,6 +2251,7 @@ async def run_codebase_scan_comparison(
             candidate_label=best_cand,
             monthly_volume=config.monthly_request_volume,
             split_config=config.workflow_split,
+            capture_ids=capture_ids,
         )
         if best_cand
         else None

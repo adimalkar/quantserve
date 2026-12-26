@@ -700,7 +700,11 @@ def cmd_scan(args: Any) -> int:
                 f"[bold]{serialized['repo_name']}[/bold] ({serialized['repo_root']})\n"
                 f"Scanned [cyan]{serialized['scanned_files_count']}[/cyan] repo files · "
                 f"Mode 1 traces/sessions: [green]{len(serialized['traces'])}[/green] ($0 Primary) · "
-                f"Mode 2 full-scale repo tasks: [cyan]{len(serialized['tasks'])}[/cyan]",
+                f"Mode 2 full-scale repo tasks: [cyan]{len(serialized['tasks'])}[/cyan]\n"
+                f"[dim]Privacy: .gitignore + secret/env files excluded; "
+                f"{serialized.get('redacted_secrets_count', 0)} secret-like value(s) masked locally. "
+                f"Running will send selected file contents/transcripts to Primary ({cfg.primary.model} @ {cfg.primary.base_url}) "
+                f"and {len(preview_candidates)} candidate endpoint(s).[/dim]",
                 title="QuantServe Codebase Auto-Scan (Dry Run — 0 API Calls Made)",
                 border_style="cyan",
             )
@@ -784,8 +788,10 @@ def cmd_scan(args: Any) -> int:
     est_primary_usd = float((serialized["cost_estimate"].get("primary") or {}).get("tasks_cost_usd", 0.0))
     if do_run and sel_task_ids and est_primary_usd > 0 and not getattr(args, "yes", False):
         if os.sys.stdin.isatty() and not (getattr(args, "json", False) or getattr(args, "agent", False)):
+            target_desc = ", ".join(f"{c.label} ({c.base_url})" for c in preview_candidates) or "none"
             ans = input(
-                f"Estimated Primary spend for {len(sel_task_ids)} full-scale repo task(s) is ~${est_primary_usd:.4f}. Continue? [y/N]: "
+                f"This will send selected repo files/transcripts to Primary ({cfg.primary.model} @ {cfg.primary.base_url}) "
+                f"and Candidates ({target_desc}). Estimated Primary spend for {len(sel_task_ids)} task(s): ~${est_primary_usd:.4f}. Continue? [y/N]: "
             ).strip().lower()
             if ans not in {"y", "yes"}:
                 console.print("[yellow]Aborted before calling any upstream model.[/yellow]")

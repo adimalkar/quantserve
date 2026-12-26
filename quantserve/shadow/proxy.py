@@ -2425,7 +2425,15 @@ def create_shadow_app(
         cand = request.query.get("candidate") or None
         vol_raw = request.query.get("monthly_volume")
         vol = int(vol_raw) if (vol_raw and vol_raw.isdigit()) else state.config.monthly_request_volume
-        summary = state.store.get_summary(candidate_label=cand, monthly_volume=max(100, vol))
+        scope = (request.query.get("scope") or "").strip().lower()
+        include_scan = scope == "all"
+        sess_tag_filter = "repo_scan_code" if scope == "scan" else None
+        summary = state.store.get_summary(
+            candidate_label=cand,
+            monthly_volume=max(100, vol),
+            session_tag=sess_tag_filter,
+            include_scan_tasks=include_scan,
+        )
         summary["primary_label"] = state.config.primary.label
         summary["primary_model"] = state.config.primary.model
         summary["configured_candidates"] = [c.label for c in state.config.candidates]
@@ -2910,8 +2918,9 @@ def create_shadow_app(
             state.store.dequeue_shadow(qid)
             state.notify_ui("queue")
 
+        upload_ns = hashlib.sha256(f"{filename}:{content[:4096]}".encode("utf-8")).hexdigest()[:8]
         inserted_ids: List[str] = []
-        for row in rows:
+        for idx, row in enumerate(rows, start=1):
             p_tok = int(row.get("primary_prompt_tokens") or 0)
             c_tok = int(row.get("primary_completion_tokens") or 0)
             if row.get("primary_cost_usd") is not None:
@@ -2920,8 +2929,18 @@ def create_shadow_app(
                 p_cost = estimate_cost_usd(row["primary_model"], "https://api.openai.com/v1", p_tok, c_tok)
             else:
                 p_cost = 0.0
+            raw_row_id = row.get("id")
+            if raw_row_id:
+                existing = state.store.get_capture_detail(str(raw_row_id))
+                if existing is not None:
+                    safe_raw = re.sub(r"[^A-Za-z0-9._-]+", "_", str(raw_row_id))[:40]
+                    eff_cid: Optional[str] = f"up_{upload_ns}_{safe_raw}"
+                else:
+                    eff_cid = str(raw_row_id)
+            else:
+                eff_cid = None
             cid = state.store.insert_capture(
-                capture_id=row.get("id"),
+                capture_id=eff_cid,
                 session_tag="upload",
                 session_id=row.get("session_id"),
                 primary_label=row["primary_model"],

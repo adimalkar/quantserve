@@ -484,6 +484,17 @@ class CaptureStore:
 
         wf_fp = fingerprint_workflow(messages, tools=tools, extra_params=clean_extra)
         with self._lock:
+            # QA-71: If an existing capture_id is updated with a different prompt or baseline,
+            # drop stale shadow_results so another model's old verdict cannot carry over.
+            prev_cap = self._conn.execute(
+                "SELECT request_hash, primary_content FROM captures WHERE id = ?",
+                (cid,),
+            ).fetchone()
+            if prev_cap is not None and (
+                str(prev_cap["request_hash"] or "") != req_hash
+                or str(prev_cap["primary_content"] or "") != str(primary_content or "")
+            ):
+                self._conn.execute("DELETE FROM shadow_results WHERE capture_id = ?", (cid,))
             self._conn.execute(
                 """
                 INSERT INTO captures (
@@ -1196,8 +1207,17 @@ class CaptureStore:
         candidate_label: Optional[str] = None,
         monthly_volume: int = 100_000,
         min_ready_samples: int = 5,
+        capture_ids: Optional[Sequence[str]] = None,
+        session_tag: Optional[str] = None,
+        include_scan_tasks: bool = False,
     ) -> Dict[str, Any]:
-        """Compute KPI verdict, parity %, projected monthly savings, and failure clusters."""
+        """Compute KPI verdict, parity %, projected monthly savings, and failure clusters.
+
+        Isolation rules (QA-69, QA-70):
+        - When `capture_ids` is provided (e.g. a single scan run), metrics cover ONLY those rows.
+        - Otherwise, synthetic `repo_scan_code` benchmark prompts never mix into live app verdicts
+          or savings, and scan-only databases never emit `READY_TO_SWITCH`.
+        """
         labels = self.list_candidate_labels()
         # An explicit label that has no results stays selected, so the summary reports
         # NO_DATA instead of silently describing another candidate.
@@ -1205,11 +1225,70 @@ class CaptureStore:
         non_baseline_labels = [lbl for lbl in labels if lbl != SELF_BASELINE_LABEL]
         active_label = candidate_label if candidate_label else (non_baseline_labels[0] if non_baseline_labels else (labels[0] if labels else None))
 
+        cap_id_list = [str(cid) for cid in capture_ids] if capture_ids is not None else None
+        scan_only = False
+        scope_clauses: List[str] = []
+        scope_params: List[Any] = []
+
         with self._lock:
-            total_captures = int(self._conn.execute("SELECT COUNT(*) FROM captures").fetchone()[0])
-            if active_label:
+            scan_code_count = int(
+                self._conn.execute("SELECT COUNT(*) FROM captures WHERE session_tag = 'repo_scan_code'").fetchone()[0]
+            )
+            if cap_id_list is not None:
+                if not cap_id_list:
+                    total_captures = 0
+                    rows = []
+                    health_row = None
+                else:
+                    ph = ",".join("?" for _ in cap_id_list)
+                    scope_clauses.append(f"c.id IN ({ph})")
+                    scope_params.extend(cap_id_list)
+                    total_captures = int(
+                        self._conn.execute(f"SELECT COUNT(*) FROM captures c WHERE c.id IN ({ph})", cap_id_list).fetchone()[0]
+                    )
+                    non_scan_in_scope = int(
+                        self._conn.execute(
+                            f"SELECT COUNT(*) FROM captures c WHERE c.id IN ({ph}) AND c.session_tag != 'repo_scan_code'",
+                            cap_id_list,
+                        ).fetchone()[0]
+                    )
+                    scan_only = total_captures > 0 and non_scan_in_scope == 0
+            elif session_tag:
+                scope_clauses.append("c.session_tag = ?")
+                scope_params.append(session_tag)
+                total_captures = int(
+                    self._conn.execute("SELECT COUNT(*) FROM captures WHERE session_tag = ?", (session_tag,)).fetchone()[0]
+                )
+                scan_only = session_tag == "repo_scan_code" and total_captures > 0
+            elif include_scan_tasks:
+                total_captures = int(self._conn.execute("SELECT COUNT(*) FROM captures").fetchone()[0])
+            else:
+                live_count = int(
+                    self._conn.execute(
+                        "SELECT COUNT(*) FROM captures WHERE session_tag NOT IN ('repo_scan_code', 'repo_scan_trace')"
+                    ).fetchone()[0]
+                )
+                trace_count = int(
+                    self._conn.execute("SELECT COUNT(*) FROM captures WHERE session_tag = 'repo_scan_trace'").fetchone()[0]
+                )
+                if live_count > 0:
+                    scope_clauses.append("c.session_tag NOT IN ('repo_scan_code', 'repo_scan_trace')")
+                    total_captures = live_count
+                elif trace_count > 0:
+                    scope_clauses.append("c.session_tag != 'repo_scan_code'")
+                    total_captures = trace_count
+                else:
+                    total_captures = scan_code_count
+                    scan_only = scan_code_count > 0
+
+            if cap_id_list is not None and not cap_id_list:
+                pass
+            elif active_label:
+                where_sql = "WHERE s.candidate_label = ?" + (
+                    (" AND " + " AND ".join(scope_clauses)) if scope_clauses else ""
+                )
                 rows = self._conn.execute(
-                    """
+                    f"""
                     SELECT
                         c.id AS capture_id, c.primary_model, c.primary_url, c.primary_e2e_ms,
                         c.primary_cost_usd, c.primary_prompt_tokens, c.primary_completion_tokens,
@@ -1221,10 +1300,10 @@ class CaptureStore:
                         s.content AS cand_content, s.tool_calls_json AS cand_tool_calls_json
                     FROM shadow_results s
                     JOIN captures c ON c.id = s.capture_id
-                    WHERE s.candidate_label = ?
+                    {where_sql}
                     ORDER BY c.created_at DESC
                     """,
-                    (active_label,),
+                    [active_label, *scope_params],
                 ).fetchall()
                 health_row = self._conn.execute(
                     "SELECT last_ok_at, last_ok_source FROM candidate_health WHERE candidate_label = ?",
@@ -1503,6 +1582,10 @@ class CaptureStore:
         else:
             verdict = "DO_NOT_SWITCH"
 
+        # QA-69 & QA-70: Never declare READY_TO_SWITCH from synthetic repo scan tasks alone
+        if scan_only and verdict == "READY_TO_SWITCH":
+            verdict = "SCAN_BENCHMARK"
+
         verdict_parts: List[str] = []
         if compared > 0:
             if is_self_baseline:
@@ -1558,6 +1641,8 @@ class CaptureStore:
 
         return {
             "total_captures": total_captures,
+            "scan_captures_count": scan_code_count,
+            "scan_only": scan_only,
             "active_candidate": active_label,
             "candidate_labels": labels,
             "is_self_baseline": is_self_baseline,
@@ -1615,8 +1700,14 @@ class CaptureStore:
         split_config: Optional[Any] = None,
         min_samples: Optional[int] = None,
         min_parity_pct: Optional[float] = None,
+        capture_ids: Optional[Sequence[str]] = None,
+        include_scan_tasks: bool = False,
     ) -> Dict[str, Any]:
-        """Aggregate captured traffic by deterministic workflow fingerprint for Verified Workflow Split."""
+        """Aggregate captured traffic by deterministic workflow fingerprint for Verified Workflow Split.
+
+        QA-69: Excludes synthetic `repo_scan_code` prompts by default so QuantServe's own scan tasks
+        never appear as offloadable application workflows in Workflow Split.
+        """
         from quantserve.shadow.workflow_split import evaluate_workflow_eligibility, fingerprint_workflow
 
         labels = self.list_candidate_labels()
@@ -1641,23 +1732,41 @@ class CaptureStore:
         split_enabled = bool(getattr(split_config, "enabled", False)) if split_config is not None else False
         shadow_rate = float(getattr(split_config, "shadow_sample_rate", 0.05)) if split_config is not None else 0.05
 
-        with self._lock:
-            cap_rows = self._conn.execute(
-                """
-                SELECT
-                    c.id, c.created_at, c.messages_json, c.tools_json, c.extra_params_json,
-                    c.workflow_id, c.workflow_name, c.primary_e2e_ms, c.primary_cost_usd,
-                    s.candidate_label, s.e2e_ms AS cand_e2e_ms, s.cost_usd AS cand_cost_usd,
-                    s.diff_status, s.failure_type, s.human_verdict,
-                    s.status AS cand_http_status, s.error AS cand_error,
-                    s.content AS cand_content, s.tool_calls_json AS cand_tool_calls_json
-                FROM captures c
-                LEFT JOIN shadow_results s ON s.capture_id = c.id
-                    AND (? IS NOT NULL AND s.candidate_label = ?)
-                ORDER BY c.created_at DESC
-                """,
-                (active_label, active_label),
-            ).fetchall()
+        cap_id_list = [str(cid) for cid in capture_ids] if capture_ids is not None else None
+        wf_where_clauses: List[str] = []
+        wf_params: List[Any] = [active_label, active_label]
+        if cap_id_list is not None:
+            if not cap_id_list:
+                cap_rows: List[Any] = []
+            else:
+                ph = ",".join("?" for _ in cap_id_list)
+                wf_where_clauses.append(f"c.id IN ({ph})")
+                wf_params.extend(cap_id_list)
+        if not include_scan_tasks:
+            wf_where_clauses.append("c.session_tag != 'repo_scan_code'")
+
+        if cap_id_list is not None and not cap_id_list:
+            cap_rows = []
+        else:
+            where_clause = ("WHERE " + " AND ".join(wf_where_clauses)) if wf_where_clauses else ""
+            with self._lock:
+                cap_rows = self._conn.execute(
+                    f"""
+                    SELECT
+                        c.id, c.created_at, c.messages_json, c.tools_json, c.extra_params_json,
+                        c.workflow_id, c.workflow_name, c.primary_e2e_ms, c.primary_cost_usd,
+                        s.candidate_label, s.e2e_ms AS cand_e2e_ms, s.cost_usd AS cand_cost_usd,
+                        s.diff_status, s.failure_type, s.human_verdict,
+                        s.status AS cand_http_status, s.error AS cand_error,
+                        s.content AS cand_content, s.tool_calls_json AS cand_tool_calls_json
+                    FROM captures c
+                    LEFT JOIN shadow_results s ON s.capture_id = c.id
+                        AND (? IS NOT NULL AND s.candidate_label = ?)
+                    {where_clause}
+                    ORDER BY c.created_at DESC
+                    """,
+                    wf_params,
+                ).fetchall()
 
         total_captures = len(cap_rows)
         buckets: Dict[str, Dict[str, Any]] = {}

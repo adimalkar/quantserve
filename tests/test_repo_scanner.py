@@ -844,12 +844,17 @@ async def test_api_scan_and_multi_candidate_run_end_to_end(tmp_path: Path) -> No
                 assert cmps[1]["candidate"] == "Cand B (Weak)"
                 assert cmps[1]["parity_pct"] < 100.0
 
-                # Verify persisted in /api/summary and /api/workflows
+                # Verify persisted in /api/summary (default excludes synthetic scan_code from live/trace verdict, QA-69;
+                # ?scope=all returns all 4 captures, and run_data["comparisons"] covers all 4 rows of this run)
+                assert cmps[0]["compared"] == 4
                 summ_resp = await client.get("/api/summary?candidate=Cand%20A%20(DeepSeek)")
                 assert summ_resp.status == 200
                 summ = await summ_resp.json()
-                assert summ["compared"] == 4
+                assert summ["compared"] == 2
                 assert summ["parity_pct"] == 100.0
+                assert summ["scan_captures_count"] == 2
+                summ_all = await (await client.get("/api/summary?candidate=Cand%20A%20(DeepSeek)&scope=all")).json()
+                assert summ_all["compared"] == 4
 
                 # Reject unsafe api_key_env in ad_hoc_candidates
                 bad_env = await client.post(
@@ -890,4 +895,349 @@ def test_cli_scan_help_and_dry_run_json(tmp_path: Path, capsys: pytest.CaptureFi
     compact = json.loads(capsys.readouterr().out)
     assert compact["repo"] == "cli_repo"
     assert compact["tasks_count"] >= 7
+
+
+@pytest.mark.asyncio
+async def test_qa68_scan_excludes_deleted_env_diffs_subfolder_gitignore_and_redacts_secrets(tmp_path: Path) -> None:
+    """QA-68: Deleted .env from git history, subfolder .gitignore files, and inline secrets are NEVER sent to Primary or Candidates."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestClient, TestServer
+    from quantserve.shadow.config import ShadowConfig
+    from quantserve.shadow.proxy import create_shadow_app
+    from quantserve.shadow.store import CaptureStore
+
+    repo = tmp_path / "secret-repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "dev@example.com")
+    _git(repo, "config", "user.name", "Dev")
+
+    planted_secrets = [
+        "sk-" + "proj-" + "DeletedEnvSuperSecretKey9876543210",
+        "sk_" + "live_" + "51PlantedStripeSecret9988776655",
+        "SuperSecretComposeDbPass42",
+        "PlantedSqlConnPassword99",
+        "PlantedJwtSigningKeyXYZ123456",
+        "PlantedLocalSettingsSecret777",
+    ]
+
+    # 1. Commit a .env and then remove it in a subsequent commit ("Remove .env from git")
+    (repo / ".gitignore").write_text("local.settings.json\n", encoding="utf-8")
+    (repo / ".env").write_text(f"OPENAI_API_KEY={planted_secrets[0]}\n", encoding="utf-8")
+    (repo / "sub").mkdir()
+    (repo / "sub" / "service.py").write_text(
+        f'"""Payment service module."""\nSTRIPE_KEY = "{planted_secrets[1]}"\n'
+        + "\n".join(f"def helper_{i}(x: int) -> int:\n    return x + {i}\n" for i in range(25)),
+        encoding="utf-8",
+    )
+    (repo / "docker-compose.yml").write_text(
+        "services:\n"
+        "  db:\n"
+        "    image: postgres:16\n"
+        "    environment:\n"
+        f"      POSTGRES_PASSWORD: {planted_secrets[2]}\n"
+        "      POSTGRES_DB: appdb\n"
+        "    ports:\n"
+        "      - '5432:5432'\n" * 4,
+        encoding="utf-8",
+    )
+    (repo / "appsettings.json").write_text(
+        json.dumps(
+            {
+                "Logging": {"LogLevel": {"Default": "Information"}},
+                "ConnectionStrings": {
+                    "Default": f"Server=db.internal;Database=prod;User Id=sa;Password={planted_secrets[3]};"
+                },
+                "Auth": {
+                    "JwtSecret": planted_secrets[4],
+                    "Issuer": "acme.internal",
+                },
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".gitignore", ".env", "sub/service.py", "docker-compose.yml", "appsettings.json")
+    _git(repo, "commit", "-m", "feat: initial service with accidental .env")
+
+    # Now remove .env from git in a second commit alongside a real code change
+    _git(repo, "rm", ".env")
+    (repo / "sub" / "service.py").write_text(
+        (repo / "sub" / "service.py").read_text(encoding="utf-8")
+        + "\ndef health_check() -> dict:\n    return {'ok': True, 'service': 'payments'}\n" * 8,
+        encoding="utf-8",
+    )
+    _git(repo, "add", "sub/service.py")
+    _git(repo, "commit", "-m", "Remove .env from git and add health check")
+
+    # Root-.gitignored file placed inside a sub-folder
+    (repo / "sub" / "local.settings.json").write_text(
+        json.dumps({"Values": {"ApiSecret": planted_secrets[5], "Padding": "x" * 300}}, indent=2),
+        encoding="utf-8",
+    )
+
+    # Subfolder scan must respect root .gitignore and exclude local.settings.json
+    sub_files = {p.relative_to(repo / "sub").as_posix() for p in collect_repo_files(repo / "sub")}
+    assert "local.settings.json" not in sub_files
+    assert "service.py" in sub_files
+
+    # Full scan (even with redact_pii=False) must NEVER leak any planted secret to Primary or Candidate
+    recorded_payloads: list[str] = []
+
+    async def _recorder(request: web.Request) -> web.Response:
+        recorded_payloads.append(await request.text())
+        return web.json_response(
+            {
+                "id": "rec-1",
+                "model": "gpt-4o",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": '{"ok": true}'}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 10},
+            }
+        )
+
+    rec_app = web.Application()
+    rec_app.router.add_post("/v1/chat/completions", _recorder)
+    async with TestServer(rec_app) as rec_srv:
+        rec_url = f"http://{rec_srv.host}:{rec_srv.port}/v1"
+        cfg = ShadowConfig(
+            primary=EndpointTarget(label="Primary", base_url=rec_url, model="gpt-4o"),
+            candidates=[EndpointTarget(label="Cand", base_url=rec_url, model="mini")],
+            redact_pii=False,
+            db_path=str(tmp_path / "qa68.db"),
+        )
+        store = CaptureStore(cfg.db_path)
+        try:
+            async with TestClient(TestServer(create_shadow_app(cfg, store))) as client:
+                s_resp = await client.post("/api/scan", json={"path": str(repo), "include_agent_sessions": False})
+                assert s_resp.status == 200
+                s_data = await s_resp.json()
+                assert s_data["redacted_secrets_count"] >= 3
+                task_ids = [tk["id"] for tk in s_data["tasks"]]
+                assert len(task_ids) >= 3
+                r_resp = await client.post(
+                    "/api/scan/run",
+                    json={"scan_id": s_data["scan_id"], "task_ids": task_ids, "candidate_labels": ["Cand"]},
+                )
+                assert r_resp.status == 200
+        finally:
+            store.close()
+
+    assert len(recorded_payloads) >= 6
+    all_wire = "\n".join(recorded_payloads)
+    for sec in planted_secrets:
+        assert sec not in all_wire, f"Planted secret leaked onto wire: {sec}"
+
+
+@pytest.mark.asyncio
+async def test_qa69_scan_isolated_from_live_traffic_workflows_and_earlier_scans(tmp_path: Path) -> None:
+    """QA-69: Live app verdicts/savings/Workflow Split stay untouched by repo scans, and each scan reports only its own rows."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+    from quantserve.shadow.config import ShadowConfig
+    from quantserve.shadow.repo_scanner import run_codebase_scan_comparison
+    from quantserve.shadow.store import CaptureStore
+
+    repo = tmp_path / "iso-repo"
+    _init_sample_git_repo(repo)
+    store = CaptureStore(tmp_path / "qa69.db")
+
+    # Seed 5 real app requests: 3 match, 2 broken_json -> 60% DO_NOT_SWITCH
+    for i in range(5):
+        cid = store.insert_capture(
+            capture_id=f"live-{i}",
+            session_tag="live",
+            primary_label="Primary",
+            primary_url="https://api.openai.com/v1",
+            primary_model="gpt-4o",
+            messages=[
+                {"role": "system", "content": "Classify support ticket JSON."},
+                {"role": "user", "content": f"Ticket #{i}"},
+            ],
+            primary_content='{"priority": "high"}',
+            primary_cost_usd=0.005,
+            extra_params={"response_format": {"type": "json_object"}},
+        )
+        ok = i < 3
+        store.upsert_shadow_result(
+            capture_id=cid,
+            candidate_label="Mini",
+            candidate_url="http://127.0.0.1:8081/v1",
+            candidate_model="mini",
+            content='{"priority": "high"}' if ok else "{broken",
+            cost_usd=0.0005,
+            diff_status="match" if ok else "diverged",
+            failure_type="match" if ok else "broken_json",
+            similarity_score=1.0 if ok else 0.0,
+            diff_details={"status": "match" if ok else "diverged", "details": []},
+        )
+
+    before = store.get_summary(candidate_label="Mini")
+    assert before["verdict"] == "DO_NOT_SWITCH"
+    assert before["compared"] == 5 and before["parity_pct"] == 60.0
+
+    async def _ok_model(_req: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "id": "m",
+                "model": "gpt-4o",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": '{"ok": true}'}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            }
+        )
+
+    m_app = web.Application()
+    m_app.router.add_post("/v1/chat/completions", _ok_model)
+    try:
+        async with TestServer(m_app) as srv:
+            url = f"http://{srv.host}:{srv.port}/v1"
+            cfg = ShadowConfig(
+                primary=EndpointTarget(label="Primary", base_url=url, model="gpt-4o"),
+                candidates=[EndpointTarget(label="Mini", base_url=url, model="mini")],
+                use_cache=False,
+                db_path=str(tmp_path / "qa69.db"),
+            )
+            scan_res = scan_codebase(repo, primary=cfg.primary, candidates=cfg.candidates, include_agent_sessions=False)
+            t_ids_1 = [tk.id for tk in scan_res["tasks"][:3]]
+            t_ids_2 = [tk.id for tk in scan_res["tasks"][3:6]]
+
+            run1 = await run_codebase_scan_comparison(store=store, config=cfg, scan_result=scan_res, task_ids=t_ids_1)
+            run2 = await run_codebase_scan_comparison(store=store, config=cfg, scan_result=scan_res, task_ids=t_ids_2)
+
+            # Each scan comparison reports ONLY its own 3 tasks (never cumulative 6 or 11!)
+            assert run1["comparisons"][0]["compared"] == 3
+            assert run2["comparisons"][0]["compared"] == 3
+            assert run1["comparisons"][0]["verdict"] != "READY_TO_SWITCH"
+
+            # Main live app summary MUST stay 60% DO_NOT_SWITCH (unchanged by scans!)
+            after = store.get_summary(candidate_label="Mini")
+            assert after["verdict"] == "DO_NOT_SWITCH"
+            assert after["compared"] == 5
+            assert after["parity_pct"] == 60.0
+            assert after["scan_captures_count"] == 6
+
+            # Workflow Split MUST NOT offer synthetic scan tasks ("Source Module Audit", "PR Diff Code Review", etc.)
+            wf_after = store.get_workflow_breakdown(candidate_label="Mini")
+            wf_names = [w["name"] for w in wf_after["workflows"]]
+            assert all("Audit" not in n and "PR Diff" not in n for n in wf_names)
+            assert wf_after["total_workflows"] == 1
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_qa71_unique_ids_across_repos_eval_files_codex_sessions_and_stale_result_purge(tmp_path: Path) -> None:
+    """QA-71: Scanning two repos, importing two eval files with IDs 1..5, and two Codex rollouts never overwrite each other."""
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+    from quantserve.shadow.config import ShadowConfig
+    from quantserve.shadow.log_importer import parse_uploaded_logs_universal
+    from quantserve.shadow.repo_scanner import run_codebase_scan_comparison
+    from quantserve.shadow.store import CaptureStore
+
+    # 1. Two separate repos with identical filenames (package.json, Dockerfile) -> distinct IDs, zero overwrites!
+    repo_a = tmp_path / "proj_a"
+    repo_b = tmp_path / "proj_b"
+    for r, deps in ((repo_a, ["express", "pg", "redis"]), (repo_b, ["react", "vite", "zod"])):
+        r.mkdir()
+        (r / "package.json").write_text(
+            json.dumps({"name": r.name, "version": "1.0.0", "description": "x" * 120, "dependencies": {d: "^1.0.0" for d in deps}}, indent=2),
+            encoding="utf-8",
+        )
+        (r / "Dockerfile").write_text(f"FROM node:22\nWORKDIR /app\n" + f"LABEL project={r.name}\n" * 12, encoding="utf-8")
+
+    # Also two eval trace files in repo_a both using row IDs 1..5
+    (repo_a / "eval1.jsonl").write_text(
+        "\n".join(json.dumps({"id": str(i), "prompt": f"A q{i}", "response": f"A a{i}"}) for i in range(1, 6)),
+        encoding="utf-8",
+    )
+    (repo_a / "eval2.jsonl").write_text(
+        "\n".join(json.dumps({"id": str(i), "prompt": f"B q{i}", "response": f"B a{i}"}) for i in range(1, 6)),
+        encoding="utf-8",
+    )
+
+    async def _stub(_req: web.Request) -> web.Response:
+        return web.json_response(
+            {
+                "id": "s",
+                "model": "gpt-4o",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": '{"ok": true}'}}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 10},
+            }
+        )
+
+    s_app = web.Application()
+    s_app.router.add_post("/v1/chat/completions", _stub)
+    store = CaptureStore(tmp_path / "qa71.db")
+    try:
+        async with TestServer(s_app) as srv:
+            url = f"http://{srv.host}:{srv.port}/v1"
+            cfg = ShadowConfig(
+                primary=EndpointTarget(label="Primary", base_url=url, model="gpt-4o"),
+                candidates=[EndpointTarget(label="Mini", base_url=url, model="mini")],
+                use_cache=False,
+                db_path=str(tmp_path / "qa71.db"),
+            )
+            sa = scan_codebase(repo_a, primary=cfg.primary, candidates=cfg.candidates, include_agent_sessions=False)
+            sb = scan_codebase(repo_b, primary=cfg.primary, candidates=cfg.candidates, include_agent_sessions=False)
+            assert {t.id for t in sa["tasks"]}.isdisjoint({t.id for t in sb["tasks"]})
+
+            await run_codebase_scan_comparison(
+                store=store, config=cfg, scan_result=sa,
+                trace_ids=[t.id for t in sa["traces"]],
+                task_ids=[tk.id for tk in sa["tasks"]],
+            )
+            await run_codebase_scan_comparison(
+                store=store, config=cfg, scan_result=sb,
+                task_ids=[tk.id for tk in sb["tasks"]],
+            )
+            with store._lock:
+                total_stored = int(store._conn.execute("SELECT COUNT(*) FROM captures").fetchone()[0])
+            # 10 trace rows (5 + 5, no ID 1..5 collisions) + 2 repo_a tasks + 2 repo_b tasks = 14!
+            assert total_stored == 14
+
+        # 2. Two Codex sessions with identical turn positions produce distinct IDs
+        def _codex_jsonl(sess_id: str) -> str:
+            return "\n".join(
+                [
+                    json.dumps({"type": "session_meta", "payload": {"id": sess_id, "cwd": str(repo_a)}}),
+                    json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "check"}]}}),
+                    json.dumps({"type": "response_item", "payload": {"type": "function_call", "name": "shell_command", "call_id": "c1", "arguments": '{"command":"ls"}'}}),
+                ]
+            )
+        r1, _ = parse_uploaded_logs_universal(_codex_jsonl("sess-alpha"), "a.jsonl")
+        r2, _ = parse_uploaded_logs_universal(_codex_jsonl("sess-beta"), "b.jsonl")
+        assert r1[0]["id"] != r2[0]["id"]
+
+        # 3. Updating a capture_id with a changed prompt drops stale shadow_results
+        store.insert_capture(
+            capture_id="same-id",
+            primary_label="P",
+            primary_url="https://api.openai.com/v1",
+            primary_model="gpt-4o",
+            messages=[{"role": "user", "content": "Prompt A"}],
+            primary_content="Answer A",
+        )
+        store.upsert_shadow_result(
+            capture_id="same-id",
+            candidate_label="OldModel",
+            candidate_url="http://127.0.0.1:8081/v1",
+            candidate_model="old",
+            content="Answer A",
+            diff_status="match",
+            failure_type="match",
+            similarity_score=1.0,
+            diff_details={"status": "match", "details": []},
+        )
+        assert len(store.get_capture_detail("same-id")["candidates"]) == 1
+        store.insert_capture(
+            capture_id="same-id",
+            primary_label="P",
+            primary_url="https://api.openai.com/v1",
+            primary_model="gpt-4o",
+            messages=[{"role": "user", "content": "Completely different Prompt B"}],
+            primary_content="Answer B",
+        )
+        assert len(store.get_capture_detail("same-id")["candidates"]) == 0
+    finally:
+        store.close()
 

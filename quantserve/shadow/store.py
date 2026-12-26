@@ -92,6 +92,38 @@ def make_cache_key(
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
+SELF_BASELINE_LABEL = "Primary (Self A/A)"
+
+_HARD_DEFECT_FAILURES = frozenset(
+    {
+        "broken_json",
+        "missing_json_key",
+        "json_type_mismatch",
+        "json_value_mismatch",
+        "json_decision_flip",
+        "tool_markup_leak",
+        "tool_arg_mismatch",
+        "tool_side_effect_mismatch",
+        "tool_arg_value_mismatch",
+        "empty_output",
+        "refusal_mismatch",
+        "markdown_fence_leak",
+        "thinking_leak",
+        "candidate_error",
+        "request_incompatible",
+        "human_regression",
+    }
+)
+
+
+def _p95(vals: List[float]) -> Optional[float]:
+    if not vals:
+        return None
+    s = sorted(vals)
+    idx = min(len(s) - 1, max(0, int(round(0.95 * (len(s) - 1)))))
+    return round(float(s[idx]), 1)
+
+
 def _is_non_gradable_row(row: sqlite3.Row) -> bool:
     """Return True if a shadow row has no candidate answer and must never be graded as a match."""
     keys = row.keys()
@@ -224,7 +256,9 @@ class CaptureStore:
                     streamed INTEGER NOT NULL DEFAULT 0,
                     extra_params_json TEXT,
                     session_id TEXT,
-                    route TEXT NOT NULL DEFAULT 'primary'
+                    route TEXT NOT NULL DEFAULT 'primary',
+                    workflow_id TEXT,
+                    workflow_name TEXT
                 );
 
                 CREATE TABLE IF NOT EXISTS agent_sessions (
@@ -316,6 +350,11 @@ class CaptureStore:
                 self._conn.execute("ALTER TABLE captures ADD COLUMN session_id TEXT")
             if "route" not in cap_cols:
                 self._conn.execute("ALTER TABLE captures ADD COLUMN route TEXT NOT NULL DEFAULT 'primary'")
+            if "workflow_id" not in cap_cols:
+                self._conn.execute("ALTER TABLE captures ADD COLUMN workflow_id TEXT")
+            if "workflow_name" not in cap_cols:
+                self._conn.execute("ALTER TABLE captures ADD COLUMN workflow_name TEXT")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_captures_workflow ON captures(workflow_id)")
             self._conn.commit()
 
     # --- Content-Addressed Cache ---
@@ -472,6 +511,8 @@ class CaptureStore:
             "prompt_cache_injections": counts.get("prompt_cache_injected", 0),
             "prompt_cache_read_events": counts.get("prompt_cache_read", 0),
             "quota_fallbacks": counts.get("quota_fallback", 0),
+            "workflow_split_offloads": counts.get("workflow_split_offload", 0),
+            "workflow_auto_reverts": counts.get("workflow_auto_reverted", 0),
             "prefix_bust_warnings": counts.get("prefix_bust_warning", 0),
             "last_prefix_bust_detail": str(last_bust["detail"]) if last_bust else None,
         }
@@ -503,6 +544,9 @@ class CaptureStore:
         cid = capture_id or f"req_{uuid.uuid4().hex[:8]}"
         clean_extra = extract_forwarded_request_params(extra_params) if extra_params else {}
         req_hash = make_cache_key("req", "", messages, tools, temperature, extra_params=clean_extra)[:16]
+        from quantserve.shadow.workflow_split import fingerprint_workflow
+
+        wf_fp = fingerprint_workflow(messages, tools=tools, extra_params=clean_extra)
         with self._lock:
             conn = self._ensure_write_conn()
             conn.execute(
@@ -512,8 +556,9 @@ class CaptureStore:
                     request_hash, messages_json, tools_json, temperature,
                     primary_content, primary_tool_calls_json, primary_ttft_ms, primary_e2e_ms,
                     primary_prompt_tokens, primary_completion_tokens, primary_cost_usd,
-                    primary_status, streamed, extra_params_json, session_id, route
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    primary_status, streamed, extra_params_json, session_id, route,
+                    workflow_id, workflow_name
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     created_at = excluded.created_at,
                     session_tag = excluded.session_tag,
@@ -535,7 +580,9 @@ class CaptureStore:
                     streamed = excluded.streamed,
                     extra_params_json = excluded.extra_params_json,
                     session_id = excluded.session_id,
-                    route = excluded.route
+                    route = excluded.route,
+                    workflow_id = excluded.workflow_id,
+                    workflow_name = excluded.workflow_name
                 """,
                 (
                     cid,
@@ -560,6 +607,8 @@ class CaptureStore:
                     json.dumps(clean_extra) if clean_extra else None,
                     session_id,
                     route or "primary",
+                    wf_fp.workflow_id,
+                    wf_fp.name,
                 ),
             )
             conn.commit()
@@ -1076,6 +1125,7 @@ class CaptureStore:
         query: Optional[str] = None,
         limit: int = 50,
         offset: int = 0,
+        workflow_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Return lightweight paginated rows (safe for large DBs; full bodies loaded on demand)."""
         with self._lock:
@@ -1086,7 +1136,8 @@ class CaptureStore:
                 """
                 SELECT
                     c.id, c.created_at, c.session_tag, c.primary_model, c.messages_json,
-                    c.tools_json, c.primary_e2e_ms, c.primary_cost_usd,
+                    c.tools_json, c.extra_params_json, c.workflow_id, c.workflow_name,
+                    c.primary_e2e_ms, c.primary_cost_usd,
                     s.candidate_label, s.candidate_model, s.e2e_ms AS cand_e2e_ms,
                     s.cost_usd AS cand_cost_usd, s.diff_status, s.failure_type,
                     s.similarity_score, s.human_verdict, s.from_cache,
@@ -1107,6 +1158,19 @@ class CaptureStore:
             if cid in seen:
                 continue
             msgs = json.loads(r["messages_json"])
+            wf_id = r["workflow_id"]
+            wf_name = r["workflow_name"]
+            if not wf_id:
+                from quantserve.shadow.workflow_split import fingerprint_workflow
+
+                fp = fingerprint_workflow(
+                    msgs,
+                    tools=json.loads(r["tools_json"]) if r["tools_json"] else None,
+                    extra_params=json.loads(r["extra_params_json"]) if r["extra_params_json"] else None,
+                )
+                wf_id, wf_name = fp.workflow_id, fp.name
+            if workflow_id and wf_id != workflow_id:
+                continue
             user_preview = ""
             for m in reversed(msgs):
                 if m.get("role") == "user":
@@ -1123,6 +1187,8 @@ class CaptureStore:
                 "primary_model": r["primary_model"],
                 "prompt_preview": user_preview[:140],
                 "has_tools": bool(r["tools_json"]),
+                "workflow_id": wf_id,
+                "workflow_name": wf_name,
                 "primary_e2e_ms": r["primary_e2e_ms"],
                 "primary_cost_usd": r["primary_cost_usd"],
                 "candidate_label": r["candidate_label"],
@@ -1138,7 +1204,7 @@ class CaptureStore:
             }
 
             if status_filter and status_filter != "all":
-                if status_filter == "diverged" and eff_status not in {"diverged", "error", "incompatible"}:
+                if status_filter == "diverged" and eff_status not in {"diverged", "needs_review", "error", "incompatible"}:
                     continue
                 elif status_filter != "diverged" and eff_status != status_filter:
                     continue
@@ -1260,7 +1326,12 @@ class CaptureStore:
                 ]
                 # An explicit label that has no results stays selected, so the summary reports
                 # NO_DATA instead of silently describing another candidate.
-                active_label = candidate_label if candidate_label else (labels[0] if labels else None)
+                # Prefer a real candidate over the Primary (Self A/A) baseline.
+                default_label = next(
+                    (label for label in labels if label != SELF_BASELINE_LABEL),
+                    labels[0] if labels else None,
+                )
+                active_label = candidate_label or default_label
                 total_captures = int(conn.execute("SELECT COUNT(*) FROM captures").fetchone()[0])
                 if active_label:
                     rows = conn.execute(
@@ -1293,6 +1364,7 @@ class CaptureStore:
 
         matched = 0
         slow_matches = 0
+        needs_review = 0
         diverged = 0
         errors = 0
         incompatible = 0
@@ -1394,9 +1466,18 @@ class CaptureStore:
             ):
                 primary_zero_cost_remote_tokens += int(r["primary_prompt_tokens"] or 0) + int(r["primary_completion_tokens"] or 0)
 
-            if ft in {"broken_json", "missing_json_key", "json_type_mismatch", "json_value_mismatch"}:
+            if ft in {"broken_json", "missing_json_key", "json_type_mismatch", "json_value_mismatch", "json_decision_flip"}:
                 json_total += 1
-            if ft in {"wrong_tool_name", "tool_markup_leak", "tool_arg_mismatch"}:
+            if ft in {
+                "wrong_tool_name",
+                "tool_markup_leak",
+                "tool_arg_mismatch",
+                "tool_side_effect_mismatch",
+                "tool_arg_value_mismatch",
+                "unexpected_tool_call",
+                "missing_tool_call",
+                "tool_call_count_mismatch",
+            }:
                 tool_total += 1
 
             if eff == "match":
@@ -1412,6 +1493,8 @@ class CaptureStore:
                     and float(r["cand_e2e_ms"]) > float(r["primary_e2e_ms"]) * 2.0
                 ):
                     slow_matches += 1
+            elif eff == "needs_review":
+                needs_review += 1
             elif eff == "error":
                 errors += 1
             else:
@@ -1423,7 +1506,7 @@ class CaptureStore:
                 if len(bucket["sample_ids"]) < 3:
                     bucket["sample_ids"].append(str(r["capture_id"]))
 
-        compared = matched + diverged + errors
+        compared = matched + needs_review + diverged + errors
         parity_pct = round((matched / compared) * 100.0, 1) if compared > 0 else 0.0
         avg_p_cost = (sum(p_costs) / compared) if compared > 0 else 0.0
         avg_c_cost = (sum(c_costs) / compared) if compared > 0 else 0.0
@@ -1477,22 +1560,87 @@ class CaptureStore:
         queued_count = len(queued_ids)
         min_ready = max(1, int(min_ready_samples))
 
+        # QA-47: Check Primary (Self A/A) self-consistency baseline when comparing a real candidate
+        is_self_baseline = active_label == SELF_BASELINE_LABEL
+        self_baseline: Optional[Dict[str, Any]] = None
+        if not is_self_baseline and SELF_BASELINE_LABEL in labels:
+            with self._lock:
+                b_rows = self._conn.execute(
+                    """
+                    SELECT
+                        s.diff_status, s.failure_type, s.human_verdict,
+                        s.status AS cand_http_status, s.error AS cand_error,
+                        s.content AS cand_content, s.tool_calls_json AS cand_tool_calls_json
+                    FROM shadow_results s
+                    WHERE s.candidate_label = ?
+                    """,
+                    (SELF_BASELINE_LABEL,),
+                ).fetchall()
+            b_matched = 0
+            b_compared = 0
+            for br in b_rows:
+                b_eff, _b_ft = _effective_diff(br)
+                if b_eff in {"untested", "incompatible", "pending", "queued"}:
+                    continue
+                b_compared += 1
+                if b_eff == "match":
+                    b_matched += 1
+            if b_compared > 0:
+                b_parity = round((b_matched / b_compared) * 100.0, 1)
+                rel_parity = round(min(100.0, (parity_pct / b_parity) * 100.0), 1) if (b_parity > 0 and compared > 0) else None
+                delta_pct = round(parity_pct - b_parity, 1) if compared > 0 else None
+                self_baseline = {
+                    "label": SELF_BASELINE_LABEL,
+                    "matched": b_matched,
+                    "compared": b_compared,
+                    "parity_pct": b_parity,
+                    "relative_parity_pct": rel_parity,
+                    "delta_vs_baseline_pct": delta_pct,
+                }
+
+        has_hard_defect = any(ft in _HARD_DEFECT_FAILURES for ft in clusters)
+
         if queued_count > 0:
             verdict = "TESTING"
         elif compared == 0 and incompatible > 0:
             verdict = "DO_NOT_SWITCH"
         elif compared == 0:
             verdict = "NO_DATA"
-        elif parity_pct >= 95.0 and errors == 0 and incompatible == 0:
+        elif parity_pct >= 95.0 and errors == 0 and incompatible == 0 and needs_review == 0:
             verdict = "READY_TO_SWITCH" if compared >= min_ready else "LOW_SAMPLE"
-        elif parity_pct >= 85.0:
+        elif (
+            self_baseline is not None
+            and self_baseline["compared"] >= min_ready
+            and self_baseline["parity_pct"] < 95.0
+            and self_baseline["relative_parity_pct"] is not None
+            and errors == 0
+            and incompatible == 0
+            and needs_review == 0
+            and not has_hard_defect
+        ):
+            if self_baseline["relative_parity_pct"] >= 95.0 and parity_pct >= self_baseline["parity_pct"] - 2.0:
+                verdict = "READY_TO_SWITCH" if compared >= min_ready else "LOW_SAMPLE"
+            elif self_baseline["relative_parity_pct"] >= 85.0 or parity_pct >= 85.0:
+                verdict = "REVIEW_DIVERGENCES"
+            else:
+                verdict = "DO_NOT_SWITCH"
+        elif parity_pct >= 85.0 or (needs_review > 0 and diverged == 0 and errors == 0 and incompatible == 0):
             verdict = "REVIEW_DIVERGENCES"
         else:
             verdict = "DO_NOT_SWITCH"
 
         verdict_parts: List[str] = []
         if compared > 0:
-            verdict_parts.append(f"Correct {matched}/{compared} ({parity_pct:.1f}%)")
+            if is_self_baseline:
+                verdict_parts.append(f"Primary self A/A {matched}/{compared} ({parity_pct:.1f}%)")
+            else:
+                verdict_parts.append(f"Correct {matched}/{compared} ({parity_pct:.1f}%)")
+            if self_baseline is not None and self_baseline["relative_parity_pct"] is not None:
+                verdict_parts.append(
+                    f"vs Primary A/A {self_baseline['parity_pct']:.1f}% ({self_baseline['relative_parity_pct']:.1f}% of ceiling)"
+                )
+            if needs_review > 0:
+                verdict_parts.append(f"{needs_review} needs review")
             if queued_count > 0:
                 verdict_parts.append(f"{queued_count} queued")
             elif verdict == "LOW_SAMPLE":
@@ -1528,6 +1676,22 @@ class CaptureStore:
 
         sorted_clusters = sorted(clusters.values(), key=lambda x: x["count"], reverse=True)
 
+        self_baseline_hint: Optional[str] = None
+        if (
+            not is_self_baseline
+            and self_baseline is None
+            and compared > 0
+            and parity_pct < 95.0
+            and any(
+                ft in clusters
+                for ft in ("unexpected_tool_call", "tool_call_count_mismatch", "wrong_tool_name", "tool_action_diff")
+            )
+        ):
+            self_baseline_hint = (
+                "Agentic tool turns can vary even for the same model — run `quantserve replay --self-baseline` "
+                "(or click A/A Self-Baseline in Studio) to measure Primary's own consistency ceiling."
+            )
+
         return {
             "db_path": resolved_db_path,
             "db_exists": db_exists,
@@ -1535,9 +1699,13 @@ class CaptureStore:
             "total_captures": total_captures,
             "active_candidate": active_label,
             "candidate_labels": labels,
+            "is_self_baseline": is_self_baseline,
+            "self_baseline": self_baseline,
+            "self_baseline_hint": self_baseline_hint,
             "compared": compared,
             "matched": matched,
             "slow_matches": slow_matches,
+            "needs_review": needs_review,
             "diverged": diverged,
             "errors": errors,
             "incompatible": incompatible,
@@ -1576,6 +1744,282 @@ class CaptureStore:
             "structural_issues": {"json_failures": json_total, "tool_failures": tool_total},
             "quota_saved": self.get_savings_summary(),
             "sessions": self.get_session_summary(),
+        }
+
+    # --- Verified Workflow Split Breakdown & Live Verification Stats (Feature 2) ---
+    def get_workflow_breakdown(
+        self,
+        candidate_label: Optional[str] = None,
+        monthly_volume: int = 100_000,
+        split_config: Optional[Any] = None,
+        min_samples: Optional[int] = None,
+        min_parity_pct: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Aggregate captured traffic by deterministic workflow fingerprint for Verified Workflow Split."""
+        from quantserve.shadow.workflow_split import evaluate_workflow_eligibility, fingerprint_workflow
+
+        labels = self.list_candidate_labels()
+        non_baseline = [lbl for lbl in labels if lbl != SELF_BASELINE_LABEL]
+        active_label = (
+            candidate_label
+            if candidate_label
+            else (non_baseline[0] if non_baseline else (labels[0] if labels else None))
+        )
+
+        eff_min_samples = (
+            int(min_samples)
+            if min_samples is not None
+            else (int(getattr(split_config, "min_samples", 4)) if split_config is not None else 4)
+        )
+        eff_min_parity = (
+            float(min_parity_pct)
+            if min_parity_pct is not None
+            else (float(getattr(split_config, "min_parity_pct", 100.0)) if split_config is not None else 100.0)
+        )
+        rules_map = dict(getattr(split_config, "rules", {}) or {}) if split_config is not None else {}
+        split_enabled = bool(getattr(split_config, "enabled", False)) if split_config is not None else False
+        shadow_rate = float(getattr(split_config, "shadow_sample_rate", 0.05)) if split_config is not None else 0.05
+
+        with self._lock:
+            conn = self._ensure_read_conn()
+            cap_rows = [] if conn is None else conn.execute(
+                """
+                SELECT
+                    c.id, c.created_at, c.messages_json, c.tools_json, c.extra_params_json,
+                    c.workflow_id, c.workflow_name, c.primary_e2e_ms, c.primary_cost_usd,
+                    s.candidate_label, s.e2e_ms AS cand_e2e_ms, s.cost_usd AS cand_cost_usd,
+                    s.diff_status, s.failure_type, s.human_verdict,
+                    s.status AS cand_http_status, s.error AS cand_error,
+                    s.content AS cand_content, s.tool_calls_json AS cand_tool_calls_json
+                FROM captures c
+                LEFT JOIN shadow_results s ON s.capture_id = c.id
+                    AND (? IS NOT NULL AND s.candidate_label = ?)
+                ORDER BY c.created_at DESC
+                """,
+                (active_label, active_label),
+            ).fetchall()
+
+        total_captures = len(cap_rows)
+        buckets: Dict[str, Dict[str, Any]] = {}
+        backfill_updates: List[tuple[str, str, str]] = []
+
+        for r in cap_rows:
+            msgs = json.loads(r["messages_json"])
+            tools_val = json.loads(r["tools_json"]) if r["tools_json"] else None
+            extra_val = json.loads(r["extra_params_json"]) if r["extra_params_json"] else None
+            fp = fingerprint_workflow(msgs, tools=tools_val, extra_params=extra_val)
+            wf_id = r["workflow_id"] or fp.workflow_id
+            wf_name = r["workflow_name"] or fp.name
+            if not r["workflow_id"]:
+                backfill_updates.append((wf_id, wf_name, r["id"]))
+
+            b = buckets.setdefault(
+                wf_id,
+                {
+                    "workflow_id": wf_id,
+                    "name": wf_name,
+                    "contract": fp.contract,
+                    "tool_count": fp.tool_count,
+                    "phase": fp.phase,
+                    "total_requests": 0,
+                    "compared": 0,
+                    "matched": 0,
+                    "needs_review": 0,
+                    "diverged": 0,
+                    "errors": 0,
+                    "incompatible": 0,
+                    "p_costs": [],
+                    "c_costs": [],
+                    "p_ms": [],
+                    "c_ms": [],
+                    "sample_ids": [],
+                    "failure_types": {},
+                },
+            )
+            b["total_requests"] += 1
+            if len(b["sample_ids"]) < 5:
+                b["sample_ids"].append(r["id"])
+
+            if r["candidate_label"] is None:
+                continue
+            eff_status, eff_failure = _effective_diff(r)
+            if eff_status in {"untested", "pending", "queued"}:
+                continue
+            if eff_status == "incompatible":
+                b["incompatible"] += 1
+                b["failure_types"][eff_failure] = b["failure_types"].get(eff_failure, 0) + 1
+                continue
+            if eff_status == "error":
+                b["errors"] += 1
+                b["failure_types"][eff_failure] = b["failure_types"].get(eff_failure, 0) + 1
+                continue
+
+            b["compared"] += 1
+            if eff_status == "match":
+                b["matched"] += 1
+            elif eff_status == "needs_review":
+                b["needs_review"] += 1
+                b["failure_types"][eff_failure] = b["failure_types"].get(eff_failure, 0) + 1
+            else:
+                b["diverged"] += 1
+                b["failure_types"][eff_failure] = b["failure_types"].get(eff_failure, 0) + 1
+
+            b["p_costs"].append(float(r["primary_cost_usd"] or 0.0))
+            b["c_costs"].append(float(r["cand_cost_usd"] or 0.0))
+            if r["primary_e2e_ms"] is not None:
+                b["p_ms"].append(float(r["primary_e2e_ms"]))
+            if r["cand_e2e_ms"] is not None:
+                b["c_ms"].append(float(r["cand_e2e_ms"]))
+
+        if backfill_updates:
+            with self._lock:
+                self._conn.executemany(
+                    "UPDATE captures SET workflow_id = ?, workflow_name = ? WHERE id = ?",
+                    backfill_updates,
+                )
+                self._conn.commit()
+
+        workflows_out: List[Dict[str, Any]] = []
+        ready_count = 0
+        offloaded_count = 0
+        reverted_count = 0
+        ready_traffic_pct = 0.0
+        offloaded_traffic_pct = 0.0
+        ready_monthly_savings = 0.0
+        offloaded_monthly_savings = 0.0
+
+        for wf_id, b in buckets.items():
+            eligible, base_status, parity_pct = evaluate_workflow_eligibility(
+                compared=b["compared"],
+                matched=b["matched"],
+                needs_review=b["needs_review"],
+                diverged=b["diverged"],
+                errors=b["errors"],
+                incompatible=b["incompatible"],
+                min_samples=eff_min_samples,
+                min_parity_pct=eff_min_parity,
+            )
+            share_pct = round((b["total_requests"] / total_captures) * 100.0, 1) if total_captures else 0.0
+            wf_monthly_reqs = monthly_volume * (b["total_requests"] / total_captures) if total_captures else 0.0
+            avg_p_cost = (sum(b["p_costs"]) / len(b["p_costs"])) if b["p_costs"] else 0.0
+            avg_c_cost = (sum(b["c_costs"]) / len(b["c_costs"])) if b["c_costs"] else 0.0
+            est_p_mo = round(avg_p_cost * wf_monthly_reqs, 2)
+            est_c_mo = round(avg_c_cost * wf_monthly_reqs, 2)
+            est_savings = round(max(0.0, est_p_mo - est_c_mo), 2)
+            savings_pct = round(((est_p_mo - est_c_mo) / est_p_mo) * 100.0, 1) if est_p_mo > 0 else 0.0
+
+            rule = rules_map.get(wf_id)
+            rule_dict = rule.model_dump(mode="json") if (rule is not None and hasattr(rule, "model_dump")) else None
+            status = base_status
+            if rule is not None and getattr(rule, "auto_reverted_at", None) and not getattr(rule, "enabled", False):
+                status = "auto_reverted"
+                reverted_count += 1
+            elif split_enabled and rule is not None and getattr(rule, "enabled", False):
+                status = "offloaded"
+                offloaded_count += 1
+                offloaded_traffic_pct += share_pct
+                offloaded_monthly_savings += est_savings
+            elif eligible:
+                ready_count += 1
+                ready_traffic_pct += share_pct
+                ready_monthly_savings += est_savings
+
+            workflows_out.append(
+                {
+                    "workflow_id": wf_id,
+                    "name": b["name"],
+                    "contract": b["contract"],
+                    "tool_count": b["tool_count"],
+                    "phase": b["phase"],
+                    "total_requests": b["total_requests"],
+                    "traffic_share_pct": share_pct,
+                    "compared": b["compared"],
+                    "matched": b["matched"],
+                    "needs_review": b["needs_review"],
+                    "diverged": b["diverged"],
+                    "errors": b["errors"],
+                    "incompatible": b["incompatible"],
+                    "parity_pct": parity_pct,
+                    "eligible": eligible,
+                    "status": status,
+                    "est_primary_monthly_usd": est_p_mo,
+                    "est_candidate_monthly_usd": est_c_mo,
+                    "est_monthly_savings_usd": est_savings,
+                    "savings_pct": savings_pct,
+                    "p95_primary_ms": _p95(b["p_ms"]),
+                    "p95_candidate_ms": _p95(b["c_ms"]),
+                    "sample_ids": b["sample_ids"],
+                    "failure_types": b["failure_types"],
+                    "rule": rule_dict,
+                }
+            )
+
+        status_rank = {"offloaded": 0, "ready": 1, "auto_reverted": 2, "keep_on_primary": 3, "low_sample": 4}
+        workflows_out.sort(key=lambda w: (status_rank.get(w["status"], 9), -w["est_monthly_savings_usd"], -w["total_requests"]))
+
+        return {
+            "active_candidate": active_label,
+            "enabled": split_enabled,
+            "min_samples": eff_min_samples,
+            "min_parity_pct": eff_min_parity,
+            "shadow_sample_rate": shadow_rate,
+            "total_workflows": len(workflows_out),
+            "ready_count": ready_count,
+            "offloaded_count": offloaded_count,
+            "reverted_count": reverted_count,
+            "ready_traffic_pct": round(ready_traffic_pct, 1),
+            "offloaded_traffic_pct": round(offloaded_traffic_pct, 1),
+            "ready_monthly_savings_usd": round(ready_monthly_savings, 2),
+            "offloaded_monthly_savings_usd": round(offloaded_monthly_savings, 2),
+            "workflows": workflows_out,
+        }
+
+    def get_workflow_live_verify_stats(
+        self,
+        workflow_id: str,
+        candidate_label: str,
+        since_iso: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Count background `workflow-verify` shadow checks for one offloaded workflow (auto-revert monitor)."""
+        with self._lock:
+            conn = self._ensure_read_conn()
+            rows = [] if conn is None else conn.execute(
+                """
+                SELECT
+                    s.diff_status, s.failure_type, s.human_verdict,
+                    s.status AS cand_http_status, s.error AS cand_error,
+                    s.content AS cand_content, s.tool_calls_json AS cand_tool_calls_json
+                FROM shadow_results s
+                JOIN captures c ON c.id = s.capture_id
+                WHERE c.workflow_id = ?
+                  AND c.session_tag = 'workflow-verify'
+                  AND s.candidate_label = ?
+                  AND (? IS NULL OR c.created_at >= ?)
+                ORDER BY c.created_at DESC
+                LIMIT 50
+                """,
+                (workflow_id, candidate_label, since_iso, since_iso),
+            ).fetchall()
+
+        compared = 0
+        matched = 0
+        failures: List[str] = []
+        for r in rows:
+            eff_st, eff_ft = _effective_diff(r)
+            if eff_st in {"untested", "pending", "queued"}:
+                continue
+            compared += 1
+            if eff_st == "match":
+                matched += 1
+            else:
+                failures.append(eff_ft)
+
+        parity_pct = round((matched / compared) * 100.0, 1) if compared > 0 else 100.0
+        return {
+            "compared": compared,
+            "matched": matched,
+            "parity_pct": parity_pct,
+            "recent_failures": failures[:5],
         }
 
     def iter_captures_for_replay(

@@ -60,6 +60,11 @@ from quantserve.shadow.demo_data import load_demo_dataset
 from quantserve.shadow.judge import run_judge_on_ambiguous
 from quantserve.shadow.proxy import create_shadow_app
 from quantserve.shadow.replay import parse_uploaded_logs, replay_captures
+from quantserve.shadow.repo_scanner import (
+    run_codebase_scan_comparison,
+    scan_codebase,
+    serialize_scan_result,
+)
 from quantserve.shadow.store import CaptureStore
 from quantserve.workload.drift import WorkloadDriftDetector
 from quantserve.workload.fingerprint import WorkloadFingerprinter
@@ -309,6 +314,22 @@ def cmd_status(args: Any) -> int:
             load_demo_dataset(store)
         vol = getattr(args, "monthly_volume", None) or cfg.monthly_request_volume
         summary = store.get_summary(candidate_label=getattr(args, "candidate", None), monthly_volume=vol)
+        wf_ov = store.get_workflow_breakdown(
+            candidate_label=summary.get("active_candidate"),
+            monthly_volume=vol,
+            split_config=cfg.workflow_split,
+        )
+        summary["workflow_split"] = {
+            "enabled": wf_ov["enabled"],
+            "total_workflows": wf_ov["total_workflows"],
+            "ready_count": wf_ov["ready_count"],
+            "offloaded_count": wf_ov["offloaded_count"],
+            "reverted_count": wf_ov["reverted_count"],
+            "ready_traffic_pct": wf_ov["ready_traffic_pct"],
+            "offloaded_traffic_pct": wf_ov["offloaded_traffic_pct"],
+            "ready_monthly_savings_usd": wf_ov["ready_monthly_savings_usd"],
+            "offloaded_monthly_savings_usd": wf_ov["offloaded_monthly_savings_usd"],
+        }
     finally:
         store.close()
 
@@ -354,9 +375,17 @@ def cmd_status(args: Any) -> int:
             table.add_row("Database", db_label)
         hint = summary.get("db_hint") or "Pass --db <path> or --config <path> to point to another capture database."
         table.add_row("Hint", hint)
+    sb = summary.get("self_baseline")
+    if isinstance(sb, dict) and sb.get("compared", 0) > 0:
+        rel = f" · candidate is {sb['relative_parity_pct']}% of Primary ceiling" if sb.get("relative_parity_pct") is not None else ""
+        table.add_row("Primary A/A Baseline", f"{sb['parity_pct']}% ({sb['matched']}/{sb['compared']}){rel}")
+    elif summary.get("self_baseline_hint"):
+        table.add_row("A/A Tip", f"[dim]{summary['self_baseline_hint']}[/dim]")
     breakdown = f"matched={summary['matched']}"
     if summary.get("slow_matches", 0) > 0:
         breakdown += f" ({summary['slow_matches']} slow)"
+    if summary.get("needs_review", 0) > 0:
+        breakdown += f" · needs_review={summary['needs_review']}"
     breakdown += f" · diverged={summary['diverged']} · errors={summary['errors']}"
     if summary.get("incompatible", 0) > 0:
         breakdown += f" · incompatible={summary['incompatible']}"
@@ -381,6 +410,19 @@ def cmd_status(args: Any) -> int:
     if summary.get("primary_pricing_unknown"):
         note = summary.get("pricing_note") or f"Pricing unknown for {summary.get('observed_primary_model') or 'primary'} — set price in Configure or quantserve.yaml"
         table.add_row("Est. Monthly Savings", f"[yellow]{note}[/yellow]")
+    ws_ov = summary.get("workflow_split") or {}
+    if ws_ov.get("offloaded_count", 0) > 0:
+        table.add_row(
+            "Workflow Split",
+            f"[bold green]ACTIVE[/bold green] ({ws_ov['offloaded_count']}/{ws_ov['total_workflows']} workflows offloaded · "
+            f"{ws_ov['offloaded_traffic_pct']}% traffic · saves ${ws_ov['offloaded_monthly_savings_usd']:.2f}/mo)",
+        )
+    elif ws_ov.get("ready_count", 0) > 0:
+        table.add_row(
+            "Workflow Split",
+            f"[cyan]{ws_ov['ready_count']}/{ws_ov['total_workflows']} verified 100%-parity workflows ready[/cyan] "
+            f"({ws_ov['ready_traffic_pct']}% traffic · save ${ws_ov['ready_monthly_savings_usd']:.2f}/mo via `quantserve split --apply`)",
+        )
     else:
         cand_tag = " · candidate: local ($0)" if summary.get("candidate_is_local") else ""
         table.add_row(
@@ -517,6 +559,7 @@ def cmd_replay(args: Any) -> int:
                 store.insert_capture(
                     capture_id=row.get("id"),
                     session_tag="replay-import",
+                    session_id=row.get("session_id"),
                     primary_label=row["primary_model"],
                     primary_url="uploaded://logs",
                     primary_model=row["primary_model"],
@@ -536,7 +579,18 @@ def cmd_replay(args: Any) -> int:
                     primary_cost_usd=p_cost,
                 )
 
-        if getattr(args, "candidate_url", None) and getattr(args, "candidate_model", None):
+        is_self_baseline = bool(getattr(args, "self_baseline", False))
+        if is_self_baseline:
+            from quantserve.shadow.store import SELF_BASELINE_LABEL
+
+            cand = cfg.primary.model_copy(update={"label": getattr(args, "label", None) or SELF_BASELINE_LABEL})
+            if getattr(args, "candidate_url", None):
+                cand = cand.model_copy(update={"base_url": args.candidate_url})
+            if getattr(args, "candidate_model", None):
+                cand = cand.model_copy(update={"model": args.candidate_model})
+            if getattr(args, "api_key", None):
+                cand = cand.model_copy(update={"api_key": args.api_key})
+        elif getattr(args, "candidate_url", None) and getattr(args, "candidate_model", None):
             cand = EndpointTarget(
                 label=getattr(args, "label", None) or args.candidate_model,
                 base_url=args.candidate_url,
@@ -550,8 +604,8 @@ def cmd_replay(args: Any) -> int:
         else:
             raise ValueError("No candidate configured. Pass --candidate-url & --candidate-model or run `quantserve init`.")
 
-        only_diverged = bool(getattr(args, "only_diverged", False))
-        no_cache = bool(getattr(args, "no_cache", False))
+        only_diverged = False if is_self_baseline else bool(getattr(args, "only_diverged", False))
+        no_cache = True if is_self_baseline else bool(getattr(args, "no_cache", False))
         use_cache_override: Optional[bool] = False if no_cache else None
         is_machine_out = bool(getattr(args, "agent", False) or getattr(args, "json", False))
 
@@ -600,6 +654,250 @@ def cmd_replay(args: Any) -> int:
         f"({cache_note}) → "
         f"[bold]{s['verdict']}[/bold] ({s['parity_pct']}% parity, est. savings ${s['est_monthly_savings_usd']:,.2f}/mo)"
     )
+    return 0
+
+
+def cmd_scan(args: Any) -> int:
+    """Auto-scan a codebase for Mode 1 LLM traces/sessions ($0 Primary) & Mode 2 full-scale repo benchmarks."""
+    cfg_path = Path(args.config) if getattr(args, "config", None) else DEFAULT_CONFIG_PATH
+    cfg = load_shadow_config(cfg_path)
+    db_path = getattr(args, "db", None) or cfg.db_path
+
+    # Optional ad-hoc candidate override
+    extra_candidates: List[EndpointTarget] = []
+    if getattr(args, "candidate_url", None) and getattr(args, "candidate_model", None):
+        ad_hoc = EndpointTarget(
+            label=str(getattr(args, "label", None) or args.candidate_model),
+            base_url=str(args.candidate_url),
+            model=str(args.candidate_model),
+            api_key=getattr(args, "api_key", None),
+        )
+        extra_candidates.append(ad_hoc)
+
+    raw_cands = getattr(args, "candidates", None)
+    selected_cand_labels: List[str] | None = None
+    if raw_cands and str(raw_cands).strip().lower() != "all":
+        selected_cand_labels = [x.strip() for x in str(raw_cands).split(",") if x.strip()]
+    elif extra_candidates:
+        selected_cand_labels = [c.label for c in extra_candidates]
+
+    preview_candidates = list(cfg.candidates)
+    existing_lbls = {c.label for c in preview_candidates}
+    for ec in extra_candidates:
+        if ec.label not in existing_lbls:
+            preview_candidates.append(ec)
+            existing_lbls.add(ec.label)
+    if selected_cand_labels is not None:
+        want = set(selected_cand_labels)
+        preview_candidates = [c for c in preview_candidates if c.label in want or c.model in want]
+
+    max_rows_per_trace = max(0, int(getattr(args, "max_rows_per_trace", 25)))
+    scan_res = scan_codebase(
+        getattr(args, "path", "."),
+        primary=cfg.primary,
+        candidates=preview_candidates,
+        include_traces=not bool(getattr(args, "no_traces", False)),
+        include_agent_sessions=not bool(getattr(args, "no_agent_sessions", False)),
+        include_code=not bool(getattr(args, "no_code", False)),
+        max_files=max(1, int(getattr(args, "max_files", 24))),
+        max_git_commits=max(0, int(getattr(args, "max_commits", 6))),
+        max_rows_per_trace=max_rows_per_trace or None,
+    )
+
+    do_run = bool(getattr(args, "run", False))
+    do_import_traces = bool(getattr(args, "import_traces", False))
+    serialized = serialize_scan_result(scan_res, primary=cfg.primary, candidates=preview_candidates)
+
+    # Dry-run mode (default): zero LLM calls, show full inventory + cost estimate
+    if not do_run and not do_import_traces:
+        if getattr(args, "agent", False):
+            est = serialized["cost_estimate"]
+            compact = {
+                "repo": serialized["repo_name"],
+                "repo_root": serialized["repo_root"],
+                "scanned_files": serialized["scanned_files_count"],
+                "traces": [
+                    {"id": t["id"], "source": t["source"], "path": t["rel_path"], "rows": t["row_count"], "kb": round(t["size_bytes"] / 1024, 1)}
+                    for t in serialized["traces"]
+                ],
+                "tasks_count": len(serialized["tasks"]),
+                "task_categories": sorted({tk["category"] for tk in serialized["tasks"]}),
+                "est_primary_usd": est.get("primary", {}).get("total_cost_usd", 0.0),
+                "est_total_usd": est.get("total_estimated_usd", 0.0),
+            }
+            print(json.dumps(compact, separators=(",", ":")))
+            return 0
+        if getattr(args, "json", False):
+            print(json.dumps(serialized, indent=2))
+            return 0
+
+        console.print(
+            Panel(
+                f"[bold]{serialized['repo_name']}[/bold] ({serialized['repo_root']})\n"
+                f"Scanned [cyan]{serialized['scanned_files_count']}[/cyan] repo files · "
+                f"Mode 1 traces/sessions: [green]{len(serialized['traces'])}[/green] ($0 Primary) · "
+                f"Mode 2 full-scale repo tasks: [cyan]{len(serialized['tasks'])}[/cyan]",
+                title="QuantServe Codebase Auto-Scan (Dry Run — 0 API Calls Made)",
+                border_style="cyan",
+            )
+        )
+
+        if serialized["traces"]:
+            t_tbl = Table(title="Mode 1 · Discovered Traces & Coding-Agent Sessions ($0 Primary Cost)")
+            t_tbl.add_column("Source", style="bold green")
+            t_tbl.add_column("File / Session")
+            t_tbl.add_column("Rows", justify="right")
+            t_tbl.add_column("Size", justify="right")
+            t_tbl.add_column("Models")
+            for t in serialized["traces"][:20]:
+                t_tbl.add_row(
+                    t["source"],
+                    t["rel_path"],
+                    str(t["row_count"]),
+                    f"{t['size_bytes'] / 1024:.1f} KB",
+                    ", ".join(t["models"][:2]) or "—",
+                )
+            console.print(t_tbl)
+
+        if serialized["tasks"]:
+            k_tbl = Table(title="Mode 2 · Synthesized Full-Scale Codebase Tasks")
+            k_tbl.add_column("Category", style="bold cyan")
+            k_tbl.add_column("Source File / Commit")
+            k_tbl.add_column("Payload", justify="right")
+            k_tbl.add_column("Workflow")
+            for tk in serialized["tasks"][:25]:
+                k_tbl.add_row(
+                    tk["category"],
+                    tk["rel_path"],
+                    f"{tk['char_count']:,} chars (~{tk['estimated_prompt_tokens']:,} tok)",
+                    tk["workflow_name"],
+                )
+            console.print(k_tbl)
+
+        est = serialized["cost_estimate"]
+        c_tbl = Table(title="Estimated Pre-Run Cost (Before Calling Any Model)")
+        c_tbl.add_column("Role / Model", style="bold")
+        c_tbl.add_column("Pricing")
+        c_tbl.add_column("Traces Cost", justify="right")
+        c_tbl.add_column("Codebase Tasks", justify="right")
+        c_tbl.add_column("Total Est.", justify="right", style="bold green")
+        p_est = est.get("primary") or {}
+        c_tbl.add_row(
+            f"Primary · {p_est.get('model', cfg.primary.model)}",
+            str(p_est.get("pricing_source", "—")),
+            "$0.0000",
+            f"${float(p_est.get('tasks_cost_usd', 0.0)):.4f}",
+            f"${float(p_est.get('total_cost_usd', 0.0)):.4f}",
+        )
+        for ce in est.get("candidates") or []:
+            c_tbl.add_row(
+                f"Candidate · {ce['label']} ({ce['model']})",
+                str(ce.get("pricing_source", "—")),
+                f"${float(ce.get('traces_cost_usd', 0.0)):.4f}",
+                f"${float(ce.get('tasks_cost_usd', 0.0)):.4f}",
+                f"${float(ce.get('total_cost_usd', 0.0)):.4f}",
+            )
+        console.print(c_tbl)
+        console.print(
+            "[dim]Next steps:[/dim]\n"
+            "  • [bold]quantserve scan --import-traces[/bold]   → Import Mode 1 traces/sessions & replay ($0 Primary)\n"
+            "  • [bold]quantserve scan --run[/bold]             → Run full Mode 1 + Mode 2 multi-model comparison"
+        )
+        return 0
+
+    # Execution mode (--import-traces or --run)
+    sel_trace_ids = [t.id for t in scan_res["traces"]] if scan_res["traces"] else []
+    sel_task_ids = [tk.id for tk in scan_res["tasks"]] if (do_run and scan_res["tasks"]) else []
+
+    if not sel_trace_ids and not sel_task_ids:
+        msg = "No matching traces or codebase benchmark tasks found to execute."
+        if getattr(args, "json", False) or getattr(args, "agent", False):
+            print(json.dumps({"ok": False, "error": msg}))
+        else:
+            console.print(f"[yellow]{msg}[/yellow]")
+        return 1
+
+    est_primary_usd = float((serialized["cost_estimate"].get("primary") or {}).get("tasks_cost_usd", 0.0))
+    if do_run and sel_task_ids and est_primary_usd > 0 and not getattr(args, "yes", False):
+        if os.sys.stdin.isatty() and not (getattr(args, "json", False) or getattr(args, "agent", False)):
+            ans = input(
+                f"Estimated Primary spend for {len(sel_task_ids)} full-scale repo task(s) is ~${est_primary_usd:.4f}. Continue? [y/N]: "
+            ).strip().lower()
+            if ans not in {"y", "yes"}:
+                console.print("[yellow]Aborted before calling any upstream model.[/yellow]")
+                return 0
+
+    store = CaptureStore(db_path)
+    try:
+        run_res = asyncio.run(
+            run_codebase_scan_comparison(
+                store=store,
+                config=cfg,
+                scan_result=scan_res,
+                trace_ids=sel_trace_ids,
+                task_ids=sel_task_ids,
+                candidate_labels=selected_cand_labels,
+                extra_candidates=extra_candidates,
+                max_rows_per_trace=max_rows_per_trace,
+                include_self_baseline=bool(getattr(args, "self_baseline", False)),
+                use_cache=False if getattr(args, "no_cache", False) else None,
+            )
+        )
+    finally:
+        store.close()
+
+    if getattr(args, "agent", False):
+        compact = {
+            "ok": True,
+            "repo": run_res["repo_name"],
+            "trace_rows": run_res["imported_trace_rows"],
+            "tasks_captured": run_res["primary_captured"],
+            "primary_errors": len(run_res["primary_errors"]),
+            "comparisons": [
+                {
+                    "candidate": c["candidate"],
+                    "model": c["model"],
+                    "verdict": c["verdict"],
+                    "parity_pct": c["parity_pct"],
+                    "matched": c["matched"],
+                    "compared": c["compared"],
+                    "savings_usd": c["est_monthly_savings_usd"],
+                    "ready_workflows": c["ready_workflows"],
+                }
+                for c in run_res["comparisons"]
+            ],
+        }
+        print(json.dumps(compact, separators=(",", ":")))
+        return 0
+    if getattr(args, "json", False):
+        print(json.dumps(run_res, indent=2))
+        return 0
+
+    console.print(
+        f"[bold green]Codebase scan comparison complete[/bold green] ({run_res['repo_name']}): "
+        f"{run_res['imported_trace_rows']} trace row(s) imported · "
+        f"{run_res['primary_captured']}/{run_res['executed_tasks']} codebase task(s) captured."
+    )
+    if run_res["primary_errors"]:
+        console.print(f"[yellow]Primary errors ({len(run_res['primary_errors'])}): {run_res['primary_errors'][0]['error']}[/yellow]")
+    if run_res["comparisons"]:
+        cmp_tbl = Table(title="Multi-Model Comparison Results")
+        cmp_tbl.add_column("Candidate", style="bold cyan")
+        cmp_tbl.add_column("Model")
+        cmp_tbl.add_column("Parity", justify="right")
+        cmp_tbl.add_column("Verdict")
+        cmp_tbl.add_column("Est. Savings", justify="right", style="green")
+        cmp_tbl.add_column("Split Ready", justify="right")
+        for c in run_res["comparisons"]:
+            cmp_tbl.add_row(
+                c["candidate"],
+                c["model"],
+                f"{c['parity_pct']:.1f}% ({c['matched']}/{c['compared']})",
+                c["verdict"],
+                f"${c['est_monthly_savings_usd']:.2f}/mo",
+                str(c["ready_workflows"]),
+            )
+        console.print(cmp_tbl)
     return 0
 
 
@@ -747,6 +1045,181 @@ def cmd_judge(args: Any) -> int:
     if res["judged"] == 0 and res.get("reason"):
         console.print(f"[dim]{res['reason']}[/dim]")
     return 0 if res["regressions"] == 0 else 1
+
+
+def cmd_split(args: Any) -> int:
+    """Inspect or enable Verified Workflow Split (`quantserve split [--apply|--disable|--workflow wf_...]`)."""
+    from datetime import datetime, timezone
+    from quantserve.shadow.config import WorkflowSplitRule
+
+    cfg_path = Path(args.config) if getattr(args, "config", None) else DEFAULT_CONFIG_PATH
+    cfg = load_shadow_config(cfg_path)
+    db_path = getattr(args, "db", None) or cfg.db_path
+    vol = getattr(args, "monthly_volume", None) or cfg.monthly_request_volume
+    ws_cfg = cfg.workflow_split
+
+    if getattr(args, "min_samples", None) is not None:
+        ws_cfg.min_samples = max(1, int(args.min_samples))
+    if getattr(args, "min_parity", None) is not None:
+        ws_cfg.min_parity_pct = max(50.0, min(100.0, float(args.min_parity)))
+    if getattr(args, "shadow_rate", None) is not None:
+        ws_cfg.shadow_sample_rate = max(0.0, min(1.0, float(args.shadow_rate)))
+
+    store = CaptureStore(db_path)
+    try:
+        if getattr(args, "demo", False) and store.get_summary()["total_captures"] == 0:
+            load_demo_dataset(store)
+        cand_arg = getattr(args, "candidate", None)
+        breakdown = store.get_workflow_breakdown(
+            candidate_label=cand_arg,
+            monthly_volume=vol,
+            split_config=ws_cfg,
+        )
+        target_cand = breakdown.get("active_candidate") or (cfg.candidates[0].label if cfg.candidates else None)
+        applied = False
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        if getattr(args, "disable", False) and not getattr(args, "workflow", None):
+            ws_cfg.enabled = False
+            for r in ws_cfg.rules.values():
+                r.enabled = False
+            save_shadow_config(cfg, cfg_path)
+            applied = True
+        elif getattr(args, "workflow", None):
+            wf_id = str(args.workflow).strip()
+            wf_match = next((w for w in breakdown["workflows"] if w["workflow_id"] == wf_id), None)
+            if getattr(args, "disable", False):
+                if wf_id in ws_cfg.rules:
+                    ws_cfg.rules[wf_id].enabled = False
+                    ws_cfg.rules[wf_id].auto_reverted_at = None
+                    ws_cfg.rules[wf_id].auto_revert_reason = None
+            else:
+                if not target_cand:
+                    print("Error: No candidate available to offload workflow to.", file=os.sys.stderr)
+                    return 1
+                ws_cfg.rules[wf_id] = WorkflowSplitRule(
+                    workflow_id=wf_id,
+                    name=wf_match["name"] if wf_match else wf_id,
+                    candidate_label=target_cand,
+                    enabled=True,
+                    verified_parity_pct=float(wf_match["parity_pct"]) if wf_match else 100.0,
+                    verified_samples=int(wf_match["compared"]) if wf_match else 0,
+                    enabled_at=now_iso,
+                    auto_reverted_at=None,
+                    auto_revert_reason=None,
+                )
+            ws_cfg.enabled = any(r.enabled for r in ws_cfg.rules.values())
+            save_shadow_config(cfg, cfg_path)
+            applied = True
+        elif getattr(args, "apply", False):
+            if not target_cand:
+                print("Error: No candidate available to offload workflows to.", file=os.sys.stderr)
+                return 1
+            for wf in breakdown["workflows"]:
+                if wf["eligible"] or wf["status"] == "offloaded":
+                    ws_cfg.rules[wf["workflow_id"]] = WorkflowSplitRule(
+                        workflow_id=wf["workflow_id"],
+                        name=wf["name"],
+                        candidate_label=target_cand,
+                        enabled=True,
+                        verified_parity_pct=float(wf["parity_pct"]),
+                        verified_samples=int(wf["compared"]),
+                        enabled_at=now_iso,
+                        auto_reverted_at=None,
+                        auto_revert_reason=None,
+                    )
+            ws_cfg.enabled = any(r.enabled for r in ws_cfg.rules.values())
+            save_shadow_config(cfg, cfg_path)
+            applied = True
+
+        if applied:
+            breakdown = store.get_workflow_breakdown(
+                candidate_label=target_cand,
+                monthly_volume=vol,
+                split_config=ws_cfg,
+            )
+    finally:
+        store.close()
+
+    if getattr(args, "agent", False):
+        compact = {
+            "candidate": breakdown["active_candidate"],
+            "enabled": breakdown["enabled"],
+            "applied": applied,
+            "ready_count": breakdown["ready_count"],
+            "offloaded_count": breakdown["offloaded_count"],
+            "reverted_count": breakdown["reverted_count"],
+            "ready_traffic_pct": breakdown["ready_traffic_pct"],
+            "offloaded_traffic_pct": breakdown["offloaded_traffic_pct"],
+            "ready_monthly_savings_usd": breakdown["ready_monthly_savings_usd"],
+            "offloaded_monthly_savings_usd": breakdown["offloaded_monthly_savings_usd"],
+            "shadow_sample_rate": breakdown["shadow_sample_rate"],
+            "workflows": [
+                {
+                    "id": w["workflow_id"],
+                    "name": w["name"],
+                    "status": w["status"],
+                    "parity_pct": w["parity_pct"],
+                    "matched": w["matched"],
+                    "compared": w["compared"],
+                    "share_pct": w["traffic_share_pct"],
+                    "savings_usd": w["est_monthly_savings_usd"],
+                }
+                for w in breakdown["workflows"]
+            ],
+        }
+        print(json.dumps(compact, separators=(",", ":")))
+        return 0
+
+    if getattr(args, "json", False):
+        print(json.dumps({"applied": applied, **breakdown}, indent=2))
+        return 0
+
+    if not breakdown["workflows"]:
+        console.print("[dim]No captured workflows yet. Send live traffic or run `quantserve split --demo`.[/dim]")
+        return 0
+
+    tbl = Table(
+        title=(
+            f"QuantServe Verified Workflow Split ({breakdown['active_candidate'] or 'No candidate'} · "
+            f"shadow verify {int(round(breakdown['shadow_sample_rate'] * 100))}% · auto-revert ON)"
+        )
+    )
+    tbl.add_column("Workflow ID", style="bold cyan")
+    tbl.add_column("Workflow")
+    tbl.add_column("Parity", justify="right")
+    tbl.add_column("Traffic", justify="right")
+    tbl.add_column("Est. Savings", justify="right", style="green")
+    tbl.add_column("Status")
+    status_styles = {
+        "offloaded": "[bold green]⚡ OFFLOADED[/bold green]",
+        "ready": "[bold cyan]✓ READY TO OFFLOAD[/bold cyan]",
+        "auto_reverted": "[bold yellow]⚠ AUTO-REVERTED[/bold yellow]",
+        "keep_on_primary": "[dim]Keep on Primary[/dim]",
+        "low_sample": "[dim]Low sample[/dim]",
+    }
+    for w in breakdown["workflows"]:
+        tbl.add_row(
+            w["workflow_id"],
+            w["name"],
+            f"{w['parity_pct']:.1f}% ({w['matched']}/{w['compared']})",
+            f"{w['traffic_share_pct']:.1f}%",
+            f"${w['est_monthly_savings_usd']:.2f}/mo",
+            status_styles.get(w["status"], w["status"]),
+        )
+    console.print(tbl)
+    if breakdown["offloaded_count"] > 0:
+        console.print(
+            f"[bold green]⚡ Active:[/bold green] {breakdown['offloaded_count']} workflow(s) offloaded "
+            f"({breakdown['offloaded_traffic_pct']}% traffic · saves ${breakdown['offloaded_monthly_savings_usd']:.2f}/mo). "
+            f"Unseen prompt shapes stay on Primary."
+        )
+    elif breakdown["ready_count"] > 0:
+        console.print(
+            f"[bold cyan]Next step:[/bold cyan] Run [bold]quantserve split --apply[/bold] to safely offload "
+            f"{breakdown['ready_count']} verified 100%-parity workflow(s) and save ${breakdown['ready_monthly_savings_usd']:.2f}/mo."
+        )
+    return 0
 
 
 def cmd_task(args: Any) -> int:

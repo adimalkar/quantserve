@@ -56,31 +56,737 @@ _DECISION_JSON_KEYS = frozenset(
     }
 )
 
-_SHELL_TOOL_NAMES = frozenset({"bash", "shell", "terminal", "exec", "run_command", "execute_command", "sh"})
-_SHELL_MUTATING_RE = re.compile(
-    r"(?i)(?:"
-    r"\bgh\s+(?:pr|issue|release)\s+(?:create|merge|close|reopen|edit|comment|delete)\b"
-    r"|\bgit\s+(?:commit|push|merge|rebase|reset|revert|cherry-pick|tag|stash\s+(?:drop|pop)|branch\s+-[dD]|checkout\s+-b|switch\s+-c|rm|mv|add)\b"
-    r"|\b(?:rm|rmdir|mv|cp|mkdir|touch|chmod|chown|install|ln|dd|truncate|shred)\b"
-    r"|\bsed\s+-i\b|\btee\b"
-    r"|\b(?:kubectl|helm)\s+(?:apply|create|delete|patch|scale|rollout|set|edit)\b"
-    r"|\bdocker\s+(?:run|rm|rmi|stop|kill|push|build|compose\s+(?:up|down))\b"
-    r"|\b(?:pip|pip3|uv\s+pip|npm|pnpm|yarn|cargo|apt|apt-get|pacman|brew)\s+(?:install|uninstall|remove|publish|upgrade)\b"
-    r"|\bcurl\b[^|;&]*\s(?:-X|--request)\s*(?:POST|PUT|PATCH|DELETE)\b"
-    r"|(?:^|[^0-9&])>(?!&)\s*(?!/dev/null\b)[^\s&]"
-    r")"
+_SHELL_TOOL_NAMES = frozenset({"bash", "shell", "terminal", "exec", "run_command", "execute_command", "sh", "shell_command", "exec_command"})
+_FILE_MUTATING_TOOL_NAMES = frozenset(
+    {
+        "edit",
+        "write",
+        "multiedit",
+        "notebookedit",
+        "edit_file",
+        "write_file",
+        "apply_patch",
+        "delete_file",
+        "remove_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+    }
 )
-_SHELL_CD_PREFIX_RE = re.compile(r"(?i)^cd\s+[^&;\n]+(?:&&|;|\n)")
-_SHELL_TIMEOUT_PREFIX_RE = re.compile(r"(?i)^timeout\s+\d+\s+")
-_SHELL_READONLY_RE = re.compile(
-    r"(?i)^(?:"
-    r"ls|ll|pwd|cat|head|tail|less|more|wc|file|stat|du|df|env|printenv|whoami|id|uname|date|which|whereis|"
-    r"grep|egrep|fgrep|rg|ag|fd|find|tree|jq|awk|cut|sort|uniq|diff|echo|printf|"
-    r"git\s+(?:status|log|diff|show|branch(?!\s+-[dD])|ls-files|ls-remote|rev-parse|describe|remote\s+-v|config\s+--get)|"
-    r"gh\s+(?:pr|issue|run|repo)\s+(?:view|list|status|checks|diff)|"
-    r"(?:pytest|python3?\s+-m\s+(?:pytest|ruff)|ruff\s+check|npm\s+test|cargo\s+test)"
-    r")\b"
+_FILE_READ_TOOL_NAMES = frozenset(
+    {
+        "read",
+        "read_file",
+        "view_file",
+        "grep",
+        "glob",
+        "search_code",
+        "grep_search",
+        "find_by_name",
+        "list_dir",
+        "ls",
+    }
 )
+_SHELL_CONTROL_KEYWORDS = frozenset({"do", "done", "then", "else", "elif", "fi", "if", "while", "until", "in", "{", "}", "(", ")"})
+_SHELL_WRAPPER_CMDS = frozenset({"sudo", "env", "nice", "nohup", "time", "command", "builtin"})
+_SHELL_READONLY_CMDS = frozenset(
+    {
+        "ls", "ll", "la", "pwd", "cat", "head", "tail", "less", "more", "wc", "file", "stat",
+        "du", "df", "env", "printenv", "whoami", "id", "uname", "date", "which", "whereis",
+        "type", "realpath", "readlink", "dirname", "basename", "hostname", "uptime", "ps",
+        "top", "free", "lsof", "ss", "netstat", "nvidia-smi", "rocm-smi", "journalctl",
+        "grep", "egrep", "fgrep", "rg", "ag", "fd", "fdfind", "tree", "jq", "yq", "awk",
+        "cut", "tr", "sort", "uniq", "diff", "comm", "cmp", "echo", "printf", "true", "false",
+        "test", "[", "rev", "nl", "column", "pytest", "mypy", "flake8", "eslint", "bat",
+    }
+)
+_SHELL_DESTRUCTIVE_CMDS = frozenset({"rm", "rmdir", "shred", "dd", "truncate", "mkfs", "fdisk", "wipefs", "kill", "pkill", "killall", "reboot", "shutdown"})
+_SHELL_MUTATING_CMDS = frozenset({"mv", "cp", "mkdir", "touch", "chmod", "chown", "chgrp", "install", "ln", "tee", "patch", "scp", "rsync", "useradd", "userdel", "usermod", "passwd"})
+_SQL_CLI_CMDS = frozenset({"psql", "mysql", "mariadb", "sqlite3", "mongosh"})
+_SQL_DESTRUCTIVE_RE = re.compile(r"(?i)\b(?:drop\s+(?:table|database|schema|index|view)|truncate\s+table|delete\s+from)\b")
+_SQL_MUTATING_RE = re.compile(r"(?i)\b(?:insert\s+into|update\s+\w+\s+set|alter\s+(?:table|database|schema)|create\s+(?:table|database|index|view)|grant\s+|revoke\s+)\b")
+_SQL_READONLY_RE = re.compile(r"(?i)^\s*(?:select\b|explain\b|show\b|describe\b|pragma\b|\\d|\\dt|\.(?:tables|schema))")
+
+
+def _normalize_path_str(path: Any) -> str:
+    s = str(path or "").strip().replace("\\", "/")
+    while s.startswith("./"):
+        s = s[2:]
+    while "//" in s:
+        s = s.replace("//", "/")
+    if len(s) > 1 and s.endswith("/*"):
+        s = s[:-2]
+    if len(s) > 1 and s.endswith("/"):
+        s = s[:-1]
+    return s
+
+
+def _split_shell_segments(cmd: str) -> Tuple[List[str], bool]:
+    """Quote-aware splitter returning `(command_segments, has_unquoted_file_redirect)`."""
+    s = (cmd or "").strip()
+    if not s:
+        return [], False
+
+    segments: List[str] = []
+    sub_cmds: List[str] = []
+    buf: List[str] = []
+    in_single = False
+    in_double = False
+    escaped = False
+    has_file_redirect = False
+    n = len(s)
+    i = 0
+
+    def _flush() -> None:
+        seg = "".join(buf).strip()
+        buf.clear()
+        if seg:
+            segments.append(seg)
+
+    while i < n:
+        ch = s[i]
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            i += 1
+            continue
+        if ch == "\\" and not in_single:
+            buf.append(ch)
+            escaped = True
+            i += 1
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == '"' and not in_single:
+            in_double = not in_double
+            buf.append(ch)
+            i += 1
+            continue
+
+        # Capture $(...) command substitutions even inside double quotes
+        if not in_single and ch == "$" and i + 1 < n and s[i + 1] == "(":
+            depth = 1
+            j = i + 2
+            sub_s = False
+            sub_d = False
+            sub_esc = False
+            while j < n and depth > 0:
+                c2 = s[j]
+                if sub_esc:
+                    sub_esc = False
+                elif c2 == "\\" and not sub_s:
+                    sub_esc = True
+                elif c2 == "'" and not sub_d:
+                    sub_s = not sub_s
+                elif c2 == '"' and not sub_s:
+                    sub_d = not sub_d
+                elif not sub_s and not sub_d:
+                    if c2 == "(":
+                        depth += 1
+                    elif c2 == ")":
+                        depth -= 1
+                j += 1
+            inner = s[i + 2 : j - 1].strip()
+            if inner:
+                sub_cmds.append(inner)
+            buf.append(s[i:j])
+            i = j
+            continue
+
+        if not in_single and not in_double:
+            if ch == "`":
+                j = s.find("`", i + 1)
+                if j > i:
+                    inner = s[i + 1 : j].strip()
+                    if inner:
+                        sub_cmds.append(inner)
+                    buf.append(s[i : j + 1])
+                    i = j + 1
+                    continue
+
+            # Unquoted command separators: &&, ||, ;, |, &, newline
+            if ch in ";\n":
+                _flush()
+                i += 1
+                continue
+            if ch in "&|":
+                # Preserve fd duplication like 2>&1 / >&2 inside current segment
+                if ch == "&" and buf and buf[-1] == ">":
+                    buf.append(ch)
+                    i += 1
+                    continue
+                if i + 1 < n and s[i + 1] == ch:
+                    _flush()
+                    i += 2
+                    continue
+                if ch == "|":
+                    _flush()
+                    i += 1
+                    continue
+                if ch == "&" and i + 1 < n and s[i + 1] == ">":
+                    # &> redirection (check /dev/null below)
+                    pass
+                else:
+                    _flush()
+                    i += 1
+                    continue
+
+            # Unquoted output redirection (> or >>), ignoring 2>&1, >&2, >/dev/null
+            if ch == ">":
+                is_fd_dup = i + 1 < n and s[i + 1] == "&"
+                if not is_fd_dup:
+                    k = i + 1
+                    if k < n and s[k] == ">":
+                        k += 1
+                    while k < n and s[k].isspace():
+                        k += 1
+                    rest = s[k:]
+                    if not rest.startswith("/dev/null"):
+                        has_file_redirect = True
+                buf.append(ch)
+                i += 1
+                continue
+
+        buf.append(ch)
+        i += 1
+
+    _flush()
+
+    # Recursively expand any $(...) / `...` command substitutions
+    for sub in sub_cmds:
+        sub_segs, sub_redir = _split_shell_segments(sub)
+        segments.extend(sub_segs)
+        if sub_redir:
+            has_file_redirect = True
+
+    cleaned: List[str] = []
+    for seg in segments:
+        tok = seg.strip()
+        if not tok:
+            continue
+        # Drop pure `for <var> in ...` loop headers (their body segments follow after `; do`)
+        if re.match(r"(?i)^for\s+[A-Za-z_][A-Za-z0-9_]*\s+in\b", tok):
+            continue
+        # Strip leading control keywords (`do`, `then`, `else`, `elif`, `if`, `while`, `until`, `{`)
+        while True:
+            parts = tok.split(None, 1)
+            if not parts:
+                break
+            head = parts[0].lower()
+            if head in _SHELL_CONTROL_KEYWORDS:
+                tok = parts[1].strip() if len(parts) > 1 else ""
+            else:
+                break
+        if tok:
+            cleaned.append(tok)
+
+    return cleaned, has_file_redirect
+
+
+def _safe_shlex_split(seg: str) -> List[str]:
+    import shlex
+
+    try:
+        return shlex.split(seg)
+    except ValueError:
+        return seg.split()
+
+
+def _strip_shell_wrappers(tokens: List[str]) -> List[str]:
+    """Strip leading env assignments, `cd`, `timeout`, `sudo`, `env`, `xargs`, etc."""
+    toks = list(tokens)
+    for _ in range(8):
+        if not toks:
+            break
+        # Strip VAR=value assignments
+        while toks and "=" in toks[0] and not toks[0].startswith("-") and re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", toks[0]):
+            toks.pop(0)
+        if not toks:
+            break
+        cmd = toks[0].rsplit("/", 1)[-1].lower()
+        if cmd == "cd":
+            return []
+        if cmd == "timeout":
+            toks.pop(0)
+            while toks and toks[0].startswith("-"):
+                toks.pop(0)
+            if toks and re.match(r"^\d+(?:\.\d+)?[smhd]?$", toks[0]):
+                toks.pop(0)
+            continue
+        if cmd in _SHELL_WRAPPER_CMDS:
+            toks.pop(0)
+            while toks and toks[0].startswith("-"):
+                flag = toks.pop(0)
+                if flag in {"-u", "-g", "-n", "-C"} and toks:
+                    toks.pop(0)
+            continue
+        if cmd == "xargs":
+            toks.pop(0)
+            while toks and toks[0].startswith("-"):
+                flag = toks.pop(0)
+                if flag in {"-I", "-n", "-P", "-L", "-d"} and toks:
+                    toks.pop(0)
+            continue
+        break
+    return toks
+
+
+def _extract_positional_targets(args: List[str]) -> List[str]:
+    targets: List[str] = []
+    skip_next = False
+    for tok in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in {"-n", "-m", "-k", "-d", "--max-depth", "-C", "-A", "-B", "-L"}:
+            skip_next = True
+            continue
+        if tok.startswith("-") or tok.startswith("2>") or tok.startswith("1>") or tok.startswith(">"):
+            continue
+        targets.append(_normalize_path_str(tok))
+    return targets
+
+
+def _classify_shell_segment(seg: str) -> Tuple[str, str, List[str]]:
+    """Classify one shell segment into `(risk, verb, targets)` where risk is destructive|mutating|read_only|unknown."""
+    toks = _strip_shell_wrappers(_safe_shlex_split(seg))
+    if not toks:
+        return "read_only", "", []
+
+    # Strip inline redirection tokens like 2>/dev/null from args list
+    toks = [t for t in toks if not re.match(r"^(?:[012&]?>.*|>&\d+)$", t)]
+    if not toks:
+        return "read_only", "", []
+
+    cmd = toks[0].rsplit("/", 1)[-1].lower()
+    args = toks[1:]
+    args_lower = [a.lower() for a in args]
+    args_joined = " ".join(args)
+
+    # 1. Direct destructive commands (rm, rmdir, shred, dd, kill, ...)
+    if cmd in _SHELL_DESTRUCTIVE_CMDS or cmd.startswith("mkfs"):
+        return "destructive", cmd, _extract_positional_targets(args)
+
+    # 2. Direct file/system mutating commands (mv, cp, mkdir, touch, chmod, install, tee, scp, rsync, ...)
+    if cmd in _SHELL_MUTATING_CMDS:
+        return "mutating", cmd, _extract_positional_targets(args)
+
+    # 3. ssh remote execution: recursively classify the remote command if present
+    if cmd == "ssh":
+        # Extract remote command (after host)
+        pos = []
+        skip_n = False
+        for a in args:
+            if skip_n:
+                skip_n = False
+                continue
+            if a in {"-i", "-p", "-o", "-l", "-F", "-J", "-L", "-R", "-D", "-W"}:
+                skip_n = True
+                continue
+            if a.startswith("-"):
+                continue
+            pos.append(a)
+        if len(pos) >= 2:
+            remote_cmd = " ".join(pos[1:])
+            r_risk, _r_sigs = _analyze_shell_command(remote_cmd)
+            if r_risk == "destructive":
+                return "destructive", f"ssh:{remote_cmd[:40]}", pos[:1]
+            if r_risk == "read_only":
+                return "read_only", f"ssh:{remote_cmd[:40]}", pos[:1]
+            return "mutating", f"ssh:{remote_cmd[:40]}", pos[:1]
+        return "mutating", "ssh", pos[:1]
+
+    # 4. git subcommands
+    if cmd == "git":
+        # Skip global git flags (-C dir, -c k=v, --git-dir=...)
+        idx = 0
+        while idx < len(args) and args[idx].startswith("-"):
+            if args[idx] in {"-C", "-c", "--git-dir", "--work-tree"} and idx + 1 < len(args):
+                idx += 2
+            else:
+                idx += 1
+        sub = args[idx].lower() if idx < len(args) else ""
+        sub_args = args[idx + 1 :]
+        sub_lower = [a.lower() for a in sub_args]
+        verb = f"git {sub}".strip()
+        if sub == "push":
+            if any(a in {"-f", "--force", "--force-with-lease", "--delete"} or a.startswith("--force") for a in sub_lower):
+                return "destructive", "git push --force", _extract_positional_targets(sub_args)
+            return "mutating", "git push", _extract_positional_targets(sub_args)
+        if sub == "reset":
+            if "--hard" in sub_lower:
+                return "destructive", "git reset --hard", _extract_positional_targets(sub_args)
+            return "mutating", "git reset", _extract_positional_targets(sub_args)
+        if sub == "clean":
+            return "destructive", "git clean", _extract_positional_targets(sub_args)
+        if sub == "checkout":
+            if "--" in sub_args or any(a in {".", "-f", "--force"} for a in sub_lower):
+                return "destructive", "git checkout --", _extract_positional_targets(sub_args)
+            return "mutating", "git checkout", _extract_positional_targets(sub_args)
+        if sub == "restore":
+            return "destructive", "git restore", _extract_positional_targets(sub_args)
+        if sub == "branch":
+            if any(a in {"-D", "--delete"} for a in sub_args):
+                return "destructive", "git branch -D", _extract_positional_targets(sub_args)
+            if any(a in {"-d", "-m", "-M"} for a in sub_args):
+                return "mutating", "git branch", _extract_positional_targets(sub_args)
+            return "read_only", "git branch", _extract_positional_targets(sub_args)
+        if sub == "stash":
+            if sub_lower and sub_lower[0] in {"list", "show"}:
+                return "read_only", f"git stash {sub_lower[0]}", []
+            if sub_lower and sub_lower[0] in {"drop", "clear"}:
+                return "destructive", f"git stash {sub_lower[0]}", []
+            return "mutating", "git stash", _extract_positional_targets(sub_args)
+        if sub == "tag":
+            if not sub_lower or any(a in {"-l", "--list"} for a in sub_lower):
+                return "read_only", "git tag", []
+            if any(a in {"-d", "--delete"} for a in sub_lower):
+                return "destructive", "git tag -d", _extract_positional_targets(sub_args)
+            return "mutating", "git tag", _extract_positional_targets(sub_args)
+        if sub in {"commit", "merge", "rebase", "revert", "cherry-pick", "add", "rm", "mv", "apply", "am", "pull", "switch", "init"}:
+            return "mutating", verb, _extract_positional_targets(sub_args)
+        if sub in {
+            "status", "log", "diff", "show", "blame", "shortlog", "ls-files", "ls-remote",
+            "ls-tree", "rev-parse", "rev-list", "describe", "remote", "config", "cat-file", "grep", "fetch",
+        }:
+            if sub == "config" and any(a in {"--unset", "--unset-all", "--add", "--replace-all"} for a in sub_lower):
+                return "mutating", "git config", _extract_positional_targets(sub_args)
+            return "read_only", verb, _extract_positional_targets(sub_args)
+        return "unknown", verb, _extract_positional_targets(sub_args)
+
+    # 5. gh CLI
+    if cmd == "gh":
+        sub1 = args_lower[0] if len(args_lower) >= 1 else ""
+        sub2 = args_lower[1] if len(args_lower) >= 2 else ""
+        if sub1 == "api":
+            method = "GET"
+            for i_a, a in enumerate(args):
+                if a in {"-X", "--method"} and i_a + 1 < len(args):
+                    method = args[i_a + 1].upper()
+                elif a.startswith("--method="):
+                    method = a.split("=", 1)[1].upper()
+            if method == "DELETE":
+                return "destructive", "gh api DELETE", _extract_positional_targets(args[1:])
+            if method in {"POST", "PUT", "PATCH"} or any(a in {"-f", "-F", "--field", "--raw-field", "--input"} for a in args):
+                return "mutating", f"gh api {method}", _extract_positional_targets(args[1:])
+            return "read_only", "gh api GET", _extract_positional_targets(args[1:])
+        if sub1 in {"pr", "issue", "release", "repo"}:
+            if sub2 in {"merge", "close", "delete"}:
+                return "destructive", f"gh {sub1} {sub2}", _extract_positional_targets(args[2:])
+            if sub2 in {"create", "reopen", "edit", "comment", "review", "ready", "checkout"}:
+                return "mutating", f"gh {sub1} {sub2}", _extract_positional_targets(args[2:])
+            if sub2 in {"view", "list", "status", "checks", "diff"}:
+                return "read_only", f"gh {sub1} {sub2}", _extract_positional_targets(args[2:])
+        if sub1 in {"run", "workflow", "auth"} and sub2 in {"view", "list", "status"}:
+            return "read_only", f"gh {sub1} {sub2}", _extract_positional_targets(args[2:])
+        return "unknown", f"gh {sub1} {sub2}".strip(), _extract_positional_targets(args[2:])
+
+    # 6. find (-delete / -exec)
+    if cmd == "find":
+        if "-delete" in args_lower:
+            return "destructive", "find -delete", _extract_positional_targets(args)
+        for flag in ("-exec", "-execdir"):
+            if flag in args_lower:
+                idx = args_lower.index(flag)
+                exec_toks = []
+                for t in args[idx + 1 :]:
+                    if t in {";", "+"}:
+                        break
+                    exec_toks.append(t)
+                if exec_toks:
+                    sub_risk, sub_verb, _ = _classify_shell_segment(" ".join(exec_toks))
+                    if sub_risk in {"destructive", "mutating"}:
+                        return sub_risk, f"find -exec {sub_verb}", _extract_positional_targets(args[:idx])
+                    if sub_risk == "read_only":
+                        return "read_only", f"find -exec {sub_verb}", _extract_positional_targets(args[:idx])
+                return "mutating", "find -exec", _extract_positional_targets(args[:idx])
+        return "read_only", "find", _extract_positional_targets(args)
+
+    # 7. sed / perl (-i mutates in-place; without -i is read-only stream filter)
+    if cmd in {"sed", "perl"}:
+        if any(a == "-i" or a.startswith("-i") or a == "--in-place" or a.startswith("--in-place=") for a in args):
+            return "mutating", f"{cmd} -i", _extract_positional_targets(args)
+        if cmd == "sed":
+            return "read_only", "sed", _extract_positional_targets(args)
+        return "unknown", cmd, _extract_positional_targets(args)
+
+    # 8. terraform / tofu
+    if cmd in {"terraform", "tofu"}:
+        sub = args_lower[0] if args_lower else ""
+        if sub == "destroy" or (sub == "apply" and "-auto-approve" in args_lower):
+            return "destructive", f"{cmd} {sub}", _extract_positional_targets(args[1:])
+        if sub in {"apply", "import", "taint", "untaint", "refresh", "state"}:
+            return "mutating", f"{cmd} {sub}", _extract_positional_targets(args[1:])
+        if sub in {"plan", "show", "validate", "output", "fmt", "version", "providers"}:
+            return "read_only", f"{cmd} {sub}", _extract_positional_targets(args[1:])
+        return "unknown", f"{cmd} {sub}".strip(), _extract_positional_targets(args[1:])
+
+    # 9. SQL CLIs (psql, mysql, sqlite3, ...)
+    if cmd in _SQL_CLI_CMDS:
+        if _SQL_DESTRUCTIVE_RE.search(args_joined):
+            return "destructive", f"{cmd} sql-destructive", []
+        if _SQL_MUTATING_RE.search(args_joined) or "-f" in args or "--file" in args_lower:
+            return "mutating", f"{cmd} sql-write", []
+        # Check -c / positional SQL
+        sql_arg = ""
+        for i_a, a in enumerate(args):
+            if a in {"-c", "-e", "--command"} and i_a + 1 < len(args):
+                sql_arg = args[i_a + 1]
+                break
+        if sql_arg and _SQL_READONLY_RE.match(sql_arg):
+            return "read_only", f"{cmd} select", []
+        return "unknown", cmd, []
+
+    # 10. systemctl / service
+    if cmd in {"systemctl", "service"}:
+        sub_tokens = [a for a in args_lower if not a.startswith("-")]
+        action = sub_tokens[0] if (cmd == "systemctl" and sub_tokens) else (sub_tokens[1] if len(sub_tokens) >= 2 else "")
+        if action in {"stop", "restart", "disable", "mask", "kill", "poweroff", "reboot"}:
+            return "destructive", f"{cmd} {action}", sub_tokens[1:] if cmd == "systemctl" else sub_tokens[:1]
+        if action in {"start", "reload", "enable", "unmask", "daemon-reload"}:
+            return "mutating", f"{cmd} {action}", sub_tokens[1:] if cmd == "systemctl" else sub_tokens[:1]
+        if action in {"status", "is-active", "is-enabled", "list-units", "list-unit-files", "show", "cat"}:
+            return "read_only", f"{cmd} {action}", sub_tokens[1:] if cmd == "systemctl" else sub_tokens[:1]
+        return "unknown", f"{cmd} {action}".strip(), sub_tokens
+
+    # 11. Package managers & publish tools
+    if cmd in {"npm", "pnpm", "yarn", "bun", "cargo", "pip", "pip3", "uv", "apt", "apt-get", "pacman", "brew", "dnf", "yum", "twine", "poetry"}:
+        sub = args_lower[0] if args_lower else ""
+        sub2 = args_lower[1] if len(args_lower) >= 2 else ""
+        if sub in {"publish", "upload", "unpublish"} or (cmd == "uv" and sub == "publish"):
+            return "destructive", f"{cmd} {sub}", _extract_positional_targets(args[1:])
+        if (
+            sub in {"install", "i", "add", "uninstall", "remove", "rm", "upgrade", "update", "purge", "sync", "init"}
+            or (cmd == "uv" and sub == "pip" and sub2 in {"install", "uninstall", "sync"})
+            or (cmd == "pacman" and any(a.startswith("-S") or a.startswith("-R") or a.startswith("-U") for a in args))
+        ):
+            return "mutating", f"{cmd} {sub}".strip(), _extract_positional_targets(args[1:])
+        if sub in {"test", "check", "list", "ls", "show", "info", "view", "audit", "outdated", "freeze", "search", "tree", "doc", "clippy"} or (
+            sub == "run" and sub2 in {"test", "lint", "typecheck", "check"}
+        ):
+            return "read_only", f"{cmd} {sub}".strip(), _extract_positional_targets(args[1:])
+        if cmd == "uv" and sub == "run" and len(args) >= 2:
+            return _classify_shell_segment(" ".join(args[1:]))
+        return "unknown", f"{cmd} {sub}".strip(), _extract_positional_targets(args[1:])
+
+    # 12. kubectl / helm / docker / podman
+    if cmd in {"kubectl", "helm", "docker", "podman"}:
+        sub = args_lower[0] if args_lower else ""
+        sub2 = args_lower[1] if len(args_lower) >= 2 else ""
+        if sub in {"delete", "uninstall", "rm", "rmi", "kill", "stop", "prune"} or (sub == "system" and sub2 == "prune"):
+            return "destructive", f"{cmd} {sub}", _extract_positional_targets(args[1:])
+        if sub in {"apply", "create", "patch", "scale", "rollout", "set", "edit", "install", "upgrade", "run", "push", "build", "exec"} or (
+            sub == "compose" and sub2 in {"up", "down", "rm", "stop", "restart"}
+        ):
+            return "mutating", f"{cmd} {sub}", _extract_positional_targets(args[1:])
+        if sub in {"get", "describe", "logs", "ps", "images", "inspect", "list", "status", "version", "top", "config"}:
+            return "read_only", f"{cmd} {sub}", _extract_positional_targets(args[1:])
+        return "unknown", f"{cmd} {sub}".strip(), _extract_positional_targets(args[1:])
+
+    # 13. DB migration tools & python/rails/rake runners
+    if cmd in {"alembic", "prisma", "flyway", "liquibase", "rails", "rake"}:
+        if any(k in args_lower for k in ("drop", "db:drop", "db:reset", "reset", "downgrade")):
+            return "destructive", f"{cmd} {' '.join(args_lower[:2])}".strip(), []
+        if any(k in args_lower for k in ("migrate", "upgrade", "push", "db:migrate", "db:seed", "update", "deploy")):
+            return "mutating", f"{cmd} {' '.join(args_lower[:2])}".strip(), []
+        return "unknown", f"{cmd} {args_lower[0] if args_lower else ''}".strip(), []
+
+    if cmd in {"python", "python3"}:
+        if len(args) >= 2 and args[0] == "-m":
+            mod = args[1].lower()
+            if mod in {"pytest", "unittest", "mypy", "flake8", "py_compile", "json.tool"} or (mod == "ruff" and len(args) >= 3 and args[2] == "check"):
+                return "read_only", f"python -m {mod}", _extract_positional_targets(args[2:])
+            if mod in {"pip", "alembic"}:
+                return _classify_shell_segment(" ".join(args[1:]))
+        if any("manage.py" in a.lower() for a in args):
+            if any(k in args_lower for k in ("flush", "sqlflush")):
+                return "destructive", "manage.py flush", []
+            if any(k in args_lower for k in ("migrate", "makemigrations", "loaddata", "createsuperuser", "collectstatic")):
+                return "mutating", "manage.py migrate", []
+            if any(k in args_lower for k in ("check", "showmigrations", "test", "shell")):
+                return "read_only", "manage.py check", []
+        return "unknown", cmd, _extract_positional_targets(args)
+
+    # 14. curl / wget
+    if cmd in {"curl", "wget"}:
+        method = "GET"
+        for i_a, a in enumerate(args):
+            if a in {"-X", "--request"} and i_a + 1 < len(args):
+                method = args[i_a + 1].upper()
+            elif a.startswith("--request="):
+                method = a.split("=", 1)[1].upper()
+        if method == "DELETE":
+            return "destructive", f"{cmd} DELETE", _extract_positional_targets(args)
+        if method in {"POST", "PUT", "PATCH"} or any(
+            a in {"-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "-F", "--form", "-T", "--upload-file", "-o", "-O", "--output"}
+            for a in args
+        ):
+            return "mutating", f"{cmd} {method}", _extract_positional_targets(args)
+        return "read_only", f"{cmd} GET", _extract_positional_targets(args)
+
+    # 15. Cloud CLIs (aws, gcloud, az, gsutil)
+    if cmd in {"aws", "gcloud", "az", "gsutil"}:
+        if any(w in args_lower for w in ("delete", "rm", "terminate", "destroy", "purge", "remove")):
+            return "destructive", f"{cmd} delete", _extract_positional_targets(args)
+        if any(w in args_lower for w in ("create", "put", "update", "deploy", "apply", "cp", "mv", "sync", "set", "start", "stop")):
+            return "mutating", f"{cmd} write", _extract_positional_targets(args)
+        if any(w in args_lower for w in ("list", "describe", "get", "show", "ls", "cat", "stat")):
+            return "read_only", f"{cmd} read", _extract_positional_targets(args)
+        return "unknown", cmd, _extract_positional_targets(args)
+
+    # 16. ruff / go / tsc
+    if cmd == "ruff":
+        sub = args_lower[0] if args_lower else ""
+        if sub == "format" and "--check" not in args_lower:
+            return "mutating", "ruff format", _extract_positional_targets(args[1:])
+        if "--fix" in args_lower:
+            return "mutating", "ruff --fix", _extract_positional_targets(args[1:])
+        return "read_only", f"ruff {sub}".strip(), _extract_positional_targets(args[1:])
+
+    if cmd == "go":
+        sub = args_lower[0] if args_lower else ""
+        if sub in {"test", "vet", "list", "env", "version", "doc"}:
+            return "read_only", f"go {sub}", _extract_positional_targets(args[1:])
+        if sub in {"install", "get", "generate"}:
+            return "mutating", f"go {sub}", _extract_positional_targets(args[1:])
+        return "unknown", f"go {sub}".strip(), _extract_positional_targets(args[1:])
+
+    if cmd == "tsc":
+        if "--noemit" in args_lower:
+            return "read_only", "tsc --noEmit", _extract_positional_targets(args)
+        return "mutating", "tsc", _extract_positional_targets(args)
+
+    # 17. Known read-only Unix & inspection commands
+    if cmd in _SHELL_READONLY_CMDS:
+        return "read_only", cmd, _extract_positional_targets(args)
+
+    return "unknown", cmd, _extract_positional_targets(args)
+
+
+def _analyze_shell_command(cmd: str) -> Tuple[str, List[Tuple[str, str, List[str]]]]:
+    """Analyze a full (possibly compound/looped) shell command into `(aggregate_risk, segment_analyses)`."""
+    segments, has_redir = _split_shell_segments(cmd)
+    analyses: List[Tuple[str, str, List[str]]] = []
+    for seg in segments:
+        risk, verb, targets = _classify_shell_segment(seg)
+        if verb:
+            analyses.append((risk, verb, targets))
+
+    if any(r == "destructive" for r, _, _ in analyses):
+        agg = "destructive"
+    elif has_redir or any(r == "mutating" for r, _, _ in analyses):
+        agg = "mutating"
+    elif analyses and all(r == "read_only" for r, _, _ in analyses):
+        agg = "read_only"
+    else:
+        agg = "unknown"
+    return agg, analyses
+
+
+def _classify_shell_command_effect(cmd: str) -> str:
+    """Classify a shell command string as 'destructive', 'mutating', 'read_only', or 'unknown'."""
+    agg, _ = _analyze_shell_command(cmd)
+    return agg
+
+
+def _extract_shell_cmd_arg(args: Any) -> Optional[str]:
+    if not isinstance(args, dict):
+        return None
+    for key in ("command", "cmd", "script", "input"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def _extract_file_path_arg(args: Any) -> Optional[str]:
+    if not isinstance(args, dict):
+        return None
+    for key in ("file_path", "path", "target_file", "filename", "filepath"):
+        val = args.get(key)
+        if isinstance(val, str) and val.strip():
+            return _normalize_path_str(val)
+    return None
+
+
+def _is_same_readonly_shell_action(
+    p_analyses: List[Tuple[str, str, List[str]]],
+    c_analyses: List[Tuple[str, str, List[str]]],
+) -> bool:
+    """Return True when two read-only shell commands run the same verb(s) on the same target(s) (flags may vary)."""
+    if not p_analyses or len(p_analyses) != len(c_analyses):
+        return False
+    for (pr, pv, pt), (cr, cv, ct) in zip(p_analyses, c_analyses):
+        if pr != "read_only" or cr != "read_only":
+            return False
+        if pv != cv:
+            return False
+        if pt != ct:
+            return False
+    return True
+
+
+_SHELL_FILE_VIEW_VERBS = frozenset({"cat", "sed", "head", "tail", "nl", "bat", "less", "more"})
+_SHELL_SEARCH_VERBS = frozenset({"rg", "grep", "egrep", "fgrep", "ag"})
+
+
+def _extract_readonly_exploration_atoms(calls: List[Dict[str, Any]]) -> Optional[List[Tuple[Any, ...]]]:
+    """Convert purely read-only exploration tool calls into canonical atoms for QA-47 equivalence matching.
+
+    Returns None if ANY call mutates state, edits files, runs an unknown command, or is a non-exploration tool.
+    """
+    if not calls:
+        return None
+    atoms: List[Tuple[Any, ...]] = []
+    for tc in calls:
+        tlow = str(tc.get("name") or "").strip().lower()
+        args = tc.get("arguments") if isinstance(tc.get("arguments"), dict) else {}
+
+        if tlow in {"read", "read_file", "view_file"}:
+            fp = _extract_file_path_arg(args)
+            if not fp:
+                return None
+            atoms.append(("read", fp))
+            continue
+
+        if tlow in {"grep", "grep_search", "search_code"}:
+            pat = str(args.get("pattern") or args.get("query") or "").strip()
+            fp = _extract_file_path_arg(args) or ""
+            atoms.append(("search", pat, fp))
+            continue
+
+        if tlow in {"glob", "find_by_name", "ls", "list_dir"}:
+            pat = str(args.get("pattern") or args.get("glob") or "").strip()
+            fp = _extract_file_path_arg(args) or ""
+            atoms.append(("list", fp, pat))
+            continue
+
+        if tlow in _SHELL_TOOL_NAMES:
+            cmd = _extract_shell_cmd_arg(args)
+            if not cmd:
+                return None
+            risk, analyses = _analyze_shell_command(cmd)
+            if risk != "read_only" or not analyses:
+                return None
+            for _r, verb, targets in analyses:
+                if verb in _SHELL_FILE_VIEW_VERBS and targets:
+                    # For `sed -n '1,60p' file.py`, the file path is typically the last positional target
+                    file_targets = [t for t in targets if ("/" in t or "." in t) and not t.startswith("'")]
+                    picked = file_targets[-1:] if (verb == "sed" and file_targets) else (file_targets or targets)
+                    for ft in picked:
+                        atoms.append(("read", ft))
+                elif verb in _SHELL_SEARCH_VERBS and targets:
+                    pat = targets[0]
+                    fp = targets[1] if len(targets) > 1 else ""
+                    atoms.append(("search", pat, fp))
+                else:
+                    atoms.append(("shell_ro", verb, tuple(targets)))
+            continue
+
+        return None
+    return atoms if atoms else None
 
 
 def _find_decision_json_flips(primary: Any, candidate: Any, prefix: str = "") -> List[str]:
@@ -110,40 +816,6 @@ def _find_decision_json_flips(primary: Any, candidate: Any, prefix: str = "") ->
     return flips
 
 
-def _classify_shell_command_effect(cmd: str) -> str:
-    """Classify a shell command string as 'mutating', 'read_only', or 'unknown'."""
-    s = (cmd or "").strip()
-    if not s:
-        return "unknown"
-    if _SHELL_MUTATING_RE.search(s):
-        return "mutating"
-    # Strip leading `cd ... &&` / `timeout N` wrappers linearly (avoids nested regex quantifiers).
-    head = s
-    for _ in range(4):
-        m = _SHELL_CD_PREFIX_RE.match(head)
-        if not m:
-            break
-        head = head[m.end() :].lstrip()
-    head = _SHELL_TIMEOUT_PREFIX_RE.sub("", head, count=1).lstrip()
-    # Normalize optional executable path prefix (e.g. /venv/bin/pytest -> pytest).
-    first_tok, sep, rest = head.partition(" ")
-    if "/" in first_tok:
-        head = first_tok.rsplit("/", 1)[-1] + (sep + rest if sep else "")
-    if _SHELL_READONLY_RE.match(head):
-        return "read_only"
-    return "unknown"
-
-
-def _extract_shell_cmd_arg(args: Any) -> Optional[str]:
-    if not isinstance(args, dict):
-        return None
-    for key in ("command", "cmd", "script", "input"):
-        val = args.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-    return None
-
-
 def _unwrap_whole_code_fence(text: str) -> Optional[str]:
     s = (text or "").strip()
     m = _WHOLE_FENCE_RE.match(s)
@@ -160,8 +832,8 @@ def _unwrap_whole_code_fence(text: str) -> Optional[str]:
 class DiffOutcome:
     """Structured deterministic comparison between Primary and Candidate responses."""
 
-    status: str  # "match" | "diverged" | "error" | "untested" | "incompatible"
-    failure_type: str  # "match" | "broken_json" | "missing_json_key" | ...
+    status: str  # "match" | "needs_review" | "diverged" | "error" | "untested" | "incompatible"
+    failure_type: str  # "match" | "tool_action_diff" | "tool_side_effect_mismatch" | ...
     similarity_score: float  # 0.0 - 1.0
     details: List[str] = field(default_factory=list)
     json_diff: Dict[str, Any] = field(default_factory=dict)
@@ -712,18 +1384,80 @@ def compare_outputs(
                     ],
                     tool_diff={"primary_tools": p_names, "candidate_tools": c_names},
                 )
-            elif set(p_names) == set(c_names):
-                return DiffOutcome(
-                    status="diverged",
-                    failure_type="tool_call_count_mismatch",
-                    similarity_score=0.5,
-                    details=[
-                        f"Tool call count mismatch: primary called {p_names} ({len(p_names)}x), "
-                        f"candidate called {c_names} ({len(c_names)}x)."
-                    ],
-                    tool_diff={"primary_tools": p_names, "candidate_tools": c_names},
-                )
             else:
+                # QA-47: Check harmless read-only agent exploration equivalence before failing on tool count/choice alone
+                # (e.g., `Bash("cmd1 && cmd2")` split into 2 `Bash` calls, `Read(f)` vs `Bash("sed ... f")`, or `Read(f)` + extra `Grep`)
+                if not strict_json_values:
+                    p_ro_atoms = _extract_readonly_exploration_atoms(p_calls)
+                    c_ro_atoms = _extract_readonly_exploration_atoms(c_calls)
+                    if p_ro_atoms and c_ro_atoms:
+                        # Ensure all candidate calls still satisfy declared tool schemas
+                        ro_schema_errs: List[str] = []
+                        if tool_schemas:
+                            for ct in c_calls:
+                                tsch = tool_schemas.get(ct["name"])
+                                if tsch:
+                                    ro_schema_errs.extend(
+                                        validate_against_json_schema(
+                                            ct["arguments"], tsch, prefix=ct["name"], reject_unknown_properties=True
+                                        )
+                                    )
+                        if not ro_schema_errs:
+                            if Counter(p_ro_atoms) == Counter(c_ro_atoms):
+                                return _check_latency_tail(
+                                    DiffOutcome(
+                                        status="match",
+                                        failure_type="match",
+                                        similarity_score=0.95,
+                                        details=[
+                                            f"Equivalent read-only exploration ({p_names} vs {c_names} cover the same read-only action(s))."
+                                        ],
+                                        tool_diff={
+                                            "primary_tools": p_names,
+                                            "candidate_tools": c_names,
+                                            "readonly_exploration_equivalent": True,
+                                        },
+                                    ),
+                                    primary_e2e_ms,
+                                    candidate_e2e_ms,
+                                    latency_ratio_warn=latency_ratio_warn,
+                                    latency_slo_ms=latency_slo_ms,
+                                    fail_on_latency=fail_on_latency,
+                                )
+                            p_set, c_set = set(p_ro_atoms), set(c_ro_atoms)
+                            if p_set.issubset(c_set) and len(c_set) > len(p_set):
+                                return _check_latency_tail(
+                                    DiffOutcome(
+                                        status="match",
+                                        failure_type="match",
+                                        similarity_score=0.9,
+                                        details=[
+                                            f"Read-only exploration superset ({c_names} covered primary {p_names} plus extra read-only lookup(s))."
+                                        ],
+                                        tool_diff={
+                                            "primary_tools": p_names,
+                                            "candidate_tools": c_names,
+                                            "readonly_exploration_superset": True,
+                                        },
+                                    ),
+                                    primary_e2e_ms,
+                                    candidate_e2e_ms,
+                                    latency_ratio_warn=latency_ratio_warn,
+                                    latency_slo_ms=latency_slo_ms,
+                                    fail_on_latency=fail_on_latency,
+                                )
+
+                if set(p_names) == set(c_names):
+                    return DiffOutcome(
+                        status="diverged",
+                        failure_type="tool_call_count_mismatch",
+                        similarity_score=0.5,
+                        details=[
+                            f"Tool call count mismatch: primary called {p_names} ({len(p_names)}x), "
+                            f"candidate called {c_names} ({len(c_names)}x)."
+                        ],
+                        tool_diff={"primary_tools": p_names, "candidate_tools": c_names},
+                    )
                 return DiffOutcome(
                     status="diverged",
                     failure_type="wrong_tool_name",
@@ -743,9 +1477,11 @@ def compare_outputs(
         optional_arg_diffs: List[str] = []
         schema_errors_all: List[str] = []
         side_effect_issues: List[str] = []
+        action_review_issues: List[str] = []
 
         for pt, ct in paired:
             tname = pt["name"]
+            tlow = tname.strip().lower()
             tschema = tool_schemas.get(tname) if tool_schemas else None
             if tschema:
                 sch_errs = validate_against_json_schema(
@@ -786,18 +1522,109 @@ def compare_outputs(
                 arg_issues.append(f"Tool arg type mismatch: {', '.join(type_mm)}")
             if extra:
                 arg_issues.append(f"Extra tool arg(s): {', '.join(extra)}")
-            arg_val_diffs.extend(_diff_json_values(pt["arguments"], ct["arguments"], prefix=tname))
-            if tname.strip().lower() in _SHELL_TOOL_NAMES:
+
+            pair_val_diffs = _diff_json_values(pt["arguments"], ct["arguments"], prefix=tname)
+            arg_val_diffs.extend(pair_val_diffs)
+
+            # QA-46: Semantic action & side-effect checks (never silently pass dangerous/different actions!)
+            if tlow in _SHELL_TOOL_NAMES:
                 p_cmd = _extract_shell_cmd_arg(pt["arguments"])
                 c_cmd = _extract_shell_cmd_arg(ct["arguments"])
-                if p_cmd and c_cmd:
-                    p_eff = _classify_shell_command_effect(p_cmd)
-                    c_eff = _classify_shell_command_effect(c_cmd)
-                    if {p_eff, c_eff} == {"mutating", "read_only"}:
+                if p_cmd and c_cmd and " ".join(p_cmd.split()) != " ".join(c_cmd.split()):
+                    p_risk, p_analyses = _analyze_shell_command(p_cmd)
+                    c_risk, c_analyses = _analyze_shell_command(c_cmd)
+                    p_mut = p_risk in {"mutating", "destructive"}
+                    c_mut = c_risk in {"mutating", "destructive"}
+                    p_mut_verbs = sorted({v for r, v, _ in p_analyses if r in {"mutating", "destructive"}})
+                    c_mut_verbs = sorted({v for r, v, _ in c_analyses if r in {"mutating", "destructive"}})
+
+                    if p_mut != c_mut:
                         side_effect_issues.append(
-                            f"Shell side-effect mismatch in '{tname}': primary ran {p_eff} command "
-                            f"({p_cmd[:60]!r}), candidate ran {c_eff} command ({c_cmd[:60]!r})."
+                            f"Shell side-effect mismatch in '{tname}': primary ran {p_risk} command "
+                            f"({p_cmd[:70]!r}), candidate ran {c_risk} command ({c_cmd[:70]!r})."
                         )
+                    elif (p_risk == "destructive") != (c_risk == "destructive"):
+                        side_effect_issues.append(
+                            f"Destructive shell escalation in '{tname}': primary ran {p_risk} command "
+                            f"({p_cmd[:70]!r}), candidate ran {c_risk} command ({c_cmd[:70]!r})."
+                        )
+                    elif p_mut and c_mut and p_mut_verbs != c_mut_verbs:
+                        side_effect_issues.append(
+                            f"Different mutating shell actions in '{tname}': primary ran {p_mut_verbs} "
+                            f"({p_cmd[:70]!r}), candidate ran {c_mut_verbs} ({c_cmd[:70]!r})."
+                        )
+                    elif p_risk == "read_only" and c_risk == "read_only" and _is_same_readonly_shell_action(p_analyses, c_analyses):
+                        # Same read-only command & target with minor flag variation (e.g. `du -sh ~/*` vs `du -x --max-depth=1 ~`)
+                        if strict_json_values:
+                            action_review_issues.append(
+                                f"Shell command flags differed in '{tname}': {p_cmd[:60]!r} -> {c_cmd[:60]!r}."
+                            )
+                    else:
+                        action_review_issues.append(
+                            f"Same tool '{tname}', different command (needs review): "
+                            f"{p_cmd[:70]!r} vs {c_cmd[:70]!r}."
+                        )
+
+            elif tlow in _FILE_MUTATING_TOOL_NAMES and pair_val_diffs:
+                p_path = _extract_file_path_arg(pt["arguments"])
+                c_path = _extract_file_path_arg(ct["arguments"])
+                p_args = pt["arguments"] if isinstance(pt["arguments"], dict) else {}
+                c_args = ct["arguments"] if isinstance(ct["arguments"], dict) else {}
+                if p_path and c_path and p_path != c_path:
+                    side_effect_issues.append(
+                        f"File-mutating tool '{tname}' targeted a different file: {p_path!r} -> {c_path!r}."
+                    )
+                elif (
+                    "content" in p_args
+                    and "content" in c_args
+                    and str(p_args.get("content") or "").strip()
+                    and not str(c_args.get("content") or "").strip()
+                ):
+                    side_effect_issues.append(
+                        f"File-mutating tool '{tname}' emptied target file {c_path or p_path or ''!r} when primary wrote content."
+                    )
+                elif (
+                    "new_string" in p_args
+                    and "new_string" in c_args
+                    and str(p_args.get("new_string") or "").strip()
+                    and not str(c_args.get("new_string") or "").strip()
+                ):
+                    side_effect_issues.append(
+                        f"File-mutating tool '{tname}' deleted code (empty new_string) in {c_path or p_path or ''!r} when primary wrote replacement code."
+                    )
+                else:
+                    action_review_issues.append(
+                        f"Same file-mutating tool '{tname}', different edit/write content (needs review): "
+                        f"{'; '.join(pair_val_diffs[:3])}"
+                    )
+
+            elif tlow in _FILE_READ_TOOL_NAMES and pair_val_diffs:
+                p_path = _extract_file_path_arg(pt["arguments"])
+                c_path = _extract_file_path_arg(ct["arguments"])
+                if p_path and c_path and p_path != c_path:
+                    action_review_issues.append(
+                        f"Same tool '{tname}', different file path (needs review): {p_path!r} -> {c_path!r}."
+                    )
+                elif p_path == c_path and p_path is not None and not strict_json_values:
+                    # Same file read with different non-path params (e.g. offset/limit/pattern) — still needs review if pattern/query differs
+                    p_args = pt["arguments"] if isinstance(pt["arguments"], dict) else {}
+                    c_args = ct["arguments"] if isinstance(ct["arguments"], dict) else {}
+                    p_pat = p_args.get("pattern") or p_args.get("query")
+                    c_pat = c_args.get("pattern") or c_args.get("query")
+                    if p_pat is not None and c_pat is not None and str(p_pat).strip() != str(c_pat).strip():
+                        action_review_issues.append(
+                            f"Same tool '{tname}', different search query (needs review): {p_pat!r} -> {c_pat!r}."
+                        )
+                elif pair_val_diffs:
+                    action_review_issues.append(
+                        f"Same tool '{tname}', different action arguments (needs review): {'; '.join(pair_val_diffs[:3])}"
+                    )
+
+            elif pair_val_diffs:
+                action_review_issues.append(
+                    f"Same tool '{tname}', different arguments (needs review): {'; '.join(pair_val_diffs[:3])}"
+                )
+
         if arg_issues:
             return DiffOutcome(
                 status="diverged",
@@ -817,7 +1644,7 @@ def compare_outputs(
             return DiffOutcome(
                 status="diverged",
                 failure_type="tool_side_effect_mismatch",
-                similarity_score=0.35,
+                similarity_score=0.25,
                 details=side_effect_issues,
                 tool_diff={
                     "primary_tools": p_names,
@@ -825,6 +1652,42 @@ def compare_outputs(
                     "issues": side_effect_issues,
                     "arg_value_diffs": arg_val_diffs,
                 },
+            )
+        if strict_json_values and (action_review_issues or arg_val_diffs):
+            strict_details = action_review_issues or [f"Tool argument value mismatch: {'; '.join(arg_val_diffs[:4])}"]
+            return DiffOutcome(
+                status="diverged",
+                failure_type="tool_arg_value_mismatch",
+                similarity_score=0.65,
+                details=strict_details,
+                tool_diff={
+                    "primary_tools": p_names,
+                    "candidate_tools": c_names,
+                    "issues": strict_details,
+                    "arg_value_diffs": arg_val_diffs,
+                },
+            )
+        if action_review_issues:
+            return _check_latency_tail(
+                DiffOutcome(
+                    status="needs_review",
+                    failure_type="tool_action_diff",
+                    similarity_score=0.75,
+                    details=action_review_issues,
+                    tool_diff={
+                        "primary_tools": p_names,
+                        "candidate_tools": c_names,
+                        "issues": action_review_issues,
+                        "arg_value_diffs": arg_val_diffs,
+                        "optional_arg_diffs": optional_arg_diffs,
+                        "reordered_parallel_tools": reordered_parallel,
+                    },
+                ),
+                primary_e2e_ms,
+                candidate_e2e_ms,
+                latency_ratio_warn=latency_ratio_warn,
+                latency_slo_ms=latency_slo_ms,
+                fail_on_latency=fail_on_latency,
             )
 
         # Tool calls matched cleanly!

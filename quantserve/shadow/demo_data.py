@@ -1,17 +1,18 @@
-"""Real recorded Demo Dataset captured through QuantServe across 7 popular GitHub codebases.
+"""Full-scale real recorded Demo Dataset captured through QuantServe across 7 popular GitHub codebases.
 
-All prompts, primary/candidate responses, latencies, token counts, and USD costs in
-`demo_dataset.json` are real live captures from public GitHub repositories:
-- vllm-project/vllm
-- fastapi/fastapi (including a 3-turn coding-agent session)
-- BerriAI/litellm
-- langchain-ai/langchain
-- pydantic/pydantic
-- ggml-org/llama.cpp
-- anomalyco/opencode
+All 36 prompts, nested JSON outputs (up to 3.6 KB), 4 multi-turn coding-agent sessions with full 6-tool
+schemas, latencies, token counts, and USD costs in `demo_dataset.json` are real live captures from
+public GitHub repositories:
+- vllm-project/vllm (manifest, PR review, bug triage, commit, 3-turn coding-agent session)
+- fastapi/fastapi (manifest, PR review, commit, 3-turn coding-agent session)
+- BerriAI/litellm (manifest, PR review, bug triage, commit, 3-turn coding-agent session)
+- langchain-ai/langchain (manifest, PR review, bug triage)
+- pydantic/pydantic (manifest, PR review, bug triage)
+- ggml-org/llama.cpp (manifest, PR review, 2 bug triages)
+- anomalyco/opencode (manifest, PR review, commit, 3-turn coding-agent session)
 
 Primary: GPT-4o (`openai/gpt-4o`)
-Candidates: DeepSeek-V3, GPT-4.1-mini, Llama-3.3-70B
+Candidates: GPT-4.1-mini, Gemini-2.5-Flash-Lite, Llama-4-Maverick, Primary (Self A/A)
 """
 from __future__ import annotations
 

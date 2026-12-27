@@ -767,16 +767,22 @@ def _compute_verdict(
     compared: int,
     errors: int,
     incompatible: int,
+    needs_review: int = 0,
     queued_count: int = 0,
     min_ready_samples: int = 5,
+    self_baseline: Optional[Dict[str, Any]] = None,
+    has_hard_defect: bool = False,
 ) -> Tuple[float, str]:
     return compute_verdict(
         matched=matched,
         compared=compared,
         errors=errors,
         incompatible=incompatible,
+        needs_review=needs_review,
         queued_count=queued_count,
         min_ready_samples=min_ready_samples,
+        self_baseline=self_baseline,
+        has_hard_defect=has_hard_defect,
     )
 
 
@@ -999,6 +1005,7 @@ async def prove_bridge_profile(
         compared=after_compared,
         errors=after_errors,
         incompatible=after_incompatible,
+        needs_review=int(before_summary.get("needs_review", 0)),
         queued_count=int(before_summary.get("queued_count", 0)),
         min_ready_samples=int(before_summary.get("min_ready_samples", 5)),
     )

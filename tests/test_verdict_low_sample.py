@@ -9,12 +9,52 @@ def test_compute_verdict_low_sample_for_good_and_bad_parity():
     assert _compute_verdict(matched=2, compared=3, errors=0, incompatible=0) == (66.7, "LOW_SAMPLE")
     assert _compute_verdict(matched=0, compared=1, errors=0, incompatible=0) == (0.0, "LOW_SAMPLE")
     assert _compute_verdict(matched=3, compared=4, errors=1, incompatible=0) == (75.0, "LOW_SAMPLE")
+    assert _compute_verdict(matched=2, compared=3, errors=0, incompatible=0, needs_review=1) == (66.7, "LOW_SAMPLE")
 
 
 def test_compute_verdict_at_and_above_threshold():
     assert _compute_verdict(matched=5, compared=5, errors=0, incompatible=0) == (100.0, "READY_TO_SWITCH")
     assert _compute_verdict(matched=4, compared=5, errors=0, incompatible=0) == (80.0, "DO_NOT_SWITCH")
     assert _compute_verdict(matched=9, compared=10, errors=0, incompatible=0) == (90.0, "REVIEW_DIVERGENCES")
+
+
+def test_compute_verdict_preserves_needs_review_rule():
+    assert compute_verdict(matched=4, compared=5, errors=0, incompatible=0, needs_review=1, diverged=0) == (
+        80.0,
+        "REVIEW_DIVERGENCES",
+    )
+    assert compute_verdict(matched=3, compared=5, errors=0, incompatible=0, needs_review=1, diverged=1) == (
+        60.0,
+        "DO_NOT_SWITCH",
+    )
+
+
+def test_compute_verdict_preserves_self_baseline_rules():
+    baseline = {"compared": 5, "parity_pct": 80.0, "relative_parity_pct": 100.0}
+    assert compute_verdict(
+        matched=4,
+        compared=5,
+        errors=0,
+        incompatible=0,
+        self_baseline=baseline,
+        has_hard_defect=False,
+    ) == (80.0, "READY_TO_SWITCH")
+    assert compute_verdict(
+        matched=4,
+        compared=5,
+        errors=0,
+        incompatible=0,
+        self_baseline=baseline,
+        has_hard_defect=True,
+    ) == (80.0, "DO_NOT_SWITCH")
+    assert compute_verdict(
+        matched=2,
+        compared=3,
+        errors=0,
+        incompatible=0,
+        self_baseline=baseline,
+        has_hard_defect=False,
+    ) == (66.7, "LOW_SAMPLE")
 
 
 def test_compute_verdict_keeps_do_not_switch_when_only_incompatible():

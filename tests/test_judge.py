@@ -74,8 +74,8 @@ async def test_judge_skips_json_and_tools_judges_text_and_caches(tmp_path: Path)
         assert len(ambiguous) > 0
         # Ensure strict JSON & tool rows were skipped automatically!
         selected_ids = {r["capture_id"] for r in ambiguous}
-        assert "vllm-manifest-json" not in selected_ids
-        assert "litellm-tool-pricing" not in selected_ids
+        assert "manifest-vllm" not in selected_ids
+        assert "vllm-agent-t2-edit" not in selected_ids
 
         cfg = ShadowConfig(
             primary=EndpointTarget(label="Judge Primary", base_url=url, model="judge-model"),
@@ -109,7 +109,7 @@ async def test_judge_skips_json_and_tools_judges_text_and_caches(tmp_path: Path)
         app = create_shadow_app(config=cfg, store=store)
         async with TestClient(TestServer(app)) as client:
             api_res = await (
-                await client.post("/api/judge", json={"candidate": "Llama-3.3-70B", "limit": 5})
+                await client.post("/api/judge", json={"candidate": "Llama-4-Maverick", "limit": 5})
             ).json()
             assert api_res["ok"] is True and api_res["judged"] >= 1
     finally:

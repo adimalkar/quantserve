@@ -13,6 +13,52 @@ import uuid
 from quantserve.workload.fingerprint import percentile
 
 
+def compute_verdict(
+    *,
+    matched: int,
+    compared: int,
+    errors: int,
+    incompatible: int,
+    needs_review: int = 0,
+    diverged: Optional[int] = None,
+    queued_count: int = 0,
+    min_ready_samples: int = 5,
+    self_baseline: Optional[Dict[str, Any]] = None,
+    has_hard_defect: bool = False,
+) -> tuple[float, str]:
+    parity = round((matched / compared) * 100.0, 1) if compared > 0 else 0.0
+    min_ready = max(1, int(min_ready_samples))
+    if queued_count > 0:
+        return parity, "TESTING"
+    if compared == 0 and incompatible > 0:
+        return parity, "DO_NOT_SWITCH"
+    if compared == 0:
+        return parity, "NO_DATA"
+    if compared < min_ready:
+        return parity, "LOW_SAMPLE"
+    if parity >= 95.0 and errors == 0 and incompatible == 0 and needs_review == 0:
+        return parity, "READY_TO_SWITCH"
+    if (
+        self_baseline is not None
+        and self_baseline["compared"] >= min_ready
+        and self_baseline["parity_pct"] < 95.0
+        and self_baseline["relative_parity_pct"] is not None
+        and errors == 0
+        and incompatible == 0
+        and needs_review == 0
+        and not has_hard_defect
+    ):
+        if self_baseline["relative_parity_pct"] >= 95.0 and parity >= self_baseline["parity_pct"] - 2.0:
+            return parity, "READY_TO_SWITCH"
+        if self_baseline["relative_parity_pct"] >= 85.0 or parity >= 85.0:
+            return parity, "REVIEW_DIVERGENCES"
+        return parity, "DO_NOT_SWITCH"
+    no_hard_divergence = (diverged == 0) if diverged is not None else ((matched + needs_review) == compared)
+    if parity >= 85.0 or (needs_review > 0 and no_hard_divergence and errors == 0 and incompatible == 0):
+        return parity, "REVIEW_DIVERGENCES"
+    return parity, "DO_NOT_SWITCH"
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -1473,35 +1519,18 @@ class CaptureStore:
                 }
 
         has_hard_defect = any(ft in _HARD_DEFECT_FAILURES for ft in clusters)
-
-        if queued_count > 0:
-            verdict = "TESTING"
-        elif compared == 0 and incompatible > 0:
-            verdict = "DO_NOT_SWITCH"
-        elif compared == 0:
-            verdict = "NO_DATA"
-        elif parity_pct >= 95.0 and errors == 0 and incompatible == 0 and needs_review == 0:
-            verdict = "READY_TO_SWITCH" if compared >= min_ready else "LOW_SAMPLE"
-        elif (
-            self_baseline is not None
-            and self_baseline["compared"] >= min_ready
-            and self_baseline["parity_pct"] < 95.0
-            and self_baseline["relative_parity_pct"] is not None
-            and errors == 0
-            and incompatible == 0
-            and needs_review == 0
-            and not has_hard_defect
-        ):
-            if self_baseline["relative_parity_pct"] >= 95.0 and parity_pct >= self_baseline["parity_pct"] - 2.0:
-                verdict = "READY_TO_SWITCH" if compared >= min_ready else "LOW_SAMPLE"
-            elif self_baseline["relative_parity_pct"] >= 85.0 or parity_pct >= 85.0:
-                verdict = "REVIEW_DIVERGENCES"
-            else:
-                verdict = "DO_NOT_SWITCH"
-        elif parity_pct >= 85.0 or (needs_review > 0 and diverged == 0 and errors == 0 and incompatible == 0):
-            verdict = "REVIEW_DIVERGENCES"
-        else:
-            verdict = "DO_NOT_SWITCH"
+        parity_pct, verdict = compute_verdict(
+            matched=matched,
+            compared=compared,
+            errors=errors,
+            incompatible=incompatible,
+            needs_review=needs_review,
+            diverged=diverged,
+            queued_count=queued_count,
+            min_ready_samples=min_ready,
+            self_baseline=self_baseline,
+            has_hard_defect=has_hard_defect,
+        )
 
         verdict_parts: List[str] = []
         if compared > 0:

@@ -767,6 +767,7 @@ def _compute_verdict(
     compared: int,
     errors: int,
     incompatible: int,
+    needs_review: int = 0,
     queued_count: int = 0,
     min_ready_samples: int = 5,
 ) -> Tuple[float, str]:
@@ -777,9 +778,9 @@ def _compute_verdict(
         return parity, "DO_NOT_SWITCH"
     if compared == 0:
         return parity, "NO_DATA"
-    if parity >= 95.0 and errors == 0 and incompatible == 0:
+    if parity >= 95.0 and errors == 0 and incompatible == 0 and needs_review == 0:
         return parity, ("READY_TO_SWITCH" if compared >= min_ready_samples else "LOW_SAMPLE")
-    if parity >= 85.0:
+    if parity >= 85.0 or (needs_review > 0 and errors == 0 and incompatible == 0 and (matched + needs_review) == compared):
         return parity, "REVIEW_DIVERGENCES"
     return parity, "DO_NOT_SWITCH"
 
@@ -1003,6 +1004,7 @@ async def prove_bridge_profile(
         compared=after_compared,
         errors=after_errors,
         incompatible=after_incompatible,
+        needs_review=int(before_summary.get("needs_review", 0)),
         queued_count=int(before_summary.get("queued_count", 0)),
         min_ready_samples=int(before_summary.get("min_ready_samples", 5)),
     )

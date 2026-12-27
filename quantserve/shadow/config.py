@@ -378,6 +378,41 @@ class EndpointTarget(BaseModel):
         return None
 
 
+class WorkflowSplitRule(BaseModel):
+    """Per-workflow verified routing rule (Feature 2: Verified Workflow Split)."""
+
+    workflow_id: str
+    name: str = ""
+    candidate_label: str
+    enabled: bool = True
+    verified_parity_pct: float = 100.0
+    verified_samples: int = 0
+    enabled_at: Optional[str] = None
+    auto_reverted_at: Optional[str] = None
+    auto_revert_reason: Optional[str] = None
+
+
+class WorkflowSplitConfig(BaseModel):
+    """Deterministic Verified Workflow Split routing & self-protecting auto-revert settings."""
+
+    enabled: bool = False
+    min_samples: int = Field(default=4, ge=1, le=1000)
+    min_parity_pct: float = Field(default=100.0, ge=50.0, le=100.0)
+    shadow_sample_rate: float = Field(default=0.05, ge=0.0, le=1.0)
+    auto_revert: bool = True
+    auto_revert_min_samples: int = Field(default=3, ge=1, le=100)
+    auto_revert_min_parity_pct: float = Field(default=95.0, ge=50.0, le=100.0)
+    rules: Dict[str, WorkflowSplitRule] = Field(default_factory=dict)
+
+    def active_rule_for(self, workflow_id: str) -> Optional[WorkflowSplitRule]:
+        if not self.enabled or not workflow_id:
+            return None
+        rule = self.rules.get(workflow_id)
+        if rule is None or not rule.enabled or rule.auto_reverted_at:
+            return None
+        return rule
+
+
 class ShadowConfig(BaseModel):
     """Persistent configuration for QuantServe Shadow Proxy, Replay, and Web UI."""
 
@@ -411,6 +446,7 @@ class ShadowConfig(BaseModel):
     canary_sticky_sessions: bool = True
     canary_comparison_sample_rate: float = Field(default=0.0, ge=0.0, le=1.0)
     canary_fallback_to_primary: bool = True
+    workflow_split: WorkflowSplitConfig = Field(default_factory=WorkflowSplitConfig)
     # Per-candidate outage circuit breaker (0 disables; avoids hanging live turns on dead candidates)
     circuit_breaker_failures: int = Field(default=3, ge=0, le=50)
     circuit_breaker_cooldown_s: float = Field(default=60.0, ge=1.0, le=3600.0)

@@ -19,7 +19,9 @@ from quantserve.cli.commands import (
     cmd_mcp,
     cmd_plan,
     cmd_replay,
+    cmd_scan,
     cmd_skill,
+    cmd_split,
     cmd_status,
     cmd_task,
     cmd_ui,
@@ -103,11 +105,75 @@ def build_parser() -> argparse.ArgumentParser:
     p_rep.add_argument("--limit", type=int, default=None, help="Max requests to replay")
     p_rep.add_argument("--concurrency", type=int, default=None, help="Concurrent candidate requests (default: 1 for local URLs, 4 for cloud)")
     p_rep.add_argument("--no-cache", action="store_true", help="Bypass local SQLite response cache and force fresh candidate calls")
+    p_rep.add_argument(
+        "--self-baseline",
+        "--aa",
+        dest="self_baseline",
+        action="store_true",
+        help="Compare Primary against itself (A/A self-consistency baseline; bypasses cache)",
+    )
     p_rep.add_argument("--db", type=str, default=None, help="SQLite capture database path")
     p_rep.add_argument("--config", type=str, default=None, help="Path to quantserve.yaml")
     p_rep.add_argument("--agent", action="store_true", help="Emit compact JSON digest for coding agents")
     p_rep.add_argument("--json", action="store_true", help="Emit full JSON output")
     p_rep.set_defaults(func=cmd_replay)
+
+    # 5a. scan (Codebase Auto-Scan: Mode 1 traces/sessions + Mode 2 full-scale repo benchmarks)
+    p_scan = sub.add_parser(
+        "scan",
+        help="Auto-scan a codebase for LLM traces/agent sessions ($0 Primary) & full-scale repo benchmarks across models",
+    )
+    p_scan.add_argument("path", nargs="?", default=".", help="Path to local repository directory (default: current directory)")
+    p_scan.add_argument(
+        "--import-traces",
+        action="store_true",
+        help="Mode 1 ($0 Primary): import discovered LLM traces & Claude Code/Codex sessions and replay against candidates",
+    )
+    p_scan.add_argument(
+        "--run",
+        action="store_true",
+        help="Mode 1 + Mode 2: import traces AND run live Primary vs selected Candidates on full-scale repo files & git diffs",
+    )
+    p_scan.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Skip interactive cost confirmation prompt when --run incurs Primary API spend",
+    )
+    p_scan.add_argument(
+        "--candidates",
+        type=str,
+        default=None,
+        help="Comma-separated candidate labels or model IDs to compare (default: all configured candidates)",
+    )
+    p_scan.add_argument("--candidate-url", type=str, default=None, help="Optional ad-hoc candidate endpoint base URL")
+    p_scan.add_argument("--candidate-model", type=str, default=None, help="Optional ad-hoc candidate model ID")
+    p_scan.add_argument("--label", type=str, default=None, help="Optional display label for --candidate-url/--candidate-model")
+    p_scan.add_argument("--api-key", type=str, default=None, help="Optional API key for ad-hoc candidate")
+    p_scan.add_argument(
+        "--self-baseline",
+        "--aa",
+        dest="self_baseline",
+        action="store_true",
+        help="Also compare Primary against itself (A/A self-consistency ceiling)",
+    )
+    p_scan.add_argument("--max-files", type=int, default=24, help="Max substantial codebase files to fetch (default: 24)")
+    p_scan.add_argument("--max-commits", type=int, default=6, help="Max recent multi-file git commit diffs (default: 6)")
+    p_scan.add_argument(
+        "--max-rows-per-trace",
+        type=int,
+        default=25,
+        help="Max turns/rows imported per trace/session file (0 for unlimited; default: 25)",
+    )
+    p_scan.add_argument("--no-traces", action="store_true", help="Skip Mode 1 trace & agent-session discovery")
+    p_scan.add_argument("--no-agent-sessions", action="store_true", help="Skip Claude Code & Codex session discovery")
+    p_scan.add_argument("--no-code", action="store_true", help="Skip Mode 2 full-scale codebase file & git-diff scanning")
+    p_scan.add_argument("--no-cache", action="store_true", help="Bypass local SQLite response cache")
+    p_scan.add_argument("--db", type=str, default=None, help="SQLite capture database path")
+    p_scan.add_argument("--config", type=str, default=None, help="Path to quantserve.yaml")
+    p_scan.add_argument("--agent", action="store_true", help="Emit compact JSON digest for coding agents")
+    p_scan.add_argument("--json", action="store_true", help="Emit full JSON output")
+    p_scan.set_defaults(func=cmd_scan)
 
     # 6. mcp (compact 3-tool stdio MCP server)
     p_mcp = sub.add_parser("mcp", help="Run compact 3-tool stdio MCP server (~1.3K-tok schema, ~150-tok digests)")
@@ -153,6 +219,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_br.add_argument("--agent", action="store_true", help="Emit compact JSON for coding agents")
     p_br.add_argument("--json", action="store_true", help="Emit full JSON output")
     p_br.set_defaults(func=cmd_bridge)
+
+    # 8a2. split (Verified Workflow Split — deterministic per-workflow offload + 5% shadow verify + auto-revert)
+    p_sp = sub.add_parser("split", help="Inspect or enable Verified Workflow Split (offload only 100%%-parity workflows with 5%% shadow auto-revert)")
+    p_sp.add_argument("--candidate", type=str, default=None, help="Candidate label to evaluate/offload")
+    p_sp.add_argument("--apply", action="store_true", help="Offload all 100%%-parity verified workflows and save rules to quantserve.yaml")
+    p_sp.add_argument("--disable", action="store_true", help="Disable Verified Workflow Split (route all workflows back to Primary)")
+    p_sp.add_argument("--workflow", type=str, default=None, help="Single workflow ID (wf_...) to toggle")
+    p_sp.add_argument("--enable", action="store_true", help="Enable the specified --workflow")
+    p_sp.add_argument("--min-samples", type=int, default=None, help="Minimum compared samples required before offloading (default: 4)")
+    p_sp.add_argument("--min-parity", type=float, default=None, help="Minimum parity %% required (default: 100.0)")
+    p_sp.add_argument("--shadow-rate", type=float, default=None, help="Background shadow verification rate on offloaded workflows (default: 0.05)")
+    p_sp.add_argument("--monthly-volume", type=int, default=None, help="Monthly request volume for savings projection")
+    p_sp.add_argument("--demo", action="store_true", help="Preload interactive demo dataset if database is empty")
+    p_sp.add_argument("--db", type=str, default=None, help="SQLite capture database path")
+    p_sp.add_argument("--config", type=str, default=None, help="Path to quantserve.yaml")
+    p_sp.add_argument("--agent", action="store_true", help="Emit compact JSON digest for coding agents")
+    p_sp.add_argument("--json", action="store_true", help="Emit full JSON output")
+    p_sp.set_defaults(func=cmd_split)
 
     # 8b. task (per-session canary & agent task outcomes)
     p_task = sub.add_parser("task", help="List agent sessions or mark task-level pass/fail outcomes")

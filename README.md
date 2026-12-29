@@ -201,6 +201,17 @@ No hand-editing YAML unless you want to. Click **Configure** in the Web Studio t
 <img src="docs/assets/studio-configure.png" alt="QuantServe Web Studio Configure modal showing Scan Now local discovery, 1-click cloud presets, Primary and Candidate settings, token pricing, concurrency, and Test Connection" width="100%" />
 </div>
 
+For OpenAI-compatible Chat Completions, use **Configure** to choose either gateway as Primary or Candidate.
+The Anthropic Messages path requires a separate configuration.
+Selecting a preset checks the model list. Set its key in the environment that runs QuantServe.
+
+| Web Studio preset | Environment variable | Suggested model | Before mirroring traffic |
+| --- | --- | --- | --- |
+| [Cheaper Inference](https://www.cheaperinference.com/docs) | `CHEAPER_INFERENCE_API_KEY` | `deepseek-v4.1-flash-1214` | Check model access and enter the rates for your route in the price fields. Shadow calls can incur charges. |
+| [FreeAI](https://www.freeai.com/docs) | `FREEAI_API_KEY` | `auto/coding:free` | The underlying model can change between calls. Some providers may train on inputs. Review the [privacy policy](https://www.freeai.com/privacy) before sending code. |
+
+Setting these keys leaves `quantserve init` auto-detection unchanged.
+
 ### Safe Cutover: `0%` Shadow → `10%` Canary → `100%` Migration
 - **Zero-Latency Shadowing (`0%` Canary):** Primary responses stream straight back to your app while candidate models mirror asynchronously in the background.
 - **Session-Sticky Gradual Canary (`1%–100%`):** Slide **Canary Traffic** up once parity (with or without Auto-Bridge) hits your bar. Multi-turn coding-agent sessions stay pinned to one model so tool context never thrashes mid-task (`quantserve task list --agent` lists tracked sessions; `quantserve status --agent` summarizes task-level outcomes).

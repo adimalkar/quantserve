@@ -252,33 +252,50 @@ def openai_request_to_anthropic(
     """Translate canonical OpenAI messages + tools into an Anthropic /v1/messages payload."""
     system_parts: List[str] = []
     anth_msgs: List[Dict[str, Any]] = []
+    prev_is_tool_user = False
 
     for msg in messages:
         role = str(msg.get("role") or "user")
         content = msg.get("content") or ""
-        if role == "system":
-            if content:
+        if role in {"system", "developer"}:
+            if isinstance(content, list):
+                sys_txt = "\n".join(
+                    str(part.get("text") or "")
+                    for part in content
+                    if isinstance(part, dict) and part.get("type") == "text"
+                ).strip()
+                if sys_txt:
+                    system_parts.append(sys_txt)
+            elif content:
                 system_parts.append(str(content))
             continue
 
         if role == "tool":
-            anth_msgs.append(
-                {
-                    "role": "user",
-                    "content": [
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": str(msg.get("tool_call_id") or "toolu_0"),
-                            "content": str(content),
-                        }
-                    ],
-                }
-            )
+            if isinstance(content, list):
+                res_txt = "\n".join(
+                    str(b.get("text", b)) if isinstance(b, dict) else str(b) for b in content
+                )
+            else:
+                res_txt = str(content)
+            tool_result_block = {
+                "type": "tool_result",
+                "tool_use_id": str(msg.get("tool_call_id") or "toolu_0"),
+                "content": res_txt,
+            }
+            if prev_is_tool_user and anth_msgs:
+                anth_msgs[-1]["content"].append(tool_result_block)
+            else:
+                anth_msgs.append({"role": "user", "content": [tool_result_block]})
+                prev_is_tool_user = True
             continue
 
         if role == "assistant" and msg.get("tool_calls"):
             blocks: List[Dict[str, Any]] = []
-            if content:
+            if isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "text" and part.get("text"):
+                        blocks.append({"type": "text", "text": str(part["text"])})
+            elif content:
                 blocks.append({"type": "text", "text": str(content)})
             for tc in msg["tool_calls"]:
                 fn = tc.get("function") or {}
@@ -296,8 +313,10 @@ def openai_request_to_anthropic(
                     }
                 )
             anth_msgs.append({"role": "assistant", "content": blocks})
+            prev_is_tool_user = False
             continue
 
+        target_role = "assistant" if role == "assistant" else "user"
         if isinstance(content, list):
             anth_blocks: List[Dict[str, Any]] = []
             for part in content:
@@ -318,9 +337,21 @@ def openai_request_to_anthropic(
                         )
                     elif url:
                         anth_blocks.append({"type": "image", "source": {"type": "url", "url": url}})
-            anth_msgs.append({"role": "assistant" if role == "assistant" else "user", "content": anth_blocks or ""})
+            if target_role == "user" and prev_is_tool_user and anth_msgs:
+                non_empty = [
+                    b for b in anth_blocks if not (b.get("type") == "text" and not str(b.get("text") or "").strip())
+                ]
+                anth_msgs[-1]["content"].extend(non_empty)
+            else:
+                anth_msgs.append({"role": target_role, "content": anth_blocks or ""})
         else:
-            anth_msgs.append({"role": "assistant" if role == "assistant" else "user", "content": str(content)})
+            text_val = str(content)
+            if target_role == "user" and prev_is_tool_user and anth_msgs:
+                if text_val.strip():
+                    anth_msgs[-1]["content"].append({"type": "text", "text": text_val})
+            else:
+                anth_msgs.append({"role": target_role, "content": text_val})
+        prev_is_tool_user = False
 
     extras = extra_params if isinstance(extra_params, dict) else {}
     effective_max_tokens = max_tokens or extras.get("max_tokens") or extras.get("max_completion_tokens") or 1024

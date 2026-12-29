@@ -215,3 +215,107 @@ async def test_anthropic_canary_forwards_named_tool_choice_images_and_json_schem
         await proxy_runner.cleanup()
         await c_runner.cleanup()
         store.close()
+
+
+def test_openai_parallel_tool_results_merge_into_single_user_turn() -> None:
+    messages = [
+        {"role": "system", "content": [{"type": "text", "text": "Be concise."}]},
+        {"role": "developer", "content": "Always cite order IDs."},
+        {"role": "user", "content": "Check orders A-1 and A-2"},
+        {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "Looking up both."}],
+            "tool_calls": [
+                {"id": "call_1", "type": "function", "function": {"name": "lookup_order", "arguments": '{"id":"A-1"}'}},
+                {"id": "call_2", "type": "function", "function": {"name": "lookup_order", "arguments": '{"id":"A-2"}'}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_1", "content": '{"status":"shipped"}'},
+        {"role": "tool", "tool_call_id": "call_2", "content": [{"type": "text", "text": '{"status":"pending"}'}]},
+        {"role": "user", "content": "Summarize those two results."},
+    ]
+
+    payload = openai_request_to_anthropic(messages, model="claude-sonnet-4-5")
+    assert payload["system"] == "Be concise.\n\nAlways cite order IDs."
+    assert [m["role"] for m in payload["messages"]] == ["user", "assistant", "user"]
+
+    assistant_blocks = payload["messages"][1]["content"]
+    assert assistant_blocks[0] == {"type": "text", "text": "Looking up both."}
+    assert [b["type"] for b in assistant_blocks[1:]] == ["tool_use", "tool_use"]
+
+    # Both tool_results and the follow-up user prompt share one user turn with tool_results first.
+    assert payload["messages"][2]["content"] == [
+        {"type": "tool_result", "tool_use_id": "call_1", "content": '{"status":"shipped"}'},
+        {"type": "tool_result", "tool_use_id": "call_2", "content": '{"status":"pending"}'},
+        {"type": "text", "text": "Summarize those two results."},
+    ]
+
+
+def test_openai_tool_results_roundtrip_and_image_followup() -> None:
+    anth_body = {
+        "model": "claude-sonnet-4-5",
+        "max_tokens": 64,
+        "messages": [
+            {"role": "user", "content": "Inspect both"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "t1", "name": "f1", "input": {"k": 1}},
+                    {"type": "tool_use", "id": "t2", "name": "f2", "input": {"k": 2}},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "r1"},
+                    {"type": "tool_result", "tool_use_id": "t2", "content": "r2"},
+                    {"type": "text", "text": "Compare with screenshot"},
+                    {
+                        "type": "image",
+                        "source": {"type": "url", "url": "https://example.com/s.png"},
+                    },
+                ],
+            },
+        ],
+    }
+
+    oai = anthropic_request_to_openai(anth_body)
+    back = openai_request_to_anthropic(oai["messages"], model="claude-sonnet-4-5")
+    assert [m["role"] for m in back["messages"]] == ["user", "assistant", "user"]
+    assert back["messages"][2]["content"] == [
+        {"type": "tool_result", "tool_use_id": "t1", "content": "r1"},
+        {"type": "tool_result", "tool_use_id": "t2", "content": "r2"},
+        {"type": "text", "text": "Compare with screenshot"},
+        {"type": "image", "source": {"type": "url", "url": "https://example.com/s.png"}},
+    ]
+
+
+def test_openai_tool_result_followed_by_blank_user_and_system_between_tools() -> None:
+    messages = [
+        {"role": "user", "content": "Run two tools"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                {"id": "c2", "type": "function", "function": {"name": "b", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": ""},
+        {"role": "system", "content": "Remember formatting."},
+        {"role": "tool", "tool_call_id": "c2", "content": "ok"},
+        {"role": "user", "content": "   "},
+        {"role": "user", "content": "Next turn"},
+    ]
+
+    payload = openai_request_to_anthropic(messages, model="claude-sonnet-4-5")
+    assert payload["system"] == "Remember formatting."
+    assert payload["messages"][2] == {
+        "role": "user",
+        "content": [
+            {"type": "tool_result", "tool_use_id": "c1", "content": ""},
+            {"type": "tool_result", "tool_use_id": "c2", "content": "ok"},
+        ],
+    }
+    # Blank user turn after tool_result did not add an empty text block; subsequent user turn stayed separate.
+    assert payload["messages"][3] == {"role": "user", "content": "Next turn"}

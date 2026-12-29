@@ -63,6 +63,14 @@ MODEL_PRICING_PER_1M: Dict[str, Tuple[float, float]] = {
     "mistral-large": (2.00, 6.00),
 }
 
+# Explicit Studio choices only. These keys must not trigger CLI auto-detection.
+_STUDIO_GATEWAYS = (
+    {"name": "Cheaper Inference", "base_url": "https://api.cheaperinference.com/v1",
+     "api_key_env": "CHEAPER_INFERENCE_API_KEY", "default_model": "deepseek-v4.1-flash-1214"},
+    {"name": "FreeAI", "base_url": "https://www.freeai.com/api/v1",
+     "api_key_env": "FREEAI_API_KEY", "default_model": "auto/coding:free"},
+)
+
 PROVIDER_PRESETS: List[Dict[str, str]] = [
     {"name": "OpenAI", "base_url": "https://api.openai.com/v1", "api_key_env": "OPENAI_API_KEY", "default_model": "gpt-4o"},
     {"name": "Anthropic (Claude)", "base_url": "https://api.anthropic.com", "api_key_env": "ANTHROPIC_API_KEY", "default_model": "claude-sonnet-4-5"},
@@ -71,6 +79,7 @@ PROVIDER_PRESETS: List[Dict[str, str]] = [
     {"name": "Groq", "base_url": "https://api.groq.com/openai/v1", "api_key_env": "GROQ_API_KEY", "default_model": "llama-3.3-70b-versatile"},
     {"name": "Together AI", "base_url": "https://api.together.xyz/v1", "api_key_env": "TOGETHER_API_KEY", "default_model": "meta-llama/Llama-3.3-70B-Instruct-Turbo"},
     {"name": "Fireworks AI", "base_url": "https://api.fireworks.ai/inference/v1", "api_key_env": "FIREWORKS_API_KEY", "default_model": "accounts/fireworks/models/deepseek-v3"},
+    *_STUDIO_GATEWAYS,
     {"name": "Ollama (Local)", "base_url": "http://127.0.0.1:11434/v1", "api_key_env": "", "default_model": "qwen2.5:14b"},
     {"name": "vLLM (Local)", "base_url": "http://127.0.0.1:8000/v1", "api_key_env": "", "default_model": "Qwen/Qwen2.5-14B-Instruct"},
     {"name": "SGLang (Local)", "base_url": "http://127.0.0.1:30000/v1", "api_key_env": "", "default_model": "Qwen/Qwen2.5-14B-Instruct"},
@@ -370,6 +379,9 @@ class EndpointTarget(BaseModel):
             val = os.environ.get(self.api_key_env)
             if val:
                 return val
+            # A missing gateway key must not forward the caller's primary credential.
+            if any(self.api_key_env == preset["api_key_env"] for preset in _STUDIO_GATEWAYS):
+                return None
         if fallback_header:
             tok = fallback_header.strip()
             if tok.lower().startswith("bearer "):

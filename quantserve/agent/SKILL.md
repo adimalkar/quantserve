@@ -24,7 +24,7 @@ Use QuantServe's `--agent` mode for progressive disclosure so you never dump raw
    ```bash
    quantserve replay --only-diverged --limit 20 --agent
    ```
-   Primary responses are already captured in SQLite and are NEVER re-billed.
+   Primary responses are already captured in SQLite and are NEVER re-billed. With `replay --file logs.jsonl --agent`, inspect `imported`, `skipped` (parser-reported rejected records/groups, not raw line count), and up to three `warnings`. If no usable baseline is imported, replay exits 1, including when the DB already contains captures.
 
 4. **Check CI regression gate before recommending a switch:**
    ```bash

@@ -543,7 +543,7 @@
     state.sessions = items || [];
     const el = $("session-list");
     if (!el) return;
-    const isAgentSession = (s) => s.route === "canary" || Number(s.turns || 0) > 1;
+    const isAgentSession = (s) => s.route === "canary" || s.fallback_count > 0 || Number(s.turns || 0) > 1;
     const multiCount = state.sessions.filter(isAgentSession).length;
     const singleCount = state.sessions.length - multiCount;
     if ($("single-sessions-count")) $("single-sessions-count").textContent = String(singleCount);
@@ -559,12 +559,15 @@
       return;
     }
     el.innerHTML = visible.map((s) => {
-      const isCanary = s.route === "canary";
+      const hadFallback = s.fallback_count > 0;
+      const isCanary = s.route === "canary" && !hadFallback;
       const isSingle = !isCanary && Number(s.turns || 0) <= 1;
       const routeCls = isCanary ? "ok" : "neutral";
-      const routeLabel = isCanary ? "canary" : (isSingle ? "single request" : "primary");
-      const outIcon = s.outcome === "pass" ? "👍 task pass" : (s.outcome === "fail" ? "👎 task fail" : (isCanary ? "unreviewed" : "shadow only"));
-      const actionsHtml = isCanary
+      const routeLabel = hadFallback
+        ? `${s.route === "canary" ? "canary" : "primary"} · fallbacks: ${Number(s.fallback_count)}`
+        : isCanary ? "canary" : (isSingle ? "single request" : "primary");
+      const outIcon = hadFallback ? "fallback" : s.outcome === "pass" ? "👍 task pass" : (s.outcome === "fail" ? "👎 task fail" : (isCanary ? "unreviewed" : "shadow only"));
+      const actionsHtml = hadFallback ? "" : isCanary
         ? `<div class="session-outcome-btns">
             <button type="button" class="btn btn-sm btn-ok" data-sess-mark="pass" data-sid="${esc(s.session_id)}" title="Mark this canary agent task as succeeded">👍 Task Pass</button>
             <button type="button" class="btn btn-sm btn-bad" data-sess-mark="fail" data-sid="${esc(s.session_id)}" title="Mark this canary agent task as failed">👎 Task Fail</button>

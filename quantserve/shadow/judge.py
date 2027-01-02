@@ -36,6 +36,43 @@ def parse_judge_json(raw_text: str) -> Dict[str, Any]:
     return {"verdict": verdict, "score": round(score, 3), "reason": reason}
 
 
+async def judge_single_pair(
+    store: CaptureStore,
+    config: ShadowConfig,
+    *,
+    prompt_text: str,
+    primary_content: str,
+    candidate_content: str,
+    judge_target: Optional[EndpointTarget] = None,
+) -> Optional[Dict[str, Any]]:
+    """Grade one plain-text Primary vs Candidate pair using an LLM judge (used by live Workflow Split verification)."""
+    judge = judge_target or config.primary
+    user_prompt = (
+        f"USER PROMPT:\n{prompt_text[:1500]}\n\n"
+        f"PRIMARY OUTPUT:\n{primary_content[:1500]}\n\n"
+        f"CANDIDATE OUTPUT:\n{candidate_content[:1500]}"
+    )
+    res = await call_candidate_once(
+        target=judge,
+        messages=[
+            {"role": "system", "content": _JUDGE_SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ],
+        store=store,
+        temperature=0.0,
+        max_tokens=200,
+        use_cache=config.use_cache,
+        max_daily_spend_usd=config.max_daily_spend_usd,
+    )
+    if not res.get("ok"):
+        return None
+    try:
+        parsed = parse_judge_json(str(res.get("content") or ""))
+    except Exception:
+        return None
+    return {**parsed, "judge_model": judge.model, "from_cache": bool(res.get("from_cache"))}
+
+
 async def run_judge_on_ambiguous(
     store: CaptureStore,
     config: ShadowConfig,

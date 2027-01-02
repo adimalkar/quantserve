@@ -476,13 +476,19 @@ class CaptureStore:
         extra_params: Optional[Dict[str, Any]] = None,
         session_id: Optional[str] = None,
         route: str = "primary",
+        explicit_workflow: Optional[str] = None,
     ) -> str:
         cid = capture_id or f"req_{uuid.uuid4().hex[:8]}"
         clean_extra = extract_forwarded_request_params(extra_params) if extra_params else {}
         req_hash = make_cache_key("req", "", messages, tools, temperature, extra_params=clean_extra)[:16]
         from quantserve.shadow.workflow_split import fingerprint_workflow
 
-        wf_fp = fingerprint_workflow(messages, tools=tools, extra_params=clean_extra)
+        wf_fp = fingerprint_workflow(
+            messages,
+            tools=tools,
+            extra_params=clean_extra,
+            explicit_workflow=explicit_workflow,
+        )
         with self._lock:
             self._conn.execute(
                 """
@@ -1616,7 +1622,16 @@ class CaptureStore:
         min_samples: Optional[int] = None,
         min_parity_pct: Optional[float] = None,
     ) -> Dict[str, Any]:
-        """Aggregate captured traffic by deterministic workflow fingerprint for Verified Workflow Split."""
+        """Aggregate captured traffic by deterministic workflow fingerprint for Verified Workflow Split.
+
+        Proof rigor (QA-55 & QA-65):
+        - JSON workflows (`json_object`, `raw_json`, `json_schema:*`) ALWAYS verify strict JSON values
+          unless a capture was explicitly approved via `human_verdict == 'acceptable'`.
+        - Plain-text workflows (`text`) require explicit human or AI-Judge approval (or exact normalized
+          text equality); ungraded lexical overlap is counted as `ungraded_text` and cannot offload.
+        - Generic/empty system prompts (`is_generic_prompt`) are blocked from offloading.
+        """
+        from quantserve.shadow.diff_engine import _diff_json_values, _try_parse_json
         from quantserve.shadow.workflow_split import evaluate_workflow_eligibility, fingerprint_workflow
 
         labels = self.list_candidate_labels()
@@ -1646,7 +1661,7 @@ class CaptureStore:
                 """
                 SELECT
                     c.id, c.created_at, c.messages_json, c.tools_json, c.extra_params_json,
-                    c.workflow_id, c.workflow_name, c.primary_e2e_ms, c.primary_cost_usd,
+                    c.workflow_id, c.workflow_name, c.primary_content, c.primary_e2e_ms, c.primary_cost_usd,
                     s.candidate_label, s.e2e_ms AS cand_e2e_ms, s.cost_usd AS cand_cost_usd,
                     s.diff_status, s.failure_type, s.human_verdict,
                     s.status AS cand_http_status, s.error AS cand_error,
@@ -1667,11 +1682,19 @@ class CaptureStore:
             msgs = json.loads(r["messages_json"])
             tools_val = json.loads(r["tools_json"]) if r["tools_json"] else None
             extra_val = json.loads(r["extra_params_json"]) if r["extra_params_json"] else None
+            stored_wf_id = str(r["workflow_id"] or "")
+            is_explicit = stored_wf_id.startswith("wfx_")
             fp = fingerprint_workflow(msgs, tools=tools_val, extra_params=extra_val)
-            wf_id = r["workflow_id"] or fp.workflow_id
-            wf_name = r["workflow_name"] or fp.name
-            if not r["workflow_id"]:
-                backfill_updates.append((wf_id, wf_name, r["id"]))
+            if is_explicit:
+                wf_id = stored_wf_id
+                wf_name = str(r["workflow_name"] or fp.name)
+                is_generic = False
+            else:
+                wf_id = fp.workflow_id
+                wf_name = fp.name
+                is_generic = fp.is_generic_prompt
+                if stored_wf_id != wf_id or r["workflow_name"] != wf_name:
+                    backfill_updates.append((wf_id, wf_name, r["id"]))
 
             b = buckets.setdefault(
                 wf_id,
@@ -1681,9 +1704,12 @@ class CaptureStore:
                     "contract": fp.contract,
                     "tool_count": fp.tool_count,
                     "phase": fp.phase,
+                    "is_generic_prompt": is_generic,
+                    "is_explicit": is_explicit,
                     "total_requests": 0,
                     "compared": 0,
                     "matched": 0,
+                    "ungraded_text": 0,
                     "needs_review": 0,
                     "diverged": 0,
                     "errors": 0,
@@ -1713,6 +1739,34 @@ class CaptureStore:
                 b["errors"] += 1
                 b["failure_types"][eff_failure] = b["failure_types"].get(eff_failure, 0) + 1
                 continue
+
+            hv = r["human_verdict"]
+            p_text = str(r["primary_content"] or "")
+            c_text = str(r["cand_content"] or "")
+            is_json_contract = fp.contract in {"json_object", "raw_json"} or fp.contract.startswith("json_schema:")
+
+            # QA-65: Enforce strict JSON value parity for Workflow Split proof (unless human-approved)
+            if eff_status == "match" and is_json_contract and hv != "acceptable":
+                p_parsed, _ = _try_parse_json(p_text)
+                c_parsed, _ = _try_parse_json(c_text)
+                if p_parsed is not None and c_parsed is not None:
+                    v_diffs = _diff_json_values(p_parsed, c_parsed)
+                    if v_diffs:
+                        eff_status = "diverged"
+                        eff_failure = "json_value_mismatch"
+
+            # QA-55: Plain-text outputs require explicit human/AI-Judge approval or exact match for Workflow Split proof
+            if eff_status == "match" and fp.contract == "text" and hv != "acceptable":
+                if p_text.strip() != c_text.strip():
+                    b["ungraded_text"] += 1
+                    b["failure_types"]["ungraded_text"] = b["failure_types"].get("ungraded_text", 0) + 1
+                    b["p_costs"].append(float(r["primary_cost_usd"] or 0.0))
+                    b["c_costs"].append(float(r["cand_cost_usd"] or 0.0))
+                    if r["primary_e2e_ms"] is not None:
+                        b["p_ms"].append(float(r["primary_e2e_ms"]))
+                    if r["cand_e2e_ms"] is not None:
+                        b["c_ms"].append(float(r["cand_e2e_ms"]))
+                    continue
 
             b["compared"] += 1
             if eff_status == "match":
@@ -1758,6 +1812,9 @@ class CaptureStore:
                 incompatible=b["incompatible"],
                 min_samples=eff_min_samples,
                 min_parity_pct=eff_min_parity,
+                is_generic_prompt=bool(b["is_generic_prompt"]),
+                ungraded_text=int(b["ungraded_text"]),
+                contract=str(b["contract"]),
             )
             share_pct = round((b["total_requests"] / total_captures) * 100.0, 1) if total_captures else 0.0
             wf_monthly_reqs = monthly_volume * (b["total_requests"] / total_captures) if total_captures else 0.0
@@ -1784,6 +1841,19 @@ class CaptureStore:
                 ready_traffic_pct += share_pct
                 ready_monthly_savings += est_savings
 
+            ineligible_reason: Optional[str] = None
+            if status == "generic_prompt":
+                ineligible_reason = "Generic or empty system prompt is too broad to safely offload — use a specific system prompt or pass X-QuantServe-Workflow."
+            elif status == "needs_grading":
+                ineligible_reason = f"{b['ungraded_text']} plain-text response(s) not graded — run `quantserve judge` or review in Studio before offloading."
+            elif status == "low_sample":
+                ineligible_reason = f"Need at least {eff_min_samples} verified sample(s) (have {b['compared']})."
+            elif status == "keep_on_primary":
+                if "json_value_mismatch" in b["failure_types"]:
+                    ineligible_reason = "Strict JSON value mismatch detected — values differed from Primary."
+                else:
+                    ineligible_reason = "Parity below threshold or divergences present."
+
             workflows_out.append(
                 {
                     "workflow_id": wf_id,
@@ -1791,10 +1861,12 @@ class CaptureStore:
                     "contract": b["contract"],
                     "tool_count": b["tool_count"],
                     "phase": b["phase"],
+                    "is_generic_prompt": bool(b["is_generic_prompt"]),
                     "total_requests": b["total_requests"],
                     "traffic_share_pct": share_pct,
                     "compared": b["compared"],
                     "matched": b["matched"],
+                    "ungraded_text": b["ungraded_text"],
                     "needs_review": b["needs_review"],
                     "diverged": b["diverged"],
                     "errors": b["errors"],
@@ -1802,6 +1874,7 @@ class CaptureStore:
                     "parity_pct": parity_pct,
                     "eligible": eligible,
                     "status": status,
+                    "ineligible_reason": ineligible_reason,
                     "est_primary_monthly_usd": est_p_mo,
                     "est_candidate_monthly_usd": est_c_mo,
                     "est_monthly_savings_usd": est_savings,
@@ -1814,12 +1887,21 @@ class CaptureStore:
                 }
             )
 
-        status_rank = {"offloaded": 0, "ready": 1, "auto_reverted": 2, "keep_on_primary": 3, "low_sample": 4}
+        status_rank = {
+            "offloaded": 0,
+            "ready": 1,
+            "auto_reverted": 2,
+            "needs_grading": 3,
+            "keep_on_primary": 4,
+            "generic_prompt": 5,
+            "low_sample": 6,
+        }
         workflows_out.sort(key=lambda w: (status_rank.get(w["status"], 9), -w["est_monthly_savings_usd"], -w["total_requests"]))
 
         return {
             "active_candidate": active_label,
             "enabled": split_enabled,
+            "proof_mode": "strict_json_values + graded_text",
             "min_samples": eff_min_samples,
             "min_parity_pct": eff_min_parity,
             "shadow_sample_rate": shadow_rate,

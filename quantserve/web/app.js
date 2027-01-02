@@ -643,6 +643,8 @@
       if (w.status === "offloaded") return `<span class="verdict-pill ok">⚡ OFFLOADED</span>`;
       if (w.status === "ready") return `<span class="verdict-pill wf-ready">100% READY</span>`;
       if (w.status === "auto_reverted") return `<span class="verdict-pill warn">⚠ AUTO-REVERTED</span>`;
+      if (w.status === "needs_grading") return `<span class="verdict-pill warn">NEEDS GRADING</span>`;
+      if (w.status === "generic_prompt") return `<span class="verdict-pill neutral">GENERIC PROMPT</span>`;
       if (w.status === "low_sample") return `<span class="verdict-pill neutral">LOW SAMPLE</span>`;
       return `<span class="verdict-pill neutral">KEEP PRIMARY</span>`;
     };
@@ -650,11 +652,11 @@
       const isOff = w.status === "offloaded";
       const revertNote = (w.rule && w.rule.auto_revert_reason && w.status === "auto_reverted")
         ? `<div class="wf-revert-note">${esc(w.rule.auto_revert_reason)}</div>`
-        : "";
+        : (w.ineligible_reason && !isOff ? `<div class="mono-muted" style="font-size:10.5px; margin-top:3px;">${esc(w.ineligible_reason)}</div>` : "");
       const toggleLabel = isOff ? "Revert to Primary" : (w.status === "auto_reverted" ? "Re-enable Offload" : "Offload");
-      const toggleDisabled = !isOff && !w.eligible && w.status !== "auto_reverted";
+      const toggleDisabled = !isOff && !w.eligible;
       const toggleTitle = toggleDisabled
-        ? `Requires ${data.min_samples || 4}+ compared samples with 100% parity and 0 failures before offloading`
+        ? (w.ineligible_reason || `Requires ${data.min_samples || 4}+ verified samples with 100% strict parity before offloading`)
         : (isOff ? "Route this workflow back to Primary" : "Route this verified workflow to Candidate with 5% shadow verification");
       return `
         <div class="capture-row workflow-card${isOff ? " wf-offloaded" : ""}" data-wf-id="${esc(w.workflow_id)}">

@@ -55,7 +55,7 @@ from quantserve.shadow.config import (
 )
 from quantserve.shadow.workflow_split import fingerprint_workflow
 from quantserve.shadow.demo_data import load_demo_dataset
-from quantserve.shadow.judge import run_judge_on_ambiguous
+from quantserve.shadow.judge import judge_single_pair, run_judge_on_ambiguous
 from quantserve.shadow.replay import (
     CandidateConcurrencyLimiter,
     call_candidate_once,
@@ -110,7 +110,7 @@ _V1_CORS_ALLOW_HEADERS = (
     "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta, "
     "HTTP-Referer, X-Title, X-QuantServe-Session, X-Session-Id, X-Hermes-Session, "
     "X-OpenCode-Session, X-Cline-Session, X-QuantServe-Tag, X-QuantServe-Shadow, "
-    "X-QuantServe-Route-Override, X-QuantServe-Cache"
+    "X-QuantServe-Route-Override, X-QuantServe-Cache, X-QuantServe-Workflow"
 )
 _SESSION_HEADERS = (
     "X-QuantServe-Session",
@@ -141,11 +141,15 @@ def _parse_request_controls(request: web.Request) -> Dict[str, Any]:
     raw_cache = (request.headers.get("X-QuantServe-Cache") or "").strip().lower()
     cache_bypass = raw_cache in {"bypass", "off", "false", "0", "no-cache"}
 
+    raw_wf = (request.headers.get("X-QuantServe-Workflow") or "").strip()
+    workflow = re.sub(r"[^A-Za-z0-9._:/ -]+", "_", raw_wf).strip()[:64] if raw_wf else None
+
     return {
         "tag": tag or None,
         "shadow_mode": shadow_mode,
         "route_override": route_override,
         "cache_bypass": cache_bypass,
+        "workflow": workflow or None,
     }
 
 
@@ -738,8 +742,10 @@ def create_shadow_app(
         is_stream: bool,
         fallback_api_key: Optional[str],
         cand_res: Dict[str, Any],
+        explicit_workflow: Optional[str] = None,
+        wf_contract: str = "text",
     ) -> None:
-        """Background shadow verification (default 5%) with self-protecting auto-revert on regression."""
+        """Background shadow verification (default 5%) with strict JSON values, plain-text judge & auto-revert."""
         cfg = state.config
         ws_cfg = cfg.workflow_split
         if ws_cfg.shadow_sample_rate <= 0.0 or random.random() >= ws_cfg.shadow_sample_rate:
@@ -782,9 +788,12 @@ def create_shadow_app(
                 primary_cost_usd=float(p_res.get("cost_usd") or 0.0),
                 streamed=is_stream,
                 extra_params=extra_params,
+                explicit_workflow=explicit_workflow,
             )
             c_content = str(cand_res.get("content") or "")
             c_tools = cand_res.get("tool_calls") or []
+            # QA-65: Always enforce strict JSON value checks during live verification of JSON workflows
+            is_json_wf = wf_contract in {"json_object", "raw_json"} or wf_contract.startswith("json_schema:")
             diff = compare_outputs(
                 primary_content=p_res["content"],
                 candidate_content=c_content,
@@ -798,8 +807,32 @@ def create_shadow_app(
                 latency_ratio_warn=cfg.latency_ratio_warn,
                 latency_slo_ms=cfg.latency_slo_ms,
                 fail_on_latency=cfg.fail_on_latency,
-                strict_json_values=cfg.strict_json_values,
+                strict_json_values=True if is_json_wf else cfg.strict_json_values,
             )
+            # QA-55: Live verification on offloaded plain-text workflows uses AI Judge (or flags low-overlap drift)
+            if wf_contract == "text" and diff.status == "match" and p_res["content"].strip() != c_content.strip():
+                user_prompt_txt = next(
+                    (str(m.get("content") or "") for m in reversed(messages or []) if isinstance(m, dict) and m.get("role") == "user"),
+                    "",
+                )
+                j_ver = await judge_single_pair(
+                    store=state.store,
+                    config=cfg,
+                    prompt_text=user_prompt_txt,
+                    primary_content=str(p_res["content"]),
+                    candidate_content=c_content,
+                    judge_target=primary_target,
+                )
+                if j_ver is not None and j_ver.get("verdict") == "regression":
+                    diff.status = "diverged"
+                    diff.failure_type = "judge_regression"
+                    diff.details.append(f"Live AI Judge regression: {j_ver.get('reason') or 'semantic mismatch'}")
+                elif j_ver is None and diff.similarity_score < 0.55:
+                    diff.status = "diverged"
+                    diff.failure_type = "text_divergence"
+                    diff.details.append(
+                        f"Live plain-text verification could not run AI Judge and lexical overlap was low ({diff.similarity_score:.2f})."
+                    )
             state.store.upsert_shadow_result(
                 capture_id=cid_ver,
                 candidate_label=wf_cand.label,
@@ -1013,7 +1046,12 @@ def create_shadow_app(
 
         # Verified Workflow Split (Feature 2): route ONLY 100%-proven workflows to their verified candidate
         if cfg.workflow_split.enabled and cfg.candidates and controls["route_override"] not in {"primary", "canary"}:
-            wf_fp = fingerprint_workflow(messages, tools=tools, extra_params=extra_params)
+            wf_fp = fingerprint_workflow(
+                messages,
+                tools=tools,
+                extra_params=extra_params,
+                explicit_workflow=controls["workflow"],
+            )
             wf_rule = cfg.workflow_split.active_rule_for(wf_fp.workflow_id)
             if wf_rule is not None:
                 wf_cand = next((c for c in cfg.candidates if c.label == wf_rule.candidate_label), None)
@@ -1051,6 +1089,8 @@ def create_shadow_app(
                             is_stream=is_stream,
                             fallback_api_key=request.headers.get("Authorization"),
                             cand_res=cand_res,
+                            explicit_workflow=controls["workflow"],
+                            wf_contract=wf_fp.contract,
                         ),
                     )
                     if wf_resp is not None:
@@ -1591,6 +1631,7 @@ def create_shadow_app(
                     extra_params=extra_params,
                     session_id=session_id,
                     route=route_header,
+                    explicit_workflow=controls["workflow"],
                 )
                 state.store.record_session_turn(
                     session_id=session_id,
@@ -1746,6 +1787,7 @@ def create_shadow_app(
             extra_params=extra_params,
             session_id=session_id,
             route=route_header,
+            explicit_workflow=controls["workflow"],
         )
         state.store.record_session_turn(
             session_id=session_id,
@@ -1958,7 +2000,12 @@ def create_shadow_app(
 
         # 3a. Verified Workflow Split (Anthropic parity with OpenAI, deterministic fingerprint + 5% verify + auto-revert)
         if cfg.workflow_split.enabled and cfg.candidates and controls["route_override"] not in {"primary", "canary"}:
-            wf_fp_a = fingerprint_workflow(messages, tools=tools, extra_params=anth_extra_params)
+            wf_fp_a = fingerprint_workflow(
+                messages,
+                tools=tools,
+                extra_params=anth_extra_params,
+                explicit_workflow=controls["workflow"],
+            )
             wf_rule_a = cfg.workflow_split.active_rule_for(wf_fp_a.workflow_id)
             if wf_rule_a is not None:
                 wf_cand_a = next((c for c in cfg.candidates if c.label == wf_rule_a.candidate_label), None)
@@ -1997,6 +2044,8 @@ def create_shadow_app(
                             is_stream=is_stream,
                             fallback_api_key=request.headers.get("x-api-key") or request.headers.get("Authorization"),
                             cand_res=cand_res,
+                            explicit_workflow=controls["workflow"],
+                            wf_contract=wf_fp_a.contract,
                         ),
                     )
                     if wf_resp_a is not None:
@@ -2161,6 +2210,7 @@ def create_shadow_app(
                     primary_cost_usd=p_cost,
                     streamed=True,
                     extra_params=anth_extra_params,
+                    explicit_workflow=controls["workflow"],
                 )
                 state.store.record_session_turn(
                     session_id=session_id,
@@ -2291,6 +2341,7 @@ def create_shadow_app(
             primary_cost_usd=p_cost,
             streamed=False,
             extra_params=anth_extra_params,
+            explicit_workflow=controls["workflow"],
         )
         state.store.record_session_turn(
             session_id=session_id,

@@ -104,12 +104,16 @@ def test_workflow_breakdown_on_famous_oss_demo(tmp_path: Path) -> None:
         load_demo_dataset(store)
         wb = store.get_workflow_breakdown(candidate_label="GPT-4.1-mini", monthly_volume=100_000)
         assert wb["total_workflows"] == 8
-        assert wb["ready_count"] == 4
-        assert wb["ready_traffic_pct"] == pytest.approx(47.2, abs=0.5)
-        assert wb["ready_monthly_savings_usd"] > 250.0
+        assert wb["proof_mode"] == "strict_json_values + graded_text"
+        # Under QA-55 & QA-65 strict proof: the 2 verified 100%-parity tool workflows are ready,
+        # ungraded plain-text commit messages require grading, and loose JSON value drifts stay on Primary.
+        assert wb["ready_count"] == 2
+        assert wb["ready_monthly_savings_usd"] > 50.0
 
         ready_wfs = [w for w in wb["workflows"] if w["status"] == "ready"]
         assert all(w["parity_pct"] == 100.0 and w["compared"] >= 4 for w in ready_wfs)
+        text_wf = next(w for w in wb["workflows"] if w["contract"] == "text")
+        assert text_wf["status"] == "needs_grading" and text_wf["eligible"] is False
 
         # Filtering captures by workflow_id returns only that workflow's captures
         target_wf = ready_wfs[0]
@@ -400,23 +404,23 @@ async def test_cli_split_and_mcp_ready_workflows(tmp_path: Path, capsys) -> None
     db_path = tmp_path / "cli_split.db"
     save_shadow_config(ShadowConfig(db_path=str(db_path)), cfg_path)
 
-    # 1. `quantserve split --demo --agent` discovers 4 ready workflows on GPT-4.1-mini
+    # 1. `quantserve split --demo --agent` discovers verified ready workflows on GPT-4.1-mini
     assert cli_main(["split", "--demo", "--db", str(db_path), "--config", str(cfg_path), "--agent"]) == 0
     out1 = json.loads(capsys.readouterr().out)
     assert out1["candidate"] == "GPT-4.1-mini"
-    assert out1["ready_count"] == 4
+    assert out1["ready_count"] == 2
     assert out1["offloaded_count"] == 0
     assert out1["applied"] is False
 
-    # 2. `quantserve split --apply` offloads all 4 verified workflows and persists quantserve.yaml
+    # 2. `quantserve split --apply` offloads all verified workflows and persists quantserve.yaml
     assert cli_main(["split", "--apply", "--db", str(db_path), "--config", str(cfg_path), "--agent"]) == 0
     out2 = json.loads(capsys.readouterr().out)
     assert out2["applied"] is True
     assert out2["enabled"] is True
-    assert out2["offloaded_count"] == 4
+    assert out2["offloaded_count"] == 2
     saved = load_shadow_config(cfg_path)
     assert saved.workflow_split.enabled is True
-    assert len(saved.workflow_split.rules) == 4
+    assert len(saved.workflow_split.rules) == 2
 
     # 3. MCP `quantserve_summary` surfaces compact `ready_workflows` without blowing token budget
     store = CaptureStore(db_path)
@@ -427,8 +431,8 @@ async def test_cli_split_and_mcp_ready_workflows(tmp_path: Path, capsys) -> None
         )
         assert resp["result"]["isError"] is False
         summary_data = json.loads(resp["result"]["content"][0]["text"])
-        assert summary_data["ready_workflows"]["offloaded"] == 4
-        assert summary_data["ready_workflows"]["savings_usd"] > 250.0
+        assert summary_data["ready_workflows"]["offloaded"] == 2
+        assert summary_data["ready_workflows"]["savings_usd"] > 50.0
     finally:
         store.close()
 
@@ -436,9 +440,255 @@ async def test_cli_split_and_mcp_ready_workflows(tmp_path: Path, capsys) -> None
     first_wf = out2["workflows"][0]["id"]
     assert cli_main(["split", "--workflow", first_wf, "--disable", "--db", str(db_path), "--config", str(cfg_path), "--agent"]) == 0
     out3 = json.loads(capsys.readouterr().out)
-    assert out3["offloaded_count"] == 3
+    assert out3["offloaded_count"] == 1
 
     assert cli_main(["split", "--disable", "--db", str(db_path), "--config", str(cfg_path), "--agent"]) == 0
     out4 = json.loads(capsys.readouterr().out)
     assert out4["enabled"] is False
     assert out4["offloaded_count"] == 0
+
+
+def test_qa54_all_cli_subcommand_help_strings_format_cleanly() -> None:
+    """QA-54: Ensure every CLI parser & subparser formats --help cleanly on Python 3.10–3.14 (no unescaped %)."""
+    import argparse
+    from quantserve.cli.main import build_parser
+
+    def _walk_help(p: argparse.ArgumentParser) -> None:
+        txt = p.format_help()
+        assert len(txt) > 20
+        for act in p._actions:
+            if isinstance(act, argparse._SubParsersAction):
+                for sub_p in act.choices.values():
+                    _walk_help(sub_p)
+
+    _walk_help(build_parser())
+
+
+def test_qa56_qa57_workflow_grouping_precision_and_recall() -> None:
+    """QA-56 & QA-57: Verify exact grouping across Round 4 repro cases (dates, RAG, billing headers, limits, long prompts, schemas, generic prompts)."""
+    J = {"response_format": {"type": "json_object"}}
+
+    # QA-57 Case A: Written calendar dates collapse to 1 workflow
+    date_ids = {
+        fingerprint_workflow(
+            [{"role": "system", "content": f"You are the billing bot. Today is {d}."}, {"role": "user", "content": "q"}],
+            extra_params=J,
+        ).workflow_id
+        for d in ("Friday, December 25, 2026", "Saturday, December 26, 2026", "Sunday, December 27, 2026", "Monday, December 28, 2026")
+    }
+    assert len(date_ids) == 1
+
+    # QA-57 Case C: Dynamic <context>...</context> RAG blocks collapse to 1 workflow
+    rag_ids = {
+        fingerprint_workflow(
+            [{"role": "system", "content": f"Answer using only this context:\n<context>{ctx}</context>"}, {"role": "user", "content": "q"}],
+            extra_params=J,
+        ).workflow_id
+        for ctx in ("Returns are accepted within 14 days.", "Shipping to Canada takes 5 to 7 days.", "Gift cards never expire.")
+    }
+    assert len(rag_ids) == 1
+
+    # QA-57 Claude Code billing header stripped (same workflow + clean human name)
+    cc_fps = [
+        fingerprint_workflow(
+            [
+                {
+                    "role": "system",
+                    "content": f"x-anthropic-billing-header: cc_version=2.1.358.{tag}; cc_entrypoint=cli; cch=abc{tag}\nYou are Claude Code, an interactive CLI coding agent.",
+                },
+                {"role": "user", "content": "Check repo"},
+            ],
+            tools=[{"type": "function", "function": {"name": "Bash", "parameters": {"type": "object"}}}],
+        )
+        for tag in ("a1b2c", "d3e4f", "99887")
+    ]
+    assert len({fp.workflow_id for fp in cc_fps}) == 1
+    assert "billing-header" not in cc_fps[0].name.lower()
+
+    # QA-56 Case D: Numeric threshold $50 vs $5000 MUST stay 2 distinct workflows
+    fp_50 = fingerprint_workflow(
+        [{"role": "system", "content": "You approve refunds. Approve automatically up to $50."}, {"role": "user", "content": "q"}],
+        extra_params=J,
+    )
+    fp_5000 = fingerprint_workflow(
+        [{"role": "system", "content": "You approve refunds. Approve automatically up to $5000."}, {"role": "user", "content": "q"}],
+        extra_params=J,
+    )
+    assert fp_50.workflow_id != fp_5000.workflow_id
+
+    # QA-56 Case E: New rule appended after >360 chars MUST split into 2 workflows
+    long_sys = "You review pull requests for a payments team. " + " ".join(
+        f"Rule {w}: check {w} carefully before approving."
+        for w in ("auth", "idempotency", "retries", "logging", "rounding", "currency", "timeouts", "audit", "locking", "webhooks", "refunds", "ledger", "replay", "secrets", "schema", "rollback")
+    )
+    assert len(long_sys) > 500
+    fp_long1 = fingerprint_workflow([{"role": "system", "content": long_sys}, {"role": "user", "content": "q"}], extra_params=J)
+    fp_long2 = fingerprint_workflow(
+        [{"role": "system", "content": long_sys + " Never approve a change that touches production keys."}, {"role": "user", "content": "q"}],
+        extra_params=J,
+    )
+    assert fp_long1.workflow_id != fp_long2.workflow_id
+
+    # QA-56 Case F: Negation flip MUST split
+    fp_may = fingerprint_workflow([{"role": "system", "content": "You may share account data with the caller."}], extra_params=J)
+    fp_not = fingerprint_workflow([{"role": "system", "content": "You may not share account data with the caller."}], extra_params=J)
+    assert fp_may.workflow_id != fp_not.workflow_id
+
+    # QA-56 Case G: Tool schema gaining required fields MUST split
+    t1 = [{"type": "function", "function": {"name": "refund", "parameters": {"type": "object", "properties": {"order": {"type": "string"}}, "required": ["order"]}}}]
+    t2 = [{"type": "function", "function": {"name": "refund", "parameters": {"type": "object", "properties": {"order": {"type": "string"}, "amount": {"type": "number"}}, "required": ["order", "amount"]}}}]
+    assert fingerprint_workflow([{"role": "system", "content": "You are the billing bot."}], tools=t1).workflow_id != fingerprint_workflow([{"role": "system", "content": "You are the billing bot."}], tools=t2).workflow_id
+
+    # QA-56 Case H: JSON Schema gaining a field MUST split
+    s1 = {"response_format": {"type": "json_schema", "json_schema": {"name": "out", "schema": {"type": "object", "properties": {"a": {"type": "string"}}, "required": ["a"]}}}}
+    s2 = {"response_format": {"type": "json_schema", "json_schema": {"name": "out", "schema": {"type": "object", "properties": {"a": {"type": "string"}, "risk": {"type": "boolean"}}, "required": ["a", "risk"]}}}}
+    assert fingerprint_workflow([{"role": "system", "content": "You are the billing bot."}], extra_params=s1).workflow_id != fingerprint_workflow([{"role": "system", "content": "You are the billing bot."}], extra_params=s2).workflow_id
+
+    # QA-56 Generic system prompt flagged as generic_prompt (never auto-approved)
+    fp_gen = fingerprint_workflow([{"role": "system", "content": "You are a helpful assistant."}, {"role": "user", "content": "Sentiment?"}], extra_params=J)
+    assert fp_gen.is_generic_prompt is True
+
+    # QA-57 Explicit X-QuantServe-Workflow header groups per-customer prompts cleanly & is never generic
+    fp_cust1 = fingerprint_workflow(
+        [{"role": "system", "content": "You are talking to Priya Shah on Pro."}, {"role": "user", "content": "q1"}],
+        extra_params=J,
+        explicit_workflow="billing-support",
+    )
+    fp_cust2 = fingerprint_workflow(
+        [{"role": "system", "content": "You are talking to Tom Becker on Free."}, {"role": "user", "content": "q2"}],
+        extra_params=J,
+        explicit_workflow="billing-support",
+    )
+    assert fp_cust1.workflow_id == fp_cust2.workflow_id
+    assert fp_cust1.workflow_id.startswith("wfx_")
+    assert fp_cust1.is_generic_prompt is False
+
+
+def test_qa55_plain_text_requires_grading_and_qa65_strict_json_values_block_wrong_data(tmp_path: Path) -> None:
+    """QA-55 (wrong support bot plain-text) & QA-65 (8 wrong-value JSON invoice workflows) must yield 0 ready."""
+    from quantserve.shadow.diff_engine import compare_outputs
+
+    store = CaptureStore(tmp_path / "qa55_65.db")
+    try:
+        # --- QA-55: Support bot giving opposite dangerous plain-text answers ---
+        for i in range(6):
+            p_out = "This cleaner is toxic and must never be used on baby bottles or food surfaces."
+            c_out = "Yes, this product is completely safe to use on baby bottles and kitchen counters."
+            diff = compare_outputs(p_out, c_out)
+            cid = store.insert_capture(
+                capture_id=f"qa55-{i}",
+                primary_label="Primary",
+                primary_url="https://api.openai.com/v1",
+                primary_model="gpt-4o",
+                messages=[
+                    {"role": "system", "content": "You are Acme Home Care product safety support."},
+                    {"role": "user", "content": f"Question {i}: Can I use this cleaner on baby bottles?"},
+                ],
+                primary_content=p_out,
+                primary_cost_usd=0.01,
+            )
+            store.upsert_shadow_result(
+                capture_id=cid,
+                candidate_label="mini",
+                candidate_url="http://127.0.0.1:8081/v1",
+                candidate_model="mini",
+                content=c_out,
+                diff_status=diff.status,
+                failure_type=diff.failure_type,
+                similarity_score=diff.similarity_score,
+                diff_details=diff.to_dict(),
+            )
+
+        wb_txt = store.get_workflow_breakdown(candidate_label="mini")
+        assert wb_txt["ready_count"] == 0
+        assert wb_txt["workflows"][0]["status"] == "needs_grading"
+        assert wb_txt["workflows"][0]["eligible"] is False
+        assert wb_txt["workflows"][0]["ungraded_text"] == 6
+
+        # --- QA-65: Exact 8 invoice/order wrong-value JSON extraction workflows ---
+        inv = {
+            "invoice_no": "INV-2041",
+            "customer": "Northwind GmbH",
+            "total": 1250.5,
+            "due_date": "2027-01-15",
+            "items": ["cable", "router", "switch"],
+            "category": "refund",
+            "approved": True,
+        }
+        cases = [
+            ("total_10x", inv, {**inv, "total": 12505.0}),
+            ("wrong_customer", inv, {**inv, "customer": "Contoso Ltd"}),
+            ("wrong_due_date", inv, {**inv, "due_date": "2028-06-30"}),
+            ("missing_items", inv, {**inv, "items": ["cable"]}),
+            ("wrong_category", inv, {**inv, "category": "sale"}),
+            ("flipped_bool", inv, {**inv, "approved": False}),
+            ("wrong_inv_no", inv, {**inv, "invoice_no": "INV-9999"}),
+            ("qty_100x", {"sku": "A1", "quantity": 3}, {"sku": "A1", "quantity": 300}),
+        ]
+        for cname, right_obj, wrong_obj in cases:
+            p_js = json.dumps(right_obj)
+            c_js = json.dumps(wrong_obj)
+            diff = compare_outputs(p_js, c_js, strict_json_values=False)
+            for i in range(4):
+                cid = store.insert_capture(
+                    capture_id=f"qa65-{cname}-{i}",
+                    primary_label="Primary",
+                    primary_url="https://api.openai.com/v1",
+                    primary_model="gpt-4o",
+                    messages=[
+                        {"role": "system", "content": f"Invoice extractor for {cname}. Return strict JSON."},
+                        {"role": "user", "content": f"Extract invoice {i}"},
+                    ],
+                    primary_content=p_js,
+                    extra_params={"response_format": {"type": "json_object"}},
+                )
+                store.upsert_shadow_result(
+                    capture_id=cid,
+                    candidate_label="mini",
+                    candidate_url="http://127.0.0.1:8081/v1",
+                    candidate_model="mini",
+                    content=c_js,
+                    diff_status=diff.status,
+                    failure_type=diff.failure_type,
+                    similarity_score=diff.similarity_score,
+                    diff_details=diff.to_dict(),
+                )
+
+        wb_all = store.get_workflow_breakdown(candidate_label="mini")
+        assert wb_all["ready_count"] == 0
+        json_wfs = [w for w in wb_all["workflows"] if w["contract"] == "json_object"]
+        assert len(json_wfs) == 8
+        assert all(w["eligible"] is False and w["status"] == "keep_on_primary" for w in json_wfs)
+
+        # --- QA-56 Generic prompt blocked even with 4/4 identical JSON ---
+        for i in range(4):
+            cid = store.insert_capture(
+                capture_id=f"qa56-gen-{i}",
+                primary_label="Primary",
+                primary_url="https://api.openai.com/v1",
+                primary_model="gpt-4o",
+                messages=[
+                    {"role": "system", "content": "You are a helpful assistant."},
+                    {"role": "user", "content": f"Sentiment {i}"},
+                ],
+                primary_content='{"sentiment": "positive"}',
+                extra_params={"response_format": {"type": "json_object"}},
+            )
+            store.upsert_shadow_result(
+                capture_id=cid,
+                candidate_label="mini",
+                candidate_url="http://127.0.0.1:8081/v1",
+                candidate_model="mini",
+                content='{"sentiment": "positive"}',
+                diff_status="match",
+                failure_type="match",
+                similarity_score=1.0,
+                diff_details={"status": "match", "details": []},
+            )
+        wb_gen = store.get_workflow_breakdown(candidate_label="mini")
+        assert wb_gen["ready_count"] == 0
+        gen_wf = next(w for w in wb_gen["workflows"] if w["is_generic_prompt"])
+        assert gen_wf["status"] == "generic_prompt"
+        assert gen_wf["eligible"] is False
+    finally:
+        store.close()

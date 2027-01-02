@@ -1146,7 +1146,7 @@ def cmd_split(args: Any) -> int:
     tbl = Table(
         title=(
             f"QuantServe Verified Workflow Split ({breakdown['active_candidate'] or 'No candidate'} · "
-            f"shadow verify {int(round(breakdown['shadow_sample_rate'] * 100))}% · auto-revert ON)"
+            f"strict JSON + graded text · shadow verify {int(round(breakdown['shadow_sample_rate'] * 100))}% · auto-revert ON)"
         )
     )
     tbl.add_column("Workflow ID", style="bold cyan")
@@ -1159,6 +1159,8 @@ def cmd_split(args: Any) -> int:
         "offloaded": "[bold green]⚡ OFFLOADED[/bold green]",
         "ready": "[bold cyan]✓ READY TO OFFLOAD[/bold cyan]",
         "auto_reverted": "[bold yellow]⚠ AUTO-REVERTED[/bold yellow]",
+        "needs_grading": "[yellow]Needs AI Judge / Review[/yellow]",
+        "generic_prompt": "[dim]Generic prompt (blocked)[/dim]",
         "keep_on_primary": "[dim]Keep on Primary[/dim]",
         "low_sample": "[dim]Low sample[/dim]",
     }

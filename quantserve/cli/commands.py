@@ -53,6 +53,7 @@ from quantserve.shadow.config import (
     is_private_or_local_url,
     load_shadow_config,
     redact_payload,
+    resolve_db_path,
     save_shadow_config,
 )
 from quantserve.shadow.demo_data import load_demo_dataset
@@ -78,7 +79,8 @@ console = Console()
 
 def cmd_ui(args: Any) -> int:
     """Launch the unified Local Web UI + Drop-In OpenAI Shadow Proxy."""
-    cfg_path = Path(args.config) if getattr(args, "config", None) else DEFAULT_CONFIG_PATH
+    cfg_arg = getattr(args, "config", None)
+    cfg_path = Path(cfg_arg) if cfg_arg else DEFAULT_CONFIG_PATH
     cfg = load_shadow_config(cfg_path)
     if getattr(args, "host", None):
         cfg.host = args.host
@@ -87,7 +89,8 @@ def cmd_ui(args: Any) -> int:
     if getattr(args, "db", None):
         cfg.db_path = args.db
 
-    store = CaptureStore(cfg.db_path)
+    resolved_db = resolve_db_path(cfg, db_override=getattr(args, "db", None), config_path=cfg_arg)
+    store = CaptureStore(resolved_db)
     if getattr(args, "demo", False):
         load_demo_dataset(store)
 
@@ -103,7 +106,7 @@ def cmd_ui(args: Any) -> int:
     info.add_row("Primary", f"{cfg.primary.label} → {cfg.primary.model}")
     if cfg.candidates:
         info.add_row("Candidate", f"{cfg.candidates[0].label} → {cfg.candidates[0].model}")
-    info.add_row("SQLite Store", str(Path(cfg.db_path).resolve()))
+    info.add_row("SQLite Store", store.resolved_db_path)
     info.add_row("Spend Guard", f"${cfg.max_daily_spend_usd:.2f}/day · sample={int(cfg.sample_rate * 100)}% · cache={'on' if cfg.use_cache else 'off'}")
     info.add_row(
         "Quota Savers",
@@ -301,11 +304,13 @@ def cmd_init(args: Any) -> int:
 
 def cmd_status(args: Any) -> int:
     """Show shadow migration status — compact ~150-token digest in `--agent` mode."""
-    cfg = load_shadow_config(getattr(args, "config", None))
-    db_path = getattr(args, "db", None) or cfg.db_path
-    store = CaptureStore(db_path)
+    cfg_arg = getattr(args, "config", None)
+    cfg = load_shadow_config(cfg_arg)
+    db_path = resolve_db_path(cfg, db_override=getattr(args, "db", None), config_path=cfg_arg)
+    wants_demo = bool(getattr(args, "demo", False))
+    store = CaptureStore(db_path, create=wants_demo)
     try:
-        if getattr(args, "demo", False) and store.get_summary()["total_captures"] == 0:
+        if wants_demo and store.get_summary()["total_captures"] == 0:
             load_demo_dataset(store)
         vol = getattr(args, "monthly_volume", None) or cfg.monthly_request_volume
         summary = store.get_summary(candidate_label=getattr(args, "candidate", None), monthly_volume=vol)
@@ -350,10 +355,26 @@ def cmd_status(args: Any) -> int:
 
     table = Table(title=f"QuantServe Shadow Status ({summary['active_candidate'] or 'No candidate'})", show_header=False, box=None)
     table.add_column("Metric", style="bold cyan")
-    table.add_column("Value")
-    verdict_detail = summary.get("verdict_summary") or f"{summary['parity_pct']}% parity across {summary['compared']} reqs"
+    table.add_column("Value", overflow="fold")
+    if summary["verdict"] == "NO_DATA":
+        if summary.get("db_exists") is False:
+            verdict_detail = "Database not found"
+        elif summary.get("active_candidate") and summary.get("total_captures", 0) > 0:
+            verdict_detail = f"No compared captures for '{summary['active_candidate']}'"
+        else:
+            verdict_detail = "No compared captures yet"
+    else:
+        verdict_detail = summary.get("verdict_summary") or f"{summary['parity_pct']}% parity across {summary['compared']} reqs"
     verdict_line = f"[bold]{summary['verdict']}[/bold] ({verdict_detail})"
     table.add_row("Verdict", verdict_line)
+    if summary["verdict"] == "NO_DATA":
+        db_label = summary.get("db_path") or str(Path(db_path).resolve())
+        if summary.get("db_exists") is False:
+            table.add_row("Database", f"[yellow]{db_label} (not found)[/yellow]")
+        else:
+            table.add_row("Database", db_label)
+        hint = summary.get("db_hint") or "Pass --db <path> or --config <path> to point to another capture database."
+        table.add_row("Hint", hint)
     sb = summary.get("self_baseline")
     if isinstance(sb, dict) and sb.get("compared", 0) > 0:
         rel = f" · candidate is {sb['relative_parity_pct']}% of Primary ceiling" if sb.get("relative_parity_pct") is not None else ""
@@ -458,15 +479,30 @@ def cmd_status(args: Any) -> int:
 
 def cmd_inspect(args: Any) -> int:
     """Inspect one captured request ID (compact ~200-token output in `--agent` mode)."""
-    cfg = load_shadow_config(getattr(args, "config", None))
-    store = CaptureStore(getattr(args, "db", None) or cfg.db_path)
+    cfg_arg = getattr(args, "config", None)
+    cfg = load_shadow_config(cfg_arg)
+    db_path = resolve_db_path(cfg, db_override=getattr(args, "db", None), config_path=cfg_arg)
+    store = CaptureStore(db_path, create=False)
     try:
         detail = store.get_capture_detail(args.capture_id)
+        db_exists = store.exists
+        resolved_db = store.resolved_db_path
     finally:
         store.close()
 
     if not detail:
-        print(f"Error: Capture '{args.capture_id}' not found. Run `quantserve status` to list sample IDs.", file=os.sys.stderr)
+        if not db_exists:
+            print(
+                f"Error: Capture '{args.capture_id}' not found — database does not exist at {resolved_db}. "
+                "Pass --db <path> or --config <path> to point to another database.",
+                file=os.sys.stderr,
+            )
+        else:
+            print(
+                f"Error: Capture '{args.capture_id}' not found in {resolved_db}. "
+                "Run `quantserve status` to list sample IDs, or pass --db <path> or --config <path> to read another database.",
+                file=os.sys.stderr,
+            )
         return 1
 
     compact = format_compact_inspect(
@@ -495,9 +531,9 @@ def cmd_inspect(args: Any) -> int:
 
 def cmd_replay(args: Any) -> int:
     """Replay captured SQLite requests or an uploaded JSONL/CSV log against a candidate model."""
-    cfg = load_shadow_config(getattr(args, "config", None))
-    if getattr(args, "db", None):
-        cfg.db_path = args.db
+    cfg_arg = getattr(args, "config", None)
+    cfg = load_shadow_config(cfg_arg)
+    cfg.db_path = resolve_db_path(cfg, db_override=getattr(args, "db", None), config_path=cfg_arg)
     if getattr(args, "no_cache", False):
         cfg.use_cache = False
 
@@ -867,9 +903,9 @@ def cmd_scan(args: Any) -> int:
 
 def cmd_mcp(args: Any) -> int:
     """Run the ultra-thin 3-tool stdio MCP server."""
-    cfg = load_shadow_config(getattr(args, "config", None))
-    if getattr(args, "db", None):
-        cfg.db_path = args.db
+    cfg_arg = getattr(args, "config", None)
+    cfg = load_shadow_config(cfg_arg)
+    cfg.db_path = resolve_db_path(cfg, db_override=getattr(args, "db", None), config_path=cfg_arg)
     return run_stdio_mcp_server(config=cfg)
 
 
@@ -885,10 +921,10 @@ def cmd_skill(args: Any) -> int:
 
 def cmd_bridge(args: Any) -> int:
     """Synthesize a Candidate Auto-Bridge adapter from shadow failures, prove parity lift at $0 Primary cost, and optionally enable it."""
-    cfg_path = Path(getattr(args, "config", None) or DEFAULT_CONFIG_PATH)
+    cfg_arg = getattr(args, "config", None)
+    cfg_path = Path(cfg_arg or DEFAULT_CONFIG_PATH)
     cfg = load_shadow_config(cfg_path)
-    if getattr(args, "db", None):
-        cfg.db_path = args.db
+    resolved_db = resolve_db_path(cfg, db_override=getattr(args, "db", None), config_path=cfg_arg)
 
     if getattr(args, "disable", False):
         if not cfg.candidates:
@@ -904,7 +940,7 @@ def cmd_bridge(args: Any) -> int:
             console.print(f"[bold yellow]Auto-Bridge disabled[/bold yellow] for {target_cand.label} ({saved})")
         return 0
 
-    store = CaptureStore(cfg.db_path)
+    store = CaptureStore(resolved_db)
     try:
         res = asyncio.run(
             prove_bridge_profile(
@@ -968,9 +1004,9 @@ def cmd_bridge(args: Any) -> int:
 
 def cmd_judge(args: Any) -> int:
     """Opt-in AI Judge: grades ONLY ambiguous plain-text shadow diffs not already caught deterministically."""
-    cfg = load_shadow_config(getattr(args, "config", None))
-    if getattr(args, "db", None):
-        cfg.db_path = args.db
+    cfg_arg = getattr(args, "config", None)
+    cfg = load_shadow_config(cfg_arg)
+    cfg.db_path = resolve_db_path(cfg, db_override=getattr(args, "db", None), config_path=cfg_arg)
     store = CaptureStore(cfg.db_path)
     try:
         judge_target = None
@@ -1188,15 +1224,24 @@ def cmd_split(args: Any) -> int:
 
 def cmd_task(args: Any) -> int:
     """List agent sessions or mark task-level pass/fail outcomes (`quantserve task mark|list`)."""
-    cfg = load_shadow_config(getattr(args, "config", None))
-    store = CaptureStore(getattr(args, "db", None) or cfg.db_path)
+    cfg_arg = getattr(args, "config", None)
+    cfg = load_shadow_config(cfg_arg)
+    db_path = resolve_db_path(cfg, db_override=getattr(args, "db", None), config_path=cfg_arg)
+    store = CaptureStore(db_path, create=False)
     try:
         action = getattr(args, "task_action", "list")
         if action == "mark":
             outcome = None if args.outcome == "clear" else args.outcome
             updated = store.set_session_outcome(args.session_id, outcome, getattr(args, "note", None))
             if not updated:
-                print(f"Error: Session '{args.session_id}' not found. Run `quantserve task list` to see sessions.", file=os.sys.stderr)
+                if not store.exists:
+                    print(
+                        f"Error: Session '{args.session_id}' not found — database does not exist at {store.resolved_db_path}. "
+                        "Pass --db <path> or --config <path> to point to another database.",
+                        file=os.sys.stderr,
+                    )
+                else:
+                    print(f"Error: Session '{args.session_id}' not found. Run `quantserve task list` to see sessions.", file=os.sys.stderr)
                 return 1
             if getattr(args, "json", False):
                 print(json.dumps({"ok": True, "session_id": args.session_id, "outcome": outcome}))
@@ -1206,6 +1251,8 @@ def cmd_task(args: Any) -> int:
 
         sessions = store.list_sessions(limit=int(getattr(args, "limit", 30)), route=getattr(args, "route", None))
         summary = store.get_session_summary()
+        db_exists = store.exists
+        resolved_db = store.resolved_db_path
     finally:
         store.close()
 
@@ -1217,7 +1264,14 @@ def cmd_task(args: Any) -> int:
         return 0
 
     if not sessions:
-        console.print("[dim]No agent sessions recorded yet.[/dim]")
+        if not db_exists:
+            console.print(
+                f"[dim]No agent sessions recorded — database not found at {resolved_db}. "
+                "Pass --db <path> or --config <path> to point to another database.[/dim]",
+                soft_wrap=True,
+            )
+        else:
+            console.print("[dim]No agent sessions recorded yet.[/dim]")
         return 0
 
     tbl = Table(title="QuantServe Agent Sessions (mark with `quantserve task mark <session_id> pass|fail`)")

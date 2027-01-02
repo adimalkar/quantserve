@@ -14,6 +14,7 @@ Supports:
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 from typing import Any, Dict, List, Optional, Tuple
@@ -902,12 +903,14 @@ def _extract_codex_usage_delta(
 def _parse_codex_rollout(
     items: List[Tuple[int, Dict[str, Any]]],
     warnings: List[str],
+    filename: str = "",
 ) -> List[Dict[str, Any]]:
-    """Extract replayable conversation & tool-calling turns from a native Codex rollout JSONL (QA-48).
+    """Extract replayable conversation & tool-calling turns from a native Codex rollout JSONL (QA-48, QA-71).
 
     - Coalesces commentary text + parallel tool calls within the same assistant turn into ONE row.
     - Reads token usage from `event_msg` (`token_count`) and `token_usage_record` events.
     - Reconstructs OpenAI tool definitions from observed calls + built-in Codex schemas and attaches them to every turn.
+    - Scopes turn IDs with a per-session hash so importing multiple Codex rollouts never collides (QA-71).
     """
     rows: List[Dict[str, Any]] = []
     history: List[Dict[str, Any]] = []
@@ -916,6 +919,7 @@ def _parse_codex_rollout(
     session_id: Optional[str] = None
     turn_idx = 0
     prev_total_usage: Tuple[int, int] = (0, 0)
+    fallback_seed = f"{filename}:{json.dumps(items[0][1], sort_keys=True, default=str)[:512]}" if items else filename
 
     pending: Optional[Dict[str, Any]] = None
 
@@ -931,10 +935,12 @@ def _parse_codex_rollout(
             return
         if history:
             turn_idx += 1
-            rid = str(turn["rid"] or f"turn_{turn_idx}")[:24]
+            sess_key = session_id or fallback_seed
+            sess_hash = hashlib.sha256(sess_key.encode("utf-8")).hexdigest()[:8]
+            rid = str(turn["rid"] or f"turn_{turn_idx}")[:20]
             rows.append(
                 {
-                    "id": f"codex_{rid}_{turn_idx}",
+                    "id": f"codex_{sess_hash}_{rid}_{turn_idx}",
                     "session_id": session_id,
                     "messages": [dict(m) for m in history],
                     "tools": None,  # Populated below once all session tools are collected
@@ -1199,7 +1205,7 @@ def parse_uploaded_logs_universal(
     if _is_claude_code_session(raw_items):
         return _parse_claude_code_session(raw_items, warnings), warnings
     if _is_codex_rollout(raw_items):
-        return _parse_codex_rollout(raw_items, warnings), warnings
+        return _parse_codex_rollout(raw_items, warnings, filename=filename), warnings
     if _is_openai_batch_stream(raw_items):
         return _parse_openai_batch_stream(raw_items, warnings), warnings
 

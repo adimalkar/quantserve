@@ -174,12 +174,75 @@ def check_primary_env_warning(target: "EndpointTarget") -> Optional[str]:
 
 _LOCAL_HOSTS = {"localhost", "127.0.0.1", "0.0.0.0", "::1"}
 
+_SECRET_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
+    # Stripe / OpenAI / Anthropic / GitHub / AWS / Slack / Google / SendGrid / JWT / Bearer
+    (re.compile(r"\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{12,}\b"), "[REDACTED_SECRET]"),
+    (re.compile(r"\bsk-(?:proj-|ant-api[0-9]+-)?[A-Za-z0-9_-]{16,}\b"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\b(?:pk|rk)-[A-Za-z0-9_-]{16,}\b"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"), "[REDACTED_SECRET]"),
+    (re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}\b"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\bAIza[0-9A-Za-z_-]{35}\b"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"), "[REDACTED_JWT]"),
+    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}\b"), "Bearer [REDACTED_TOKEN]"),
+    # Database / cache / broker URLs with embedded credentials
+    (
+        re.compile(
+            r"(?i)\b(postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis|rediss|amqp|amqps|mssql|sqlserver)://"
+            r"[^\s'\"`<>:@/]{1,80}:[^\s'\"`<>@/]{1,200}@"
+        ),
+        r"\1://[REDACTED_CREDENTIALS]@",
+    ),
+    # ADO.NET / SQL Server / ODBC inline connection string passwords
+    (re.compile(r"(?i)\b(Password|Pwd)\s*=\s*[^;,\s'\"`]{4,200}"), r"\1=[REDACTED_SECRET]"),
+)
+
+_SECRET_KV_TOKENS: Tuple[str, ...] = (
+    "password",
+    "passwd",
+    "db_pass",
+    "secret",
+    "jwt_key",
+    "jwt_secret",
+    "signing_key",
+    "api_key",
+    "apikey",
+    "access_token",
+    "auth_token",
+    "client_secret",
+    "private_key",
+    "encryption_key",
+    "master_key",
+    "connectionstring",
+    "connection_string",
+    "database_url",
+)
+
+_PLACEHOLDER_SECRET_MARKERS: Tuple[str, ...] = (
+    "[redacted",
+    "${",
+    "{{",
+    "os.environ",
+    "os.getenv",
+    "process.env",
+    "env.",
+    "changeme",
+    "change_me",
+    "change-me",
+    "your_",
+    "your-",
+    "example",
+    "placeholder",
+    "<your",
+    "xxxx",
+)
+
 _PII_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "[REDACTED_EMAIL]"),
     (re.compile(r"\b\d{3}-\d{2}-\d{4}\b"), "[REDACTED_SSN]"),
     (re.compile(r"\b(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}\b"), "[REDACTED_PHONE]"),
-    (re.compile(r"\b(?:sk|pk|rk|ghp|gho|xoxb|xoxp)-[A-Za-z0-9_-]{16,}\b"), "[REDACTED_API_KEY]"),
-    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{12,}\b"), "Bearer [REDACTED_TOKEN]"),
 )
 
 
@@ -275,9 +338,148 @@ def estimate_cost_usd(
     return round((prompt_tokens * in_p + completion_tokens * out_p) / 1_000_000.0, 6)
 
 
+def _redact_pem_blocks(text: str) -> Tuple[str, int]:
+    """Linear-time PEM private key block redactor (no regex backtracking)."""
+    if "PRIVATE KEY-----" not in text:
+        return text, 0
+    parts: List[str] = []
+    pos = 0
+    count = 0
+    begin_marker = "-----BEGIN "
+    end_marker = "PRIVATE KEY-----"
+    while True:
+        start = text.find(begin_marker, pos)
+        if start == -1:
+            parts.append(text[pos:])
+            break
+        line_end = text.find("\n", start)
+        hdr = text[start : (line_end if line_end != -1 else len(text))]
+        if end_marker not in hdr:
+            parts.append(text[pos : start + len(begin_marker)])
+            pos = start + len(begin_marker)
+            continue
+        end_tag = text.find("-----END ", start + len(begin_marker))
+        if end_tag != -1:
+            end_close = text.find(end_marker, end_tag)
+            if end_close != -1:
+                parts.append(text[pos:start])
+                parts.append("[REDACTED_PRIVATE_KEY]")
+                pos = end_close + len(end_marker)
+                count += 1
+                continue
+        parts.append(text[pos:start])
+        parts.append("[REDACTED_PRIVATE_KEY]")
+        count += 1
+        break
+    return "".join(parts), count
+
+
+def _redact_secret_kv_lines(text: str) -> Tuple[str, int]:
+    """Line-by-line O(N) masker for YAML/JSON/env/code secret assignments (QA-68)."""
+    if not text or (":" not in text and "=" not in text):
+        return text, 0
+    out_lines: List[str] = []
+    count = 0
+    for line in text.splitlines(keepends=True):
+        low_line = line.lower()
+        if not any(tok in low_line for tok in _SECRET_KV_TOKENS):
+            out_lines.append(line)
+            continue
+        # Find separator (`:` or `=`) outside quotes on the left key
+        sep_idx = -1
+        for ch in ("=", ":"):
+            idx = line.find(ch)
+            if idx > 0 and (sep_idx == -1 or idx < sep_idx):
+                sep_idx = idx
+        if sep_idx <= 0:
+            out_lines.append(line)
+            continue
+        lhs = line[:sep_idx]
+        lhs_low = lhs.lower()
+        if not any(tok in lhs_low for tok in _SECRET_KV_TOKENS):
+            out_lines.append(line)
+            continue
+        rhs = line[sep_idx + 1 :]
+        eol = ""
+        if rhs.endswith("\r\n"):
+            eol = "\r\n"
+            rhs_body = rhs[:-2]
+        elif rhs.endswith("\n"):
+            eol = "\n"
+            rhs_body = rhs[:-1]
+        else:
+            rhs_body = rhs
+        lead_ws_len = len(rhs_body) - len(rhs_body.lstrip(" \t"))
+        lead_ws = rhs_body[:lead_ws_len]
+        val_part = rhs_body[lead_ws_len:]
+        # Preserve trailing comma/semicolon for JSON/JS/Python literals
+        trail = ""
+        val_stripped = val_part.rstrip()
+        if val_stripped.endswith((",", ";")):
+            trail = val_stripped[-1]
+            val_stripped = val_stripped[:-1].rstrip()
+        quote = ""
+        inner = val_stripped
+        if len(val_stripped) >= 2 and val_stripped[0] == val_stripped[-1] and val_stripped[0] in {"'", '"'}:
+            quote = val_stripped[0]
+            inner = val_stripped[1:-1]
+        inner_low = inner.strip().lower()
+        # Skip empty, structural, boolean, null, env-lookup, or obvious non-secret placeholders
+        if (
+            len(inner.strip()) < 4
+            or inner_low in {"true", "false", "null", "none", "{}", "[]", "string", "str"}
+            or inner.strip().startswith(("{", "[", "(", "$"))
+            or any(m in inner_low for m in _PLACEHOLDER_SECRET_MARKERS)
+        ):
+            out_lines.append(line)
+            continue
+        replacement = f"{quote}[REDACTED_SECRET]{quote}"
+        out_lines.append(f"{lhs}{line[sep_idx]}{lead_ws}{replacement}{trail}{eol}")
+        count += 1
+    return "".join(out_lines), count
+
+
+def redact_secrets_text(text: str) -> Tuple[str, int]:
+    """Mask API keys, private keys, JWTs, connection strings, and inline secret assignments (QA-68)."""
+    if not text:
+        return text, 0
+    total = 0
+    out, pem_n = _redact_pem_blocks(text)
+    total += pem_n
+    for pattern, replacement in _SECRET_PATTERNS:
+        out, n = pattern.subn(replacement, out)
+        total += n
+    out, kv_n = _redact_secret_kv_lines(out)
+    total += kv_n
+    return out, total
+
+
+def redact_secrets_payload(obj: Any) -> Tuple[Any, int]:
+    """Recursively mask secret values inside strings/lists/dicts without mutating input."""
+    if isinstance(obj, str):
+        return redact_secrets_text(obj)
+    if isinstance(obj, list):
+        total = 0
+        out_list = []
+        for item in obj:
+            red, n = redact_secrets_payload(item)
+            out_list.append(red)
+            total += n
+        return out_list, total
+    if isinstance(obj, dict):
+        total = 0
+        out_dict = {}
+        for k, v in obj.items():
+            red, n = redact_secrets_payload(v)
+            out_dict[k] = red
+            total += n
+        return out_dict, total
+    return copy.deepcopy(obj), 0
+
+
 def redact_pii_text(text: str) -> str:
-    """Scrub emails, phone numbers, SSNs, API keys, and Bearer tokens before persistence."""
-    out = text
+    """Scrub emails, phone numbers, SSNs, API keys, passwords, JWTs, and Bearer tokens before persistence."""
+    out, _ = redact_secrets_text(text)
     for pattern, replacement in _PII_PATTERNS:
         out = pattern.sub(replacement, out)
     return out

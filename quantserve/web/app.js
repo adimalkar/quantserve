@@ -1432,6 +1432,20 @@
 
     const costEl = $("scan-cost-bar");
     if (costEl) {
+      const pInfo = d.primary ? `${d.primary.model} (${d.primary.base_url})` : "Primary";
+      const cUrls = (d.candidates || [])
+        .filter((c) => _scanState.selectedCandidates.has(c.label))
+        .map((c) => `${c.model} (${c.base_url})`);
+      if (adHocModel && adHocUrl) cUrls.push(`${adHocModel} (${adHocUrl})`);
+      const maskedNote = Number(d.redacted_secrets_count || 0) > 0
+        ? ` · ${d.redacted_secrets_count} secret-like value(s) masked locally`
+        : " · secret-like values masked locally";
+      const destParts = [];
+      if (selTasks.length > 0) destParts.push(`Primary: ${pInfo}`);
+      if (cUrls.length > 0) destParts.push(`Candidates: ${cUrls.join(", ")}`);
+      const disclosureHtml = destParts.length > 0
+        ? `<div class="scan-cost-item" style="grid-column:1 / -1; font-size:11px;"><span class="mono-muted">Data sent to: ${esc(destParts.join(" · "))}${esc(maskedNote)}</span></div>`
+        : "";
       costEl.innerHTML = `
         <div class="scan-cost-item">
           <span class="mono-muted">Selected</span>
@@ -1444,7 +1458,7 @@
         <div class="scan-cost-item">
           <span class="mono-muted">Est. Candidates (${modelCount} model${modelCount === 1 ? "" : "s"})</span>
           <strong>${candEstUsd === 0 ? "$0.00 (local / $0)" : `~${fmtUsd(candEstUsd)}`}</strong>
-        </div>`;
+        </div>${disclosureHtml}`;
     }
 
     const runBtn = $("btn-scan-run");

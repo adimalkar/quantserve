@@ -1,13 +1,15 @@
 """Zero-config SQLite capture store, content-addressed cache, and spend ledger."""
 from __future__ import annotations
 
+import csv
 from datetime import datetime, timedelta, timezone
 import hashlib
+import io
 import json
 from pathlib import Path
 import sqlite3
 import threading
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterator, List, Optional
 import uuid
 
 from quantserve.workload.fingerprint import percentile
@@ -884,8 +886,21 @@ class CaptureStore:
             self._notify_change("verdict")
         return updated
 
-    def clear_captures(self, session_tag: Optional[str] = None) -> int:
-        with self._lock:
+    def delete_capture(self, capture_id: str) -> bool:
+        """Delete one capture; SQLite cascades to shadow results and the queue."""
+        with self._lock, self._conn:
+            deleted = self._conn.execute("DELETE FROM captures WHERE id = ?", (capture_id,)).rowcount
+        if deleted:
+            self._notify_change("delete")
+        return bool(deleted)
+
+    def clear_captures(
+        self, session_tag: Optional[str] = None, *, clear_cache: bool = False, clear_savings: bool = False,
+    ) -> int:
+        """The cache and savings are global, not owned by a session. Never reset spend."""
+        if session_tag and (clear_cache or clear_savings):
+            raise ValueError("Cache and savings can only be cleared with all captures")
+        with self._lock, self._conn:
             if session_tag:
                 self._conn.execute(
                     """
@@ -903,7 +918,10 @@ class CaptureStore:
                 self._conn.execute("DELETE FROM agent_sessions")
                 self._conn.execute("DELETE FROM shadow_queue")
                 self._conn.execute("DELETE FROM candidate_health")
-            self._conn.commit()
+            if clear_cache:
+                self._conn.execute("DELETE FROM response_cache")
+            if clear_savings:
+                self._conn.execute("DELETE FROM savings_ledger")
             deleted = cur.rowcount
         self._notify_change("clear")
         return deleted
@@ -1920,64 +1938,106 @@ class CaptureStore:
             for r in rows
         ]
 
-    def export_jsonl(self, only_diverged: bool = False, include_results: bool = True) -> str:
-        """Export captured requests + primary baselines (+ candidate results/verdicts) as JSONL."""
-        rows = self.iter_captures_for_replay(only_diverged=only_diverged)
-        results_by_cid: Dict[str, List[Dict[str, Any]]] = {}
-        primary_meta_by_cid: Dict[str, Dict[str, Any]] = {}
-        if include_results and rows:
-            cids = [str(r["id"]) for r in rows]
-            placeholders = ",".join("?" for _ in cids)
-            with self._lock:
-                cap_rows = self._conn.execute(
-                    f"SELECT id, primary_model, primary_e2e_ms, primary_prompt_tokens, primary_completion_tokens, primary_cost_usd FROM captures WHERE id IN ({placeholders})",
-                    cids,
-                ).fetchall()
-                for cr in cap_rows:
-                    primary_meta_by_cid[str(cr["id"])] = {
-                        "model": cr["primary_model"],
-                        "e2e_ms": cr["primary_e2e_ms"],
-                        "prompt_tokens": cr["primary_prompt_tokens"],
-                        "completion_tokens": cr["primary_completion_tokens"],
-                        "cost_usd": cr["primary_cost_usd"],
-                    }
-                sh_rows = self._conn.execute(
-                    f"SELECT capture_id, candidate_label, candidate_model, content, tool_calls_json, e2e_ms, prompt_tokens, completion_tokens, diff_status, failure_type, similarity_score, human_verdict FROM shadow_results WHERE capture_id IN ({placeholders}) ORDER BY created_at ASC",
-                    cids,
-                ).fetchall()
-                for sr in sh_rows:
-                    results_by_cid.setdefault(str(sr["capture_id"]), []).append(
+    def _export_records(
+        self, only_diverged: bool, candidate_label: Optional[str], failure_type: Optional[str],
+        include_results: bool = False,
+    ) -> Iterator[Dict[str, Any]]:
+        # Do not change replay semantics: replay can target a brand new candidate.
+        # Exports with filters require a single matching result, not one per filter.
+        with self._lock:
+            filtered = bool(candidate_label or failure_type or only_diverged)
+            matched = set()
+            results_by_cid: Dict[str, List[Dict[str, Any]]] = {}
+            if include_results or filtered:
+                results = self._conn.execute(
+                    """
+                    SELECT capture_id, diff_status, failure_type, human_verdict, status,
+                           error, content, tool_calls_json, candidate_label, candidate_model,
+                           e2e_ms, prompt_tokens, completion_tokens, similarity_score
+                    FROM shadow_results WHERE (? IS NULL OR candidate_label = ?)
+                    ORDER BY created_at ASC
+                    """,
+                    (candidate_label, candidate_label),
+                )
+                for result in results:
+                    if only_diverged and (result["human_verdict"] == "acceptable" or (
+                        result["diff_status"] == "match" and result["human_verdict"] != "regression"
+                    )):
+                        continue
+                    if failure_type and _effective_diff(result)[1] != failure_type:
+                        continue
+                    matched.add(result["capture_id"])
+                    if not include_results:
+                        continue
+                    results_by_cid.setdefault(result["capture_id"], []).append(
                         {
-                            "candidate_label": sr["candidate_label"],
-                            "candidate_model": sr["candidate_model"],
-                            "content": sr["content"],
-                            "tool_calls": json.loads(sr["tool_calls_json"]) if sr["tool_calls_json"] else [],
-                            "e2e_ms": sr["e2e_ms"],
-                            "prompt_tokens": sr["prompt_tokens"],
-                            "completion_tokens": sr["completion_tokens"],
-                            "diff_status": sr["diff_status"],
-                            "failure_type": sr["failure_type"],
-                            "similarity_score": sr["similarity_score"],
-                            "human_verdict": sr["human_verdict"],
+                            "candidate_label": result["candidate_label"],
+                            "candidate_model": result["candidate_model"],
+                            "content": result["content"],
+                            "tool_calls": json.loads(result["tool_calls_json"]) if result["tool_calls_json"] else [],
+                            "e2e_ms": result["e2e_ms"],
+                            "prompt_tokens": result["prompt_tokens"],
+                            "completion_tokens": result["completion_tokens"],
+                            "diff_status": result["diff_status"],
+                            "failure_type": result["failure_type"],
+                            "similarity_score": result["similarity_score"],
+                            "human_verdict": result["human_verdict"],
                         }
                     )
 
-        lines: List[str] = []
-        for r in rows:
-            cid = str(r["id"])
-            rec: Dict[str, Any] = {
-                "id": cid,
-                "messages": r["messages"],
-                "tools": r["tools"],
-                "expected_content": r["primary_content"],
-                "expected_tool_calls": r["primary_tool_calls"],
+            rows = [
+                row for row in self._conn.execute(
+                    """SELECT id, messages_json, tools_json, primary_content, primary_tool_calls_json,
+                              extra_params_json, primary_model, primary_e2e_ms, primary_prompt_tokens,
+                              primary_completion_tokens, primary_cost_usd FROM captures ORDER BY created_at DESC"""
+                )
+                if not filtered or row["id"] in matched
+            ]
+        for row in rows:
+            record = {
+                "id": row["id"],
+                "messages": json.loads(row["messages_json"]),
+                "tools": json.loads(row["tools_json"]) if row["tools_json"] else None,
+                "expected_content": row["primary_content"],
+                "expected_tool_calls": json.loads(row["primary_tool_calls_json"] or "[]"),
             }
-            if r.get("extra_params"):
-                rec["extra_params"] = r["extra_params"]
+            extra = json.loads(row["extra_params_json"] or "{}")
+            if extra:
+                record["extra_params"] = extra
             if include_results:
-                if cid in primary_meta_by_cid:
-                    rec["primary_meta"] = primary_meta_by_cid[cid]
-                if cid in results_by_cid:
-                    rec["results"] = results_by_cid[cid]
-            lines.append(json.dumps(rec))
-        return "\n".join(lines) + ("\n" if lines else "")
+                record["primary_meta"] = {
+                    "model": row["primary_model"],
+                    "e2e_ms": row["primary_e2e_ms"],
+                    "prompt_tokens": row["primary_prompt_tokens"],
+                    "completion_tokens": row["primary_completion_tokens"],
+                    "cost_usd": row["primary_cost_usd"],
+                }
+                if row["id"] in results_by_cid:
+                    record["results"] = results_by_cid[row["id"]]
+            yield record
+
+    def export_jsonl(
+        self, only_diverged: bool = False, include_results: bool = True, *, candidate_label: Optional[str] = None,
+        failure_type: Optional[str] = None,
+    ) -> str:
+        """Export requests, primary baselines and optionally matching results and verdicts."""
+        records = self._export_records(only_diverged, candidate_label, failure_type, include_results)
+        return "".join(json.dumps(record) + "\n" for record in records)
+
+    def export_csv(
+        self, only_diverged: bool = False, *, candidate_label: Optional[str] = None,
+        failure_type: Optional[str] = None,
+    ) -> str:
+        output = io.StringIO(newline="")
+        fields = ["id", "messages", "tools", "expected_content", "expected_tool_calls", "extra_params"]
+        writer = csv.DictWriter(output, fieldnames=fields)
+        writer.writeheader()
+        for record in self._export_records(only_diverged, candidate_label, failure_type):
+            for key, value in record.items():
+                if isinstance(value, (dict, list)):
+                    record[key] = json.dumps(value, ensure_ascii=False)
+                elif isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
+                    # Keep untrusted model output from being evaluated by a spreadsheet.
+                    record[key] = "'" + value
+            writer.writerow(record)
+        return output.getvalue()

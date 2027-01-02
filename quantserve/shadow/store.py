@@ -163,7 +163,14 @@ class CaptureStore:
 
     def __init__(self, db_path: str | Path = ".quantserve/captures.db"):
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        folder = self.db_path.parent
+        folder.mkdir(parents=True, exist_ok=True)
+        if folder.name == ".quantserve":
+            try:
+                with (folder / ".gitignore").open("x", encoding="utf-8", newline="\n") as ignore:
+                    ignore.write("*\n")
+            except FileExistsError:
+                pass  # Keep existing ignore rules, including a file created by another process.
         self._lock = threading.RLock()
         self._listeners: List[Callable[[str], None]] = []
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)

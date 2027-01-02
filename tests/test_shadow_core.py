@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -18,6 +19,41 @@ from quantserve.shadow.config import (
 from quantserve.shadow.demo_data import load_demo_dataset
 from quantserve.shadow.diff_engine import compare_outputs
 from quantserve.shadow.store import CaptureStore, make_cache_key
+
+
+def test_default_capture_store_writes_gitignore(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    subprocess.run(["git", "init", "-q"], check=True)
+
+    CaptureStore().close()
+
+    db = Path(".quantserve/captures.db")
+    assert db.is_file()
+    assert db.with_name(".gitignore").read_text(encoding="utf-8") == "*\n"
+    ignored = subprocess.run(
+        ["git", "check-ignore", "--", db.as_posix()], check=True, capture_output=True, text=True,
+    )
+    assert ignored.stdout.strip() == db.as_posix()
+
+
+def test_capture_store_preserves_existing_gitignore(tmp_path: Path):
+    local_dir = tmp_path / ".quantserve"
+    local_dir.mkdir()
+    ignore = local_dir / ".gitignore"
+    ignore.write_text("*.db\n", encoding="utf-8")
+
+    CaptureStore(local_dir / "captures.db").close()
+
+    assert ignore.read_text(encoding="utf-8") == "*.db\n"
+
+
+def test_capture_store_does_not_add_gitignore_to_custom_folder(tmp_path: Path):
+    db = tmp_path / "custom" / "captures.db"
+
+    CaptureStore(db).close()
+
+    assert db.is_file()
+    assert not db.with_name(".gitignore").exists()
 
 
 def test_diff_engine_detects_all_structural_regressions():

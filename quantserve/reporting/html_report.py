@@ -42,17 +42,21 @@ def _build_pareto_svg(report: CompareReport) -> str:
             f'<text x="{x_px:.1f}" y="{height - 20}" fill="#94a3b8" font-size="11" text-anchor="middle">{x_val:.0f}</text>'
         )
 
-    # Sort pareto points for frontier line
-    pareto_pts = sorted(
-        [e for e in report.entries if e.is_pareto_optimal],
-        key=lambda e: e.output_tokens_per_s,
+    # Sort measured Pareto points for frontier line (skip runs without quality data)
+    measured_pareto = sorted(
+        (
+            (e.output_tokens_per_s, e.overall_quality_pct)
+            for e in report.entries
+            if e.is_pareto_optimal and e.overall_quality_pct is not None
+        ),
+        key=lambda pt: pt[0],
     )
     polyline = ""
-    if len(pareto_pts) >= 2:
+    if len(measured_pareto) >= 2:
         pts_str = " ".join(
-            f"{pad_l + (e.output_tokens_per_s / max_thru) * plot_w:.1f},"
-            f"{pad_t + plot_h - ((e.overall_quality_pct if e.overall_quality_pct is not None else 100.0) / 100.0) * plot_h:.1f}"
-            for e in pareto_pts
+            f"{pad_l + (thru / max_thru) * plot_w:.1f},"
+            f"{pad_t + plot_h - (qual / 100.0) * plot_h:.1f}"
+            for thru, qual in measured_pareto
         )
         polyline = (
             f'<polyline points="{pts_str}" fill="none" stroke="#38bdf8" '
@@ -61,16 +65,24 @@ def _build_pareto_svg(report: CompareReport) -> str:
 
     circles: List[str] = []
     for e in report.entries:
-        q = e.overall_quality_pct if e.overall_quality_pct is not None else 100.0
+        q = e.overall_quality_pct
         cx = pad_l + (e.output_tokens_per_s / max_thru) * plot_w
-        cy = pad_t + plot_h - (q / 100.0) * plot_h
+        cy = pad_t + plot_h - ((q if q is not None else 0.0) / 100.0) * plot_h
         color = "#22c55e" if e.is_pareto_optimal else "#f59e0b"
         if e.label == report.baseline_label:
             color = "#38bdf8"
+        if q is not None:
+            q_label = f"{q:.1f}%"
+            circle_style = f'fill="{color}" stroke="#0f172a" stroke-width="2"'
+            text_label = _esc(e.label)
+        else:
+            q_label = "not measured"
+            circle_style = f'fill="#0f172a" stroke="{color}" stroke-width="2" stroke-dasharray="3,2"'
+            text_label = f"{_esc(e.label)} (no quality)"
         circles.append(
-            f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="7" fill="{color}" stroke="#0f172a" stroke-width="2">'
-            f'<title>{_esc(e.label)}: {e.output_tokens_per_s:.1f} tok/s, Quality {q:.1f}%</title></circle>'
-            f'<text x="{cx + 10:.1f}" y="{cy + 4:.1f}" fill="#e2e8f0" font-size="11" font-weight="600">{_esc(e.label)}</text>'
+            f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="7" {circle_style}>'
+            f'<title>{_esc(e.label)}: {e.output_tokens_per_s:.1f} tok/s, Quality {q_label}</title></circle>'
+            f'<text x="{cx + 10:.1f}" y="{cy + 4:.1f}" fill="#e2e8f0" font-size="11" font-weight="600">{text_label}</text>'
         )
 
     return f"""

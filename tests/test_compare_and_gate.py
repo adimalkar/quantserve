@@ -187,3 +187,66 @@ def test_pareto_ignores_failed_runs_and_missing_data():
     no_ttft = good.model_copy(update={"label": "No TTFT", "serving": good.serving.model_copy(update={"ttft_p95_ms": None})})
     comp2 = compare_reports(good, [no_ttft])
     assert {e.label: e.is_pareto_optimal for e in comp2.entries} == {"Good": True, "No TTFT": False}
+
+
+def test_html_pareto_svg_handles_unmeasured_quality_truthfully():
+    import re
+
+    measured_base = _make_report(
+        "Measured Base", "bf16", ttft_p95=300, tpot_p95=25, out_tps=150, vram_gb=40.0, tool_rate=1.0, json_rate=1.0
+    )
+    measured_fast = _make_report(
+        "Measured Fast", "fp8", ttft_p95=220, tpot_p95=18, out_tps=220, vram_gb=24.0, tool_rate=0.8, json_rate=0.8
+    )
+    unmeasured_faster = _make_report(
+        "Unmeasured <img>", "awq", ttft_p95=180, tpot_p95=15, out_tps=350, vram_gb=14.0, tool_rate=0.0, json_rate=0.0
+    ).model_copy(update={"quality": None})
+    measured_zero = _make_report(
+        "Measured Zero", "q2", ttft_p95=200, tpot_p95=17, out_tps=250, vram_gb=10.0, tool_rate=0.0, json_rate=0.0
+    )
+
+    comp = compare_reports(measured_base, [measured_fast, unmeasured_faster, measured_zero])
+    by_label = {e.label: e for e in comp.entries}
+    # Both measured runs are Pareto-optimal (150@100%, 220@80%) and unmeasured_faster is too (350 tok/s)
+    assert by_label["Measured Base"].is_pareto_optimal is True
+    assert by_label["Measured Fast"].is_pareto_optimal is True
+    assert by_label["Unmeasured <img>"].is_pareto_optimal is True
+    assert by_label["Measured Zero"].is_pareto_optimal is False
+
+    html_doc = render_html_report(comp, raw_reports=[measured_base, measured_fast, unmeasured_faster, measured_zero])
+
+    # Unmeasured run must NOT be plotted or labeled as Quality 100.0%
+    assert "Unmeasured &lt;img&gt;: 350.0 tok/s, Quality not measured" in html_doc
+    assert "Unmeasured &lt;img&gt; (no quality)" in html_doc
+    assert "Unmeasured &lt;img&gt;: 350.0 tok/s, Quality 100.0%" not in html_doc
+    assert "<img>" not in html_doc
+
+    # Hollow dashed circle at the 0% baseline (cy=272.0), not the 100% ceiling (cy=24.0)
+    unmeasured_circle = re.search(
+        r'<circle cx="([^"]+)" cy="([^"]+)" r="7" fill="#0f172a" stroke="#22c55e" stroke-width="2" stroke-dasharray="3,2">'
+        r'<title>Unmeasured &lt;img&gt;: 350\.0 tok/s, Quality not measured</title>',
+        html_doc,
+    )
+    assert unmeasured_circle is not None
+    unmeasured_cx, unmeasured_cy = unmeasured_circle.group(1), unmeasured_circle.group(2)
+    assert unmeasured_cy == "272.0"
+
+    # Measured 0.0% quality run stays a solid circle distinct from unmeasured
+    assert (
+        '<circle cx="' in html_doc
+        and 'fill="#f59e0b" stroke="#0f172a" stroke-width="2">'
+        '<title>Measured Zero: 250.0 tok/s, Quality 0.0%</title>' in html_doc
+    )
+
+    # Pareto frontier polyline connects only the 2 measured Pareto points, excluding the unmeasured run
+    polyline_match = re.search(r'<polyline points="([^"]+)"', html_doc)
+    assert polyline_match is not None
+    pts = polyline_match.group(1).split()
+    assert len(pts) == 2
+    assert f"{unmeasured_cx},{unmeasured_cy}" not in pts
+
+    # With only 1 measured Pareto point and 1 unmeasured Pareto point, no polyline should be drawn
+    comp_single = compare_reports(measured_base, [unmeasured_faster])
+    html_single = render_html_report(comp_single)
+    assert "<polyline " not in html_single
+    assert "Unmeasured &lt;img&gt;: 350.0 tok/s, Quality not measured" in html_single
